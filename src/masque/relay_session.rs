@@ -169,71 +169,45 @@ pub struct RelaySession {
     udp_socket: Option<Arc<UdpSocket>>,
 }
 
-/// Lock-free handle shared between a [`RelaySession`] and its live forwarding tasks (#381).
-#[derive(Debug, Clone)]
-pub struct SessionForwardingHandle {
-    created_at: Instant,
-    /// Milliseconds elapsed since `created_at` at the last forwarded packet or capsule.
-    last_activity_ms: Arc<AtomicU64>,
-    /// Per-session bandwidth limit in bytes/sec (0 = unlimited).
-    bandwidth_limit: u64,
-    /// Bytes forwarded in the current 1-second rate-limit window.
-    bytes_in_window: Arc<AtomicU64>,
-    /// Window start time in milliseconds elapsed since `created_at`.
-    window_start_ms: Arc<AtomicU64>,
+/// Lock-free per-direction 1-second fixed-window byte limiter.
+///
+/// Under concurrent callers straddling a 1-second boundary, one racing caller may observe
+/// a stale counter before the CAS winner stores the new window count; the discrepancy is
+/// bounded to at most one packet per racing task at window rollover.
+#[derive(Debug)]
+struct DirectionRateLimiter {
+    limit_bytes_per_sec: u64,
+    bytes_in_window: AtomicU64,
+    window_start_ms: AtomicU64,
 }
 
-impl SessionForwardingHandle {
-    fn new(created_at: Instant, bandwidth_limit: u64) -> Self {
+impl DirectionRateLimiter {
+    fn new(limit_bytes_per_sec: u64) -> Self {
         Self {
-            created_at,
-            last_activity_ms: Arc::new(AtomicU64::new(0)),
-            bandwidth_limit,
-            bytes_in_window: Arc::new(AtomicU64::new(0)),
-            window_start_ms: Arc::new(AtomicU64::new(0)),
+            limit_bytes_per_sec,
+            bytes_in_window: AtomicU64::new(0),
+            window_start_ms: AtomicU64::new(0),
         }
     }
 
-    fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    /// Record forward/reverse activity on this session so idle expiry resets.
-    pub fn touch_activity(&self) {
-        self.last_activity_ms
-            .store(self.elapsed_ms(), Ordering::Relaxed);
-    }
-
-    /// Elapsed time since the last recorded activity on this session.
-    pub fn idle_duration(&self) -> Duration {
-        let now = self.elapsed_ms();
-        let last = self.last_activity_ms.load(Ordering::Relaxed);
-        Duration::from_millis(now.saturating_sub(last))
-    }
-
-    /// Check the per-session 1-second bandwidth limit and account `bytes` if allowed.
-    ///
-    /// Returns `true` when within budget (or when `bandwidth_limit == 0`), `false` when rate-limited.
-    pub fn check_rate_limit(&self, bytes: usize) -> bool {
-        if self.bandwidth_limit == 0 {
+    fn check(&self, now_ms: u64, bytes: usize) -> bool {
+        if self.limit_bytes_per_sec == 0 {
             return true;
         }
         let bytes_u64 = bytes as u64;
-        if bytes_u64 > self.bandwidth_limit {
+        if bytes_u64 > self.limit_bytes_per_sec {
             return false;
         }
 
-        let now = self.elapsed_ms();
         let window_start = self.window_start_ms.load(Ordering::Acquire);
-        if now.saturating_sub(window_start) >= 1000 {
-            if self
+        if now_ms.saturating_sub(window_start) >= 1000
+            && self
                 .window_start_ms
-                .compare_exchange(window_start, now, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(window_start, now_ms, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-            {
-                self.bytes_in_window.store(bytes_u64, Ordering::Release);
-                return true;
-            }
+        {
+            self.bytes_in_window.store(bytes_u64, Ordering::Release);
+            return true;
         }
 
         loop {
@@ -241,7 +215,7 @@ impl SessionForwardingHandle {
             let Some(next) = current.checked_add(bytes_u64) else {
                 return false;
             };
-            if next > self.bandwidth_limit {
+            if next > self.limit_bytes_per_sec {
                 return false;
             }
             if self
@@ -252,6 +226,65 @@ impl SessionForwardingHandle {
                 return true;
             }
         }
+    }
+}
+
+/// Lock-free handle shared between a [`RelaySession`] and its live forwarding tasks (#381).
+///
+/// Tracks monotonic activity (via `fetch_max`) and enforces independent per-direction
+/// `bandwidth_limit` budgets (client→target vs target→client) so unsolicited inbound
+/// UDP traffic cannot starve client outbound forwarding.
+#[derive(Debug, Clone)]
+pub struct SessionForwardingHandle {
+    created_at: Instant,
+    /// Milliseconds elapsed since `created_at` at the last forwarded packet or capsule.
+    last_activity_ms: Arc<AtomicU64>,
+    /// Client → target bandwidth limiter.
+    outbound_limiter: Arc<DirectionRateLimiter>,
+    /// Target → client bandwidth limiter.
+    inbound_limiter: Arc<DirectionRateLimiter>,
+}
+
+impl SessionForwardingHandle {
+    fn new(created_at: Instant, bandwidth_limit: u64) -> Self {
+        Self {
+            created_at,
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+            outbound_limiter: Arc::new(DirectionRateLimiter::new(bandwidth_limit)),
+            inbound_limiter: Arc::new(DirectionRateLimiter::new(bandwidth_limit)),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Record forwarded activity on this session so idle expiry resets monotonically.
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .fetch_max(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    /// Elapsed time since the last recorded activity on this session.
+    pub fn idle_duration(&self) -> Duration {
+        let now = self.elapsed_ms();
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+
+    /// Check the client → target per-session 1-second bandwidth limit and account `bytes` if allowed.
+    pub fn check_outbound_rate_limit(&self, bytes: usize) -> bool {
+        self.outbound_limiter.check(self.elapsed_ms(), bytes)
+    }
+
+    /// Check the target → client per-session 1-second bandwidth limit and account `bytes` if allowed.
+    pub fn check_inbound_rate_limit(&self, bytes: usize) -> bool {
+        self.inbound_limiter.check(self.elapsed_ms(), bytes)
+    }
+
+    /// Backwards-compatible alias checking the client → target rate limit.
+    pub fn check_rate_limit(&self, bytes: usize) -> bool {
+        self.check_outbound_rate_limit(bytes)
     }
 }
 
@@ -796,5 +829,61 @@ mod tests {
         let session = RelaySession::new(1, config, test_addr(9000));
 
         assert!(session.check_rate_limit(999_999_999));
+    }
+
+    #[test]
+    fn test_forwarding_handle_per_direction_isolation_oversize_and_rollover() {
+        let config = RelaySessionConfig {
+            bandwidth_limit: 500,
+            ..Default::default()
+        };
+        let session = RelaySession::new(7, config, test_addr(9000));
+        let handle = session.forwarding_handle();
+
+        // Single packet larger than limit is always rejected.
+        assert!(!handle.check_outbound_rate_limit(501));
+        assert!(!handle.check_inbound_rate_limit(501));
+
+        // Exhausting inbound budget must NOT starve outbound budget.
+        assert!(handle.check_inbound_rate_limit(500));
+        assert!(!handle.check_inbound_rate_limit(1));
+        assert!(handle.check_outbound_rate_limit(500));
+        assert!(!handle.check_outbound_rate_limit(1));
+
+        // Window rollover after >=1000ms resets budget cleanly.
+        let limiter = DirectionRateLimiter::new(500);
+        assert!(limiter.check(0, 500));
+        assert!(!limiter.check(500, 1));
+        assert!(limiter.check(1000, 400));
+        assert!(!limiter.check(1500, 200));
+        assert!(limiter.check(2000, 500));
+    }
+
+    #[test]
+    fn test_forwarding_handle_concurrent_rate_limit_never_exceeds_budget() {
+        let config = RelaySessionConfig {
+            bandwidth_limit: 1000,
+            ..Default::default()
+        };
+        let session = RelaySession::new(8, config, test_addr(9000));
+        let handle = session.forwarding_handle();
+
+        let accepted: usize = std::thread::scope(|s| {
+            let mut threads = Vec::new();
+            for _ in 0..8 {
+                let h = handle.clone();
+                threads.push(s.spawn(move || {
+                    let mut ok = 0usize;
+                    for _ in 0..50 {
+                        if h.check_outbound_rate_limit(100) {
+                            ok += 1;
+                        }
+                    }
+                    ok
+                }));
+            }
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(accepted, 10, "10 * 100B = 1000B budget within one window");
     }
 }
