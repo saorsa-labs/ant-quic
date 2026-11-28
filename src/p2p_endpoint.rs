@@ -1663,13 +1663,24 @@ fn is_synthetic_peer_id(peer_id: &PeerId) -> bool {
 
 /// Application-level receive admission callback invoked before ACK-v2 sends `Accepted` (#301).
 ///
-/// Return `Ok(())` once the application has admitted or durably persisted the payload, or
-/// `Err(ReceiveRejectReason)` (for example [`ReceiveRejectReason::Backpressured`]) to reject
-/// without delivering to `recv()` so the sender retains its retry obligation.
+/// Arguments are `(peer_id, connection_generation, request_id, payload)`.
+///
+/// # Contract
+/// - **At-least-once & cancel-safe:** if the callback overruns the shared
+///   `ACK_RECEIVE_ADMISSION_TIMEOUT` (100 ms, shared with `data_tx.reserve()`) or
+///   shutdown fires concurrently, the returned future is dropped and the frame is
+///   rejected without caching in the ACK-v2 dedupe table. A subsequent retry with
+///   the same `request_id` will invoke the callback again — applications doing
+///   durable side effects MUST deduplicate on `(peer_id, request_id)` and be cancel-safe.
+/// - **Rejection caching:** returning `Err(ReceiveRejectReason::Backpressured)` or
+///   `Err(ReceiveRejectReason::ConsumerGone)` is treated as transient (not cached in
+///   ACK-v2 dedupe, and does NOT close the connection reader). Any other
+///   `ReceiveRejectReason` is cached for the ACK-v2 dedupe window.
 pub type ReceiveAckAdmissionHandler = Arc<
     dyn Fn(
             PeerId,
             u64,
+            [u8; 16],
             bytes::Bytes,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), ReceiveRejectReason>> + Send>,
@@ -3482,11 +3493,20 @@ pub enum EndpointError {
     },
 
     /// Local application admission callback refused the send after `open_bi` and before writing (#360).
+    ///
+    /// Note: when returned on the retry attempt after an earlier `AckTimeout` or
+    /// `AckResponseIncomplete`, attempt 1 had already written the payload, so remote
+    /// delivery of attempt 1 is unknown.
     #[error("Send refused by local admission check: {reason}")]
     SendAdmissionRejected {
         /// Application-supplied refusal reason.
         reason: String,
     },
+
+    /// Local application admission callback exceeded the attempt's send timeout before
+    /// any bytes were written on this attempt (#360). Not counted as a peer liveness failure.
+    #[error("Local send admission callback timed out before writing")]
+    SendAdmissionTimeout,
 
     /// Peer not found
     #[error("Peer not found: {0:?}")]
@@ -8404,6 +8424,7 @@ impl P2pEndpoint {
 
         let admission_started = Instant::now();
         let admission_handler = receive_ack_admission_handler.read().clone();
+        let payload_bytes = bytes::Bytes::copy_from_slice(payload);
         let admission = Self::admit_ack_requested_payload(
             data_tx,
             data_tx_diagnostics,
@@ -8412,7 +8433,8 @@ impl P2pEndpoint {
             shutdown,
             peer_id,
             generation,
-            payload.to_vec(),
+            request_id,
+            payload_bytes,
         )
         .await;
         ack_diagnostics.record_stage(
@@ -8470,7 +8492,7 @@ impl P2pEndpoint {
                 .await;
                 true
             }
-            Err(reason) => {
+            Err((reason, keep_reader_alive)) => {
                 if reason == ReceiveRejectReason::Backpressured {
                     tracing::warn!(
                         peer_id = ?peer_id,
@@ -8507,11 +8529,18 @@ impl P2pEndpoint {
                     AckControlOutcome::Rejected(reason),
                 )
                 .await;
-                reason != ReceiveRejectReason::ConsumerGone
+                keep_reader_alive
             }
         }
     }
 
+    /// Admit an ACK-v2 payload into `data_tx` and (when installed) the application's
+    /// receive admission handler (#301).
+    ///
+    /// On error returns `(reason, keep_reader_alive)`. Only endpoint-originated channel
+    /// closure or endpoint shutdown sets `keep_reader_alive = false`; an application
+    /// hook returning `ConsumerGone` rejects the frame without terminating the QUIC
+    /// connection's reader task.
     #[allow(clippy::too_many_arguments)]
     async fn admit_ack_requested_payload(
         data_tx: &mpsc::Sender<(PeerId, u64, Vec<u8>)>,
@@ -8521,10 +8550,11 @@ impl P2pEndpoint {
         shutdown: &CancellationToken,
         peer_id: PeerId,
         generation: u64,
-        payload: Vec<u8>,
-    ) -> Result<(), ReceiveRejectReason> {
+        request_id: [u8; 16],
+        payload: bytes::Bytes,
+    ) -> Result<(), (ReceiveRejectReason, bool)> {
         if shutdown.is_cancelled() {
-            return Err(ReceiveRejectReason::ConsumerGone);
+            return Err((ReceiveRejectReason::ConsumerGone, false));
         }
         let deadline = tokio::time::Instant::now() + ACK_RECEIVE_ADMISSION_TIMEOUT;
         // Sample channel pressure pre-reserve so high-water events are
@@ -8532,41 +8562,41 @@ impl P2pEndpoint {
         data_tx_diagnostics.observe_capacity(data_tx.capacity(), data_tx_capacity);
         let permit = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => return Err(ReceiveRejectReason::ConsumerGone),
+            _ = shutdown.cancelled() => return Err((ReceiveRejectReason::ConsumerGone, false)),
             res = tokio::time::timeout_at(deadline, data_tx.reserve()) => match res {
                 Ok(Ok(permit)) => permit,
-                Ok(Err(_closed)) => return Err(ReceiveRejectReason::ConsumerGone),
+                Ok(Err(_closed)) => return Err((ReceiveRejectReason::ConsumerGone, false)),
                 Err(_elapsed) => {
                     // Admission timed out — the channel was saturated for the
                     // full ACK admission budget. This is the failure path that
                     // X0X-0036/0039 attribute false-positive ACK timeouts to.
                     data_tx_diagnostics.note_saturation(data_tx.capacity(), data_tx_capacity);
-                    return Err(ReceiveRejectReason::Backpressured);
+                    return Err((ReceiveRejectReason::Backpressured, true));
                 }
             }
         };
 
         if let Some(handler) = admission_handler {
-            let payload_bytes = bytes::Bytes::copy_from_slice(&payload);
-            let hook_fut = handler(peer_id, generation, payload_bytes);
+            let hook_fut = handler(peer_id, generation, request_id, payload.clone());
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => return Err(ReceiveRejectReason::ConsumerGone),
+                _ = shutdown.cancelled() => return Err((ReceiveRejectReason::ConsumerGone, false)),
                 res = tokio::time::timeout_at(deadline, hook_fut) => match res {
                     Ok(Ok(())) => {}
-                    Ok(Err(reason)) => return Err(reason),
+                    Ok(Err(reason)) => return Err((reason, true)),
                     Err(_elapsed) => {
-                        data_tx_diagnostics.note_saturation(data_tx.capacity(), data_tx_capacity);
-                        return Err(ReceiveRejectReason::Backpressured);
+                        // Do not call `data_tx_diagnostics.note_saturation`: the channel
+                        // had capacity (permit already reserved); the application handler timed out.
+                        return Err((ReceiveRejectReason::Backpressured, true));
                     }
                 }
             }
         }
 
         if shutdown.is_cancelled() {
-            return Err(ReceiveRejectReason::ConsumerGone);
+            return Err((ReceiveRejectReason::ConsumerGone, false));
         }
-        permit.send((peer_id, generation, payload));
+        permit.send((peer_id, generation, payload.to_vec()));
         Ok(())
     }
 
@@ -9393,13 +9423,24 @@ impl P2pEndpoint {
                 &mut admission,
             )
             .await;
-        if matches!(first, Err(EndpointError::SendAdmissionRejected { .. })) {
+        if matches!(
+            first,
+            Err(EndpointError::SendAdmissionRejected { .. } | EndpointError::SendAdmissionTimeout)
+        ) {
             return first;
         }
         if !matches!(
             first,
             Err(EndpointError::AckTimeout) | Err(EndpointError::AckResponseIncomplete)
         ) {
+            // X0X-0062: first-attempt success OR a non-timeout terminal error
+            // both prove the remote responded — reset the liveness tracker.
+            //
+            // Empty-response retry gap: an `AckResponseIncomplete` first
+            // attempt is NOT terminal — the peer reset/finished the response
+            // stream mid-exchange (`len=0`). Because ACK-v2 dedupes on the
+            // request id, reissuing the same id is duplicate-safe, so we fall
+            // through to the duplicate-safe retry below.
             self.record_ack_liveness_signal(*peer_id, AckLivenessSignal::Success)
                 .await;
             return first;
@@ -9409,6 +9450,8 @@ impl P2pEndpoint {
         let retry_timeout = Self::ack_timeout_retry_timeout(timeout_duration);
         if retry_timeout.is_zero() {
             self.record_ack_retry_outcome(*peer_id, AckOutcome::SenderRetryFailed);
+            // No retry was actually attempted; treat as a single timeout
+            // event for liveness purposes (no remote evidence either way).
             self.record_ack_liveness_signal(*peer_id, AckLivenessSignal::RetryAckTimeout)
                 .await;
             return first;
@@ -9434,9 +9477,22 @@ impl P2pEndpoint {
             Err(EndpointError::SendAdmissionRejected { reason }) => {
                 Err(EndpointError::SendAdmissionRejected { reason })
             }
-            Err(EndpointError::AckTimeout) => Err(EndpointError::AckTimeout),
-            Err(EndpointError::AckResponseIncomplete) => Err(EndpointError::AckResponseIncomplete),
+            Err(EndpointError::SendAdmissionTimeout) => Err(EndpointError::SendAdmissionTimeout),
+            Err(EndpointError::AckTimeout) => {
+                // X0X-0062 5th-round fix: SenderRetryFailed diagnostic AND
+                // liveness-counter increment / force-close were already
+                // recorded synchronously inside `send_ack_exchange_once_with_admission`.
+                Err(EndpointError::AckTimeout)
+            }
+            Err(EndpointError::AckResponseIncomplete) => {
+                // Empty-response retry gap: already recorded synchronously inside
+                // `send_ack_exchange_once_with_admission` via `record_ack_retry_failure_sync`.
+                Err(EndpointError::AckResponseIncomplete)
+            }
             Err(error) => {
+                // X0X-0062 P1.2: remote responded on retry with a non-timeout
+                // terminal outcome (Rejected, ConnectionClosed, invalid response).
+                // Path is alive — reset the tracker while recording SenderRetryFailed.
                 self.record_ack_retry_outcome(*peer_id, AckOutcome::SenderRetryFailed);
                 self.record_ack_liveness_signal(*peer_id, AckLivenessSignal::Success)
                     .await;
@@ -9641,6 +9697,7 @@ impl P2pEndpoint {
 
         let stable_id = connection.stable_id();
         let envelope = encode_ack_bidi_request(request_id, data);
+        let in_admission = std::sync::atomic::AtomicBool::new(false);
         let exchange = async {
             let open_started = Instant::now();
             let (mut send_stream, mut recv_stream) = connection
@@ -9663,7 +9720,10 @@ impl P2pEndpoint {
 
             // #360: run application admission right after open_bi and before writing
             // any bytes of the request envelope, inside the attempt's timeout budget.
-            if let Err(reason) = admission().await {
+            in_admission.store(true, Ordering::Release);
+            let admission_res = admission().await;
+            in_admission.store(false, Ordering::Release);
+            if let Err(reason) = admission_res {
                 let _ = send_stream.reset(crate::VarInt::from_u32(0));
                 return Err(EndpointError::SendAdmissionRejected { reason });
             }
@@ -9794,6 +9854,11 @@ impl P2pEndpoint {
         match timeout(timeout_duration, exchange).await {
             Ok(result) => result,
             Err(_) => {
+                if in_admission.load(Ordering::Acquire) {
+                    // Local admission callback overran the timeout before any
+                    // bytes were written: do NOT charge peer liveness or retry.
+                    return Err(EndpointError::SendAdmissionTimeout);
+                }
                 // X0X-0062 (5th-round fix): when the inner timeout fires, do
                 // the liveness bookkeeping HERE — synchronously, before any
                 // further `.await`. The outer caller can cancel us anywhere
@@ -14427,10 +14492,14 @@ mod tests {
             &shutdown,
             peer_id,
             1,
-            vec![1u8; 8],
+            [0x11; 16],
+            bytes::Bytes::from_static(&[1u8; 8]),
         )
         .await;
-        assert!(matches!(admission, Err(ReceiveRejectReason::Backpressured)));
+        assert!(matches!(
+            admission,
+            Err((ReceiveRejectReason::Backpressured, true))
+        ));
         assert!(
             diags.high_water_count() >= 1,
             "expected at least one saturation event, got {}",
@@ -26437,28 +26506,86 @@ mod tests {
                     .expect("recv ok");
                 assert_eq!(delivered.as_slice(), b"refused-on-retry");
 
-                // 3. Timeout during admission callback reports AckTimeout, never success.
-                let slow_err = a
-                    .send_with_receive_ack_with_admission(
-                        &b_peer,
-                        b"slow-admission",
-                        Duration::from_millis(120),
-                        || async {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .expect_err("slow admission must time out");
+                // 3. Timeout during admission callback reports SendAdmissionTimeout, never
+                //    success, writes zero bytes, and never penalizes peer liveness (even
+                //    after 6 consecutive local admission timeouts, the connection stays live).
+                let stable_id_before = a
+                    .inner
+                    .get_connection(&b_peer)
+                    .expect("get_connection ok")
+                    .expect("live connection before admission timeouts")
+                    .stable_id();
+                for _ in 0..6 {
+                    let slow_err = a
+                        .send_with_receive_ack_with_admission(
+                            &b_peer,
+                            b"slow-admission",
+                            Duration::from_millis(40),
+                            || async {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .expect_err("slow admission must time out");
+                    assert!(
+                        matches!(slow_err, EndpointError::SendAdmissionTimeout),
+                        "expected SendAdmissionTimeout when admission exceeds budget, got {slow_err:?}"
+                    );
+                }
                 assert!(
-                    matches!(slow_err, EndpointError::AckTimeout),
-                    "expected AckTimeout when admission exceeds budget, got {slow_err:?}"
-                );
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(120), b.recv())
+                    tokio::time::timeout(Duration::from_millis(80), b.recv())
                         .await
                         .is_err(),
                     "timed-out admission must not write payload"
+                );
+                assert_eq!(
+                    a.inner
+                        .get_connection(&b_peer)
+                        .expect("get_connection ok")
+                        .map(|c| c.stable_id()),
+                    Some(stable_id_before),
+                    "local admission timeouts must not close or rotate the peer connection"
+                );
+                a.send_with_receive_ack(&b_peer, b"still-alive", Duration::from_secs(2))
+                    .await
+                    .expect("connection must stay live after repeated admission timeouts");
+                let (_from, alive_msg) = tokio::time::timeout(Duration::from_secs(2), b.recv())
+                    .await
+                    .expect("recv still-alive")
+                    .expect("recv ok");
+                assert_eq!(alive_msg.as_slice(), b"still-alive");
+
+                // 4. Caller cancelling mid-admission writes zero bytes and keeps connection healthy.
+                let entered_cancel = Arc::new(tokio::sync::Notify::new());
+                let entered_cancel_hook = Arc::clone(&entered_cancel);
+                let a_cancel = a.clone();
+                let cancel_task = tokio::spawn(async move {
+                    let _ = a_cancel
+                        .send_with_receive_ack_with_admission(
+                            &b_peer,
+                            b"cancelled-mid-admission",
+                            Duration::from_secs(5),
+                            move || {
+                                let notify = Arc::clone(&entered_cancel_hook);
+                                async move {
+                                    notify.notify_one();
+                                    std::future::pending::<Result<(), String>>().await
+                                }
+                            },
+                        )
+                        .await;
+                });
+                tokio::time::timeout(Duration::from_secs(2), entered_cancel.notified())
+                    .await
+                    .expect("cancel admission entered");
+                cancel_task.abort();
+                let _ = cancel_task.await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(80), b.recv())
+                        .await
+                        .is_err(),
+                    "cancelled admission must not write payload"
                 );
 
                 a.shutdown().await;
@@ -26469,7 +26596,8 @@ mod tests {
             /// the application admits the payload; while the application queue is full,
             /// the sender gets `Backpressured` (retaining its retry obligation), and once
             /// capacity returns a retry with the same request_id delivers exactly once.
-            /// Shutdown before admission completes never yields `Accepted`.
+            /// Hook-originated `ConsumerGone` and >100 ms timeouts keep the connection
+            /// reader alive, and shutdown before admission completes never yields `Accepted`.
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
             async fn receive_ack_admission_handler_defers_accepted_and_allows_retry_once() {
                 let ((a_key, _a_peer), (b_key, b_peer)) = ordered_identities();
@@ -26482,26 +26610,32 @@ mod tests {
                     .expect("A connects to B");
 
                 // Bounded application admission queue of capacity 1, pre-filled to saturation.
-                let (app_tx, mut app_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
+                let (app_tx, mut app_rx) =
+                    tokio::sync::mpsc::channel::<([u8; 16], bytes::Bytes)>(1);
                 app_tx
-                    .try_send(bytes::Bytes::from_static(b"occupied"))
+                    .try_send(([0u8; 16], bytes::Bytes::from_static(b"occupied")))
                     .unwrap();
 
                 let app_tx_hook = app_tx.clone();
-                b.set_receive_ack_admission_handler(Arc::new(move |_peer, _gen, payload| {
-                    let tx = app_tx_hook.clone();
-                    Box::pin(async move {
-                        match tx.try_send(payload) {
-                            Ok(()) => Ok(()),
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                Err(ReceiveRejectReason::Backpressured)
+                let handler_calls = Arc::new(AtomicUsize::new(0));
+                let handler_calls_hook = Arc::clone(&handler_calls);
+                b.set_receive_ack_admission_handler(Arc::new(
+                    move |_peer, _gen, request_id, payload| {
+                        handler_calls_hook.fetch_add(1, Ordering::SeqCst);
+                        let tx = app_tx_hook.clone();
+                        Box::pin(async move {
+                            match tx.try_send((request_id, payload)) {
+                                Ok(()) => Ok(()),
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                    Err(ReceiveRejectReason::Backpressured)
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                    Err(ReceiveRejectReason::ConsumerGone)
+                                }
                             }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                Err(ReceiveRejectReason::ConsumerGone)
-                            }
-                        }
-                    })
-                }));
+                        })
+                    },
+                ));
 
                 let req_id: [u8; 16] = [0x5A; 16];
                 let payload = b"typed-direct-payload";
@@ -26533,7 +26667,10 @@ mod tests {
                 );
 
                 // Free capacity in the application queue; retry with the SAME request_id succeeds once.
-                assert_eq!(app_rx.recv().await.as_deref(), Some(b"occupied".as_slice()));
+                assert_eq!(
+                    app_rx.recv().await.map(|(_, p)| p).as_deref(),
+                    Some(b"occupied".as_slice())
+                );
                 a.send_with_receive_ack_with_request_id(
                     &b_peer,
                     req_id,
@@ -26542,14 +26679,17 @@ mod tests {
                 )
                 .await
                 .expect("retry after capacity returns must succeed");
-                assert_eq!(app_rx.recv().await.as_deref(), Some(payload.as_slice()));
+                let (admitted_id, admitted_payload) = app_rx.recv().await.expect("admitted item");
+                assert_eq!(admitted_id, req_id);
+                assert_eq!(admitted_payload.as_ref(), payload);
                 let (_from, received) = tokio::time::timeout(Duration::from_secs(2), b.recv())
                     .await
                     .expect("recv delivered")
                     .expect("recv ok");
                 assert_eq!(received.as_slice(), payload);
 
-                // Duplicate replay of the now-accepted request_id succeeds without redelivering.
+                // Duplicate replay of the now-accepted request_id succeeds without re-invoking hook or redelivering.
+                let calls_before_dup = handler_calls.load(Ordering::SeqCst);
                 a.send_with_receive_ack_with_request_id(
                     &b_peer,
                     req_id,
@@ -26558,6 +26698,11 @@ mod tests {
                 )
                 .await
                 .expect("idempotent replay succeeds");
+                assert_eq!(
+                    handler_calls.load(Ordering::SeqCst),
+                    calls_before_dup,
+                    "duplicate must not re-invoke admission hook"
+                );
                 assert!(app_rx.try_recv().is_err(), "duplicate must not re-admit");
                 assert!(
                     tokio::time::timeout(Duration::from_millis(100), b.recv())
@@ -26566,16 +26711,97 @@ mod tests {
                     "duplicate must not redeliver to recv()"
                 );
 
+                // Hook returning ConsumerGone must NOT kill the connection reader.
+                b.set_receive_ack_admission_handler(Arc::new(
+                    move |_peer, _gen, _req_id, _payload| {
+                        Box::pin(async { Err(ReceiveRejectReason::ConsumerGone) })
+                    },
+                ));
+                let gone_err = a
+                    .send_with_receive_ack(&b_peer, b"hook-consumer-gone", Duration::from_secs(2))
+                    .await
+                    .expect_err("hook ConsumerGone rejects send");
+                assert!(
+                    matches!(
+                        gone_err,
+                        EndpointError::ReceiveRejected {
+                            reason: ReceiveRejectReason::ConsumerGone
+                        }
+                    ),
+                    "expected ReceiveRejected(ConsumerGone), got {gone_err:?}"
+                );
+                // Switching hook back to Ok proves the connection reader stayed alive.
+                b.set_receive_ack_admission_handler(Arc::new(
+                    move |_peer, _gen, _req_id, _payload| Box::pin(async { Ok(()) }),
+                ));
+                a.send_with_receive_ack(&b_peer, b"reader-survived-gone", Duration::from_secs(2))
+                    .await
+                    .expect("connection reader must stay alive after hook ConsumerGone");
+                let (_from, survived_msg) = tokio::time::timeout(Duration::from_secs(2), b.recv())
+                    .await
+                    .expect("recv survived msg")
+                    .expect("recv ok");
+                assert_eq!(survived_msg.as_slice(), b"reader-survived-gone");
+
+                // Hook exceeding the 100 ms admission timeout yields Backpressured and allows retry.
+                let slow_once = Arc::new(AtomicUsize::new(0));
+                let slow_once_hook = Arc::clone(&slow_once);
+                b.set_receive_ack_admission_handler(Arc::new(
+                    move |_peer, _gen, _req_id, _payload| {
+                        let n = slow_once_hook.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async move {
+                            if n == 0 {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            Ok(())
+                        })
+                    },
+                ));
+                let slow_req: [u8; 16] = [0x7B; 16];
+                let timeout_err = a
+                    .send_with_receive_ack_with_request_id(
+                        &b_peer,
+                        slow_req,
+                        b"slow-hook-payload",
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .expect_err("hook >100ms must reject with Backpressured");
+                assert!(
+                    matches!(
+                        timeout_err,
+                        EndpointError::ReceiveRejected {
+                            reason: ReceiveRejectReason::Backpressured
+                        }
+                    ),
+                    "expected ReceiveRejected(Backpressured) on hook timeout, got {timeout_err:?}"
+                );
+                a.send_with_receive_ack_with_request_id(
+                    &b_peer,
+                    slow_req,
+                    b"slow-hook-payload",
+                    Duration::from_secs(2),
+                )
+                .await
+                .expect("retry after hook timeout must succeed");
+                let (_from, retried_msg) = tokio::time::timeout(Duration::from_secs(2), b.recv())
+                    .await
+                    .expect("recv retried msg")
+                    .expect("recv ok");
+                assert_eq!(retried_msg.as_slice(), b"slow-hook-payload");
+
                 // Shutdown while admission is blocked must NEVER yield Ok(()).
                 let entered = Arc::new(tokio::sync::Notify::new());
                 let entered_hook = Arc::clone(&entered);
-                b.set_receive_ack_admission_handler(Arc::new(move |_peer, _gen, _payload| {
-                    let entered_hook = Arc::clone(&entered_hook);
-                    Box::pin(async move {
-                        entered_hook.notify_one();
-                        std::future::pending::<Result<(), ReceiveRejectReason>>().await
-                    })
-                }));
+                b.set_receive_ack_admission_handler(Arc::new(
+                    move |_peer, _gen, _req_id, _payload| {
+                        let entered_hook = Arc::clone(&entered_hook);
+                        Box::pin(async move {
+                            entered_hook.notify_one();
+                            std::future::pending::<Result<(), ReceiveRejectReason>>().await
+                        })
+                    },
+                ));
 
                 let a_clone = a.clone();
                 let send_task = tokio::spawn(async move {
