@@ -12,23 +12,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Wave 4 Phase 4A-1 — CID pool 16, `InConnectionMigrationV1` (`0x50C6`), and normative NAT spec (#375, #384).**
-  Raises `CidQueue::LEN` (`5 -> 16`) and `LOC_CID_COUNT` (`8 -> 16`) with `CidQueue::spare_count()`, adds zero-length QUIC transport parameter `InConnectionMigrationV1` (`0x50C6`) with fail-closed 0-RTT rollback validation (`Connection::supports_in_connection_migration_v1()`), and authors `docs/rfcs/ant-quic-nat-traversal.md`.
+  Raises `CidQueue::LEN` (`5 -> 16`) and `LOC_CID_COUNT` (`8 -> 16`), adds zero-length QUIC transport parameter `InConnectionMigrationV1` (`0x50C6`) with fail-closed 0-RTT rollback validation (`Connection::supports_in_connection_migration_v1()`), and authors `docs/rfcs/ant-quic-nat-traversal.md`.
 - **Wave 4 Phase 4A-2 — Unified `MultiplexedUdpSocket` and single `InnerEndpoint` (#375, #385).**
-  Replaces the separate secondary relay Quinn endpoint with one unified `MultiplexedUdpSocket` supporting P7 single-process multi-port `extra_bind_slots`, validated `(remote_addr, local_slot)` path identity with `PendingSlotValidation` anti-hijack, disjoint process-internal synthetic ULA virtual paths (`fd00:53a0:5251::/48`) with intake/emission isolation, and dynamic per-path virtual MTU clamping.
+  Replaces the separate secondary relay Quinn endpoint with one unified `MultiplexedUdpSocket` supporting P7 single-process multi-port `P2pConfig::extra_bind_slots` (`NatTraversalConfig::extra_bind_slots`), `pub mod socket_slot` (`SocketSlotId`, `MAX_PHYSICAL_SLOTS`), `ServerConfig` / `ClientConfig::pin_to_physical_slot`, validated `(remote_addr, local_slot)` path identity with `PendingSlotValidation` anti-hijack, disjoint process-internal synthetic ULA virtual paths (`fd00:53a0:5251::/48`) with intake/emission isolation, and dynamic per-path virtual MTU clamping.
 - **Wave 3 Part B2 — Stateless Retry, Happy Eyeballs v3 family-health cache, and path-adaptive NAT keepalives (#374, #379).**
-  Adds opt-in stateless `Incoming::retry()` flood protection on relays, per-interface Happy Eyeballs v3 family-health caching, and path-adaptive NAT keepalives (`20–25 s` IPv4 NAT/CGNAT vs `50–60 s` native IPv6).
+  Adds opt-in stateless `Incoming::retry()` flood protection (`StatelessRetryPolicy`), per-interface Happy Eyeballs v3 family-health caching, and opt-in path-adaptive NAT keepalives (`KeepAlivePolicy::Adaptive(AdaptiveKeepAlive)`: `22 s` IPv4 NAT/CGNAT vs `55 s` native IPv6; default remains `KeepAlivePolicy::Fixed` at `15 s`).
 - **Non-blocking live-epoch lookup and runtime bootstrap mutation/blocklist APIs (#330, #361, #387).**
-  Adds `try_connection_live_epoch` and `add_bootstrap_node` / `remove_bootstrap_node` / `block_bootstrap_node` / `unblock_bootstrap_node` / `is_bootstrap_node_blocked` on `NatTraversalEndpoint`, `P2pEndpoint`, and `Node` (with IPv4-mapped normalization and auto-expiring timed blocks).
+  Adds `try_connection_live_epoch` and `block_bootstrap_node` / `unblock_bootstrap_node` / `is_bootstrap_node_blocked` on `NatTraversalEndpoint`, `P2pEndpoint`, and `Node` (with IPv4-mapped normalization and auto-expiring timed blocks), plus `remove_bootstrap_node` on `P2pEndpoint` and `Node` and `add_bootstrap_node` on `Node`.
 - **Sender and receiver ACK-v2 admission hooks (#360, #301, #388).**
   Adds `send_with_receive_ack_with_admission` / `send_with_receive_ack_with_request_id_and_admission` (`EndpointError::SendAdmissionRejected`, `EndpointError::SendAdmissionTimeout`) and `ReceiveAckAdmissionHandler` (`set_receive_ack_admission_handler` / `clear_receive_ack_admission_handler`) on `P2pEndpoint` and `Node` so applications can gate outbound writes before transmission and defer `Accepted` until application-layer admission completes.
 - **Accepted ADR-020 and ADR-021 (#382, #383).**
 
+### Changed
+
+- **Source-compatibility notes for downstream crates (`saorsa-gossip`, `x0x`):**
+  - `Transmit` adds public field `local_slot: SocketSlotId`.
+  - `EndpointError` (not `#[non_exhaustive]`) adds `SendAdmissionRejected { reason: String }` and `SendAdmissionTimeout`.
+  - `P2pConfig` adds public field `extra_bind_slots: Vec<SocketAddr>`; `NatTraversalConfig` adds `extra_bind_slots`, `stateless_retry`, and `keep_alive_policy`.
+
 ### Fixed
 
 - **MASQUE live relay session liveness and per-direction bandwidth limiting (#381, #386).**
-  Adds lock-free `SessionForwardingHandle` with monotonic `fetch_max` activity refresh and independent per-direction `DirectionRateLimiter` instances across all 9 live datagram, compressed-datagram, stream, and hybrid relay forwarding paths so active sessions no longer expire at `session_timeout` and `max_bandwidth_bps` is enforced without cross-direction starvation.
+  Adds lock-free `SessionForwardingHandle` with monotonic `fetch_max` activity refresh and independent per-direction `DirectionRateLimiter` instances across all live datagram, compressed-datagram, stream, and hybrid relay forwarding paths so active sessions no longer expire at `session_timeout` and `max_bandwidth_bps` is enforced without cross-direction starvation.
 - **`probe_peer` cancellation safety, lost-wakeup, and typed cached errors (#332, #387).**
   Replaces async probe-flight lock with synchronous `parking_lot::Mutex` + RAII `ProbeFlightGuard`, calls `notified_owned().enable()` before releasing the lock, and preserves all `EndpointError` variants losslessly in `CachedProbeOutcome`.
+- **Windows explicit IPv6 bind fallback (#385).**
+  Avoids setting `IPV6_V6ONLY=0` on explicit IPv6 binds and falls back cleanly when `quinn-udp` `setsockopt` fails.
 - **Replace unmaintained `chrono` with `time` (`RUSTSEC-2026-0543`, #380).**
 
 ## [0.30.0] - 2026-11-23
