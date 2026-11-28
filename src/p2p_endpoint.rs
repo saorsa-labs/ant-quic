@@ -2101,6 +2101,7 @@ enum CachedProbeOutcome {
     PeerNotFound(PeerId),
     ShuttingDown,
     Connection(String),
+    NatTraversal(String),
     Authentication(String),
     Config(String),
     AllStrategiesFailed(String),
@@ -2123,6 +2124,9 @@ impl CachedProbeOutcome {
             Self::PeerNotFound(peer_id) => Err(EndpointError::PeerNotFound(peer_id)),
             Self::ShuttingDown => Err(EndpointError::ShuttingDown),
             Self::Connection(msg) => Err(EndpointError::Connection(msg)),
+            Self::NatTraversal(msg) => Err(EndpointError::NatTraversal(
+                NatTraversalError::ConnectionFailed(msg),
+            )),
             Self::Authentication(msg) => Err(EndpointError::Authentication(msg)),
             Self::Config(msg) => Err(EndpointError::Config(msg)),
             Self::AllStrategiesFailed(msg) => Err(EndpointError::AllStrategiesFailed(msg)),
@@ -2145,6 +2149,7 @@ impl CachedProbeOutcome {
             | Self::PeerNotFound(_)
             | Self::ShuttingDown
             | Self::Connection(_)
+            | Self::NatTraversal(_)
             | Self::Authentication(_)
             | Self::Config(_)
             | Self::AllStrategiesFailed(_)
@@ -4973,6 +4978,9 @@ impl P2pEndpoint {
                 candidates.push(addr);
             }
         }
+
+        // Exclude blocked or explicitly removed bootstrap/coordinator addresses (#361).
+        candidates.retain(|addr| !self.inner.is_bootstrap_node_suppressed(*addr));
 
         // Filter out coordinators in cooldown (circuit-breaker).
         self.coordinator_health.filter_available(&candidates)
@@ -8501,7 +8509,7 @@ impl P2pEndpoint {
             Err(EndpointError::ShuttingDown) => CachedProbeOutcome::ShuttingDown,
             Err(EndpointError::Connection(msg)) => CachedProbeOutcome::Connection(msg.clone()),
             Err(EndpointError::NatTraversal(err)) => {
-                CachedProbeOutcome::Connection(err.to_string())
+                CachedProbeOutcome::NatTraversal(err.to_string())
             }
             Err(EndpointError::Authentication(msg)) => {
                 CachedProbeOutcome::Authentication(msg.clone())
@@ -11805,12 +11813,12 @@ impl P2pEndpoint {
     }
 
     /// Blocklist a bootstrap/coordinator node until `until` (or indefinitely when `None`) (#361).
+    ///
+    /// Preserves static and manual known-peer entries so a timed block (`Some(deadline)`)
+    /// automatically restores selectability once the deadline passes or upon
+    /// [`Self::unblock_bootstrap_node`].
     pub fn block_bootstrap_node(&self, addr: SocketAddr, until: Option<Instant>) {
         let _ = self.inner.block_bootstrap_node(addr, until);
-        if let Ok(mut manual) = self.manual_known_peer_udp_addrs.try_write() {
-            let normalized = crate::shared::normalize_socket_addr(addr);
-            manual.retain(|a| crate::shared::normalize_socket_addr(*a) != normalized);
-        }
     }
 
     /// Remove a bootstrap/coordinator node from the blocklist (#361).
@@ -26103,6 +26111,49 @@ mod tests {
                     P2pEndpoint::cacheable_probe_outcome(key, &probe_timeout).into_result(),
                     Err(EndpointError::ProbeTimeout)
                 ));
+
+                let nat_err = Err(EndpointError::NatTraversal(
+                    NatTraversalError::CoordinationFailed("coord failed".into()),
+                ));
+                assert!(matches!(
+                    P2pEndpoint::cacheable_probe_outcome(key, &nat_err).into_result(),
+                    Err(EndpointError::NatTraversal(_))
+                ));
+            }
+
+            /// #361: static `known_peers` and live `connected_peers` are filtered out of
+            /// `coordinator_candidates()` and `runtime_known_peer_udp_addrs()` when
+            /// blocked or removed, and a timed block auto-restores on expiry.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn p2p_endpoint_block_and_remove_suppress_static_and_coordinator_candidates() {
+                let seed: SocketAddr = "203.0.113.55:5483".parse().unwrap();
+                let config = P2pConfig::builder()
+                    .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                    .known_peer(seed)
+                    .build()
+                    .expect("build config");
+                let ep = P2pEndpoint::new(config).await.expect("create endpoint");
+
+                assert!(ep.runtime_known_peer_udp_addrs().contains(&seed));
+                assert!(ep.coordinator_candidates().await.contains(&seed));
+
+                // Timed block suppresses static known peer, then auto-restores after expiry.
+                ep.block_bootstrap_node(seed, Some(Instant::now() + Duration::from_millis(80)));
+                assert!(!ep.runtime_known_peer_udp_addrs().contains(&seed));
+                assert!(!ep.coordinator_candidates().await.contains(&seed));
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                assert!(ep.runtime_known_peer_udp_addrs().contains(&seed));
+                assert!(ep.coordinator_candidates().await.contains(&seed));
+
+                // Removal suppresses static known peer until explicit add_known_peer.
+                ep.remove_bootstrap_node(seed);
+                assert!(!ep.runtime_known_peer_udp_addrs().contains(&seed));
+                assert!(!ep.coordinator_candidates().await.contains(&seed));
+                ep.add_known_peer(seed).await;
+                assert!(ep.runtime_known_peer_udp_addrs().contains(&seed));
+                assert!(ep.coordinator_candidates().await.contains(&seed));
+
+                ep.shutdown().await;
             }
 
             /// #332: when S already has a live connection to Y and opens a MASQUE relay

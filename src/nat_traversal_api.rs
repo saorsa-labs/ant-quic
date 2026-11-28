@@ -5160,11 +5160,38 @@ impl NatTraversalEndpoint {
         addr: &SocketAddr,
         _rtt: Option<Duration>,
     ) {
-        if self.is_bootstrap_node_blocked(*addr) {
+        let normalized = normalize_socket_addr(*addr);
+        let now = Instant::now();
+        // Consistent lock order across all bootstrap mutation sites:
+        // blocked_bootstrap_nodes -> removed_bootstrap_nodes -> bootstrap_nodes -> successful_candidates.
+        let blocked = self.blocked_bootstrap_nodes.read();
+        let is_blocked = match blocked.get(&normalized) {
+            Some(None) => true,
+            Some(Some(until)) => now < *until,
+            None => false,
+        };
+        if is_blocked {
             return;
         }
+        let removed = self.removed_bootstrap_nodes.read();
+        if removed.contains(&normalized) {
+            return;
+        }
+        let mut bootstrap_nodes = self.bootstrap_nodes.write();
         self.successful_candidates.insert(peer_id, *addr);
-        let _ = self.add_bootstrap_node(*addr);
+        if !bootstrap_nodes
+            .iter()
+            .any(|b| normalize_socket_addr(b.address) == normalized)
+        {
+            bootstrap_nodes.push(BootstrapNode {
+                address: *addr,
+                last_seen: Instant::now(),
+                can_coordinate: true,
+                rtt: None,
+                coordination_count: 0,
+            });
+            info!("Added bootstrap node: {}", addr);
+        }
     }
 
     /// #262: seed every live connection's LOCAL NAT candidates from the
@@ -6088,9 +6115,9 @@ impl NatTraversalEndpoint {
         peer_id: PeerId,
         coordinator: SocketAddr,
     ) -> Result<(), NatTraversalError> {
-        if self.is_bootstrap_node_blocked(coordinator) {
+        if self.is_bootstrap_node_suppressed(coordinator) {
             return Err(NatTraversalError::CoordinationFailed(format!(
-                "coordinator {coordinator} is blocked"
+                "coordinator {coordinator} is blocked or removed"
             )));
         }
         let mut initiator_addrs = self
@@ -6387,9 +6414,12 @@ impl NatTraversalEndpoint {
     /// Add a new bootstrap node (clears any prior block or removal on this address).
     pub fn add_bootstrap_node(&self, address: SocketAddr) -> Result<(), NatTraversalError> {
         let normalized = normalize_socket_addr(address);
-        self.blocked_bootstrap_nodes.write().remove(&normalized);
-        self.removed_bootstrap_nodes.write().remove(&normalized);
-        // parking_lot::RwLock doesn't poison
+        let now = Instant::now();
+        let mut blocked = self.blocked_bootstrap_nodes.write();
+        blocked.retain(|_, until| until.is_none_or(|deadline| now < deadline));
+        blocked.remove(&normalized);
+        let mut removed = self.removed_bootstrap_nodes.write();
+        removed.remove(&normalized);
         let mut bootstrap_nodes = self.bootstrap_nodes.write();
 
         // Check if already exists
@@ -6412,8 +6442,8 @@ impl NatTraversalEndpoint {
     /// Remove a bootstrap node so it is no longer used as a coordinator or bootstrap candidate (#361).
     pub fn remove_bootstrap_node(&self, address: SocketAddr) -> Result<(), NatTraversalError> {
         let normalized = normalize_socket_addr(address);
+        let _blocked = self.blocked_bootstrap_nodes.read();
         self.removed_bootstrap_nodes.write().insert(normalized);
-        // parking_lot::RwLock doesn't poison
         let mut bootstrap_nodes = self.bootstrap_nodes.write();
         bootstrap_nodes.retain(|b| normalize_socket_addr(b.address) != normalized);
         self.successful_candidates
@@ -6424,32 +6454,34 @@ impl NatTraversalEndpoint {
 
     /// Blocklist a bootstrap/coordinator node until `until` (or indefinitely when `None`) (#361).
     ///
-    /// Removes the address from active bootstrap candidates, prunes matching cached
-    /// coordinator addresses, and refuses internal coordination dials to it until
-    /// `until` elapses or [`Self::unblock_bootstrap_node`] / [`Self::add_bootstrap_node`] is called.
+    /// Keeps existing `bootstrap_nodes` / `removed_bootstrap_nodes` membership intact so that
+    /// a timed block (`Some(deadline)`) automatically restores selectability once `deadline`
+    /// elapses (or upon [`Self::unblock_bootstrap_node`]), while actively gating all selection,
+    /// discovery, and coordination dial paths for the duration of the block.
     pub fn block_bootstrap_node(
         &self,
         address: SocketAddr,
         until: Option<Instant>,
     ) -> Result<(), NatTraversalError> {
         let normalized = normalize_socket_addr(address);
-        self.blocked_bootstrap_nodes
-            .write()
-            .insert(normalized, until);
-        self.removed_bootstrap_nodes.write().insert(normalized);
-        let mut bootstrap_nodes = self.bootstrap_nodes.write();
-        bootstrap_nodes.retain(|b| normalize_socket_addr(b.address) != normalized);
-        self.successful_candidates
-            .retain(|_, addr| normalize_socket_addr(*addr) != normalized);
+        let now = Instant::now();
+        let mut blocked = self.blocked_bootstrap_nodes.write();
+        blocked.retain(|_, exp| exp.is_none_or(|deadline| now < deadline));
+        blocked.insert(normalized, until);
         info!("Blocked bootstrap node: {}", address);
         Ok(())
     }
 
     /// Remove a bootstrap/coordinator node from the blocklist (#361).
+    ///
+    /// Does not undo an explicit [`Self::remove_bootstrap_node`]; call
+    /// [`Self::add_bootstrap_node`] to re-admit a removed address.
     pub fn unblock_bootstrap_node(&self, address: SocketAddr) -> Result<(), NatTraversalError> {
         let normalized = normalize_socket_addr(address);
-        self.blocked_bootstrap_nodes.write().remove(&normalized);
-        self.removed_bootstrap_nodes.write().remove(&normalized);
+        let now = Instant::now();
+        let mut blocked = self.blocked_bootstrap_nodes.write();
+        blocked.retain(|_, exp| exp.is_none_or(|deadline| now < deadline));
+        blocked.remove(&normalized);
         info!("Unblocked bootstrap node: {}", address);
         Ok(())
     }
@@ -6477,7 +6509,7 @@ impl NatTraversalEndpoint {
         self.bootstrap_nodes
             .read()
             .iter()
-            .filter(|n| !self.is_bootstrap_node_blocked(n.address))
+            .filter(|n| !self.is_bootstrap_node_suppressed(n.address))
             .cloned()
             .collect()
     }
@@ -9300,6 +9332,8 @@ impl NatTraversalEndpoint {
     ///
     /// `live_epoch` advances every time a connection enters `Live`, including when a
     /// previously superseded generation is restored via `WinnerUnavailableFallback`.
+    /// Under the single-Live-entry lifecycle invariant this matches the generation
+    /// returned by `current_connection_generation`.
     pub fn try_connection_live_epoch(&self, peer_id: &PeerId) -> Option<(u64, u64)> {
         self.connection_lifecycle
             .read()
@@ -13745,9 +13779,9 @@ impl NatTraversalEndpoint {
         peer_id: PeerId,
         coordinator: SocketAddr,
     ) -> Result<(), NatTraversalError> {
-        if self.is_bootstrap_node_blocked(coordinator) {
+        if self.is_bootstrap_node_suppressed(coordinator) {
             return Err(NatTraversalError::CoordinationFailed(format!(
-                "coordinator {coordinator} is blocked"
+                "coordinator {coordinator} is blocked or removed"
             )));
         }
         if self.event_tx.is_some() {
@@ -21004,7 +21038,10 @@ mod tests {
             );
 
             // Confirm the epoch changed before any consumer drained queued lifecycle events.
-            drop(event_rx);
+            assert!(
+                event_rx.try_recv().is_ok(),
+                "expected queued lifecycle/traversal events not yet drained when live epoch updated"
+            );
 
             drop((conn_a, conn_b));
             let _ = endpoint.shutdown().await;
@@ -21013,7 +21050,8 @@ mod tests {
 
         /// #361: removing or blocklisting a bootstrap address prevents coordinator selection
         /// and coordination requests (including across IPv4/IPv4-mapped IPv6 spellings),
-        /// while re-adding or unblocking restores it cleanly.
+        /// timed blocks auto-expire without re-adding, removals stay durable across direct
+        /// connections and unblocks, and explicit re-add restores cleanly.
         #[tokio::test]
         async fn bootstrap_node_remove_and_blocklist_prevent_coordination_and_restore() {
             let endpoint = NatTraversalEndpoint::new(loopback_shutdown_test_config(), None, None)
@@ -21027,7 +21065,7 @@ mod tests {
             assert!(endpoint.bootstrap_addresses().contains(&seed_v4));
             assert_eq!(endpoint.preferred_coordinator(), Some(seed_v4));
 
-            // Block via IPv4-mapped spelling; IPv4 address must be evicted and refused.
+            // Indefinite block via IPv4-mapped spelling excludes the IPv4 address.
             endpoint
                 .block_bootstrap_node(seed_v6_mapped, None)
                 .expect("block seed");
@@ -21050,27 +21088,56 @@ mod tests {
                 "expected blocked coordinator error, got: {coord_err}"
             );
 
-            // Explicit unblock + re-add restores the coordinator.
+            // Explicit unblock restores selectability (entry was preserved in bootstrap_nodes).
             endpoint
                 .unblock_bootstrap_node(seed_v4)
                 .expect("unblock seed");
             assert!(!endpoint.is_bootstrap_node_blocked(seed_v4));
-            endpoint.add_bootstrap_node(seed_v4).expect("re-add seed");
             assert_eq!(endpoint.preferred_coordinator(), Some(seed_v4));
 
-            // Timed block expires cleanly.
-            let expired = Instant::now() - Duration::from_millis(1);
+            // Future timed block suppresses while active and auto-restores after expiry
+            // WITHOUT calling add_bootstrap_node.
             endpoint
-                .block_bootstrap_node(seed_v4, Some(expired))
-                .expect("set expired block");
+                .block_bootstrap_node(seed_v4, Some(Instant::now() + Duration::from_millis(80)))
+                .expect("set timed block");
+            assert!(endpoint.is_bootstrap_node_blocked(seed_v4));
+            assert!(endpoint.bootstrap_addresses().is_empty());
+            assert_eq!(endpoint.preferred_coordinator(), None);
+            tokio::time::sleep(Duration::from_millis(120)).await;
             assert!(!endpoint.is_bootstrap_node_blocked(seed_v4));
+            assert!(endpoint.bootstrap_addresses().contains(&seed_v4));
+            assert_eq!(endpoint.preferred_coordinator(), Some(seed_v4));
 
-            // Remove via mapped spelling removes normalized entry.
-            endpoint.add_bootstrap_node(seed_v4).expect("re-add");
+            // Durable removal: remove via mapped spelling, then direct connection + block/unblock
+            // must NOT resurrect it until explicit add_bootstrap_node.
             endpoint
                 .remove_bootstrap_node(seed_v6_mapped)
                 .expect("remove via mapped spelling");
             assert!(endpoint.bootstrap_addresses().is_empty());
+            assert!(endpoint.is_bootstrap_node_suppressed(seed_v4));
+            endpoint.record_bootstrap_direct_connection(peer, &seed_v4, None);
+            assert!(
+                endpoint.bootstrap_addresses().is_empty(),
+                "record_bootstrap_direct_connection must not resurrect a removed bootstrap node"
+            );
+            endpoint
+                .block_bootstrap_node(seed_v4, None)
+                .expect("block removed seed");
+            endpoint
+                .unblock_bootstrap_node(seed_v4)
+                .expect("unblock removed seed");
+            assert!(
+                endpoint.is_bootstrap_node_suppressed(seed_v4),
+                "unblock must not clear an explicit removal"
+            );
+            assert!(endpoint.bootstrap_addresses().is_empty());
+
+            // Explicit add_bootstrap_node clears removal and restores coordinator selection.
+            endpoint
+                .add_bootstrap_node(seed_v4)
+                .expect("explicit re-add");
+            assert!(!endpoint.is_bootstrap_node_suppressed(seed_v4));
+            assert_eq!(endpoint.preferred_coordinator(), Some(seed_v4));
 
             let _ = endpoint.shutdown().await;
         }
