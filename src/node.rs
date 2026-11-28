@@ -813,6 +813,65 @@ impl Node {
             .map_err(NodeError::Endpoint)
     }
 
+    /// Send data with ACK-v2 receipt, running `admission` after `open_bi` and before
+    /// writing the payload on every attempt (including retries) (#360).
+    ///
+    /// A refusal from `admission` resets the opened stream without writing, skips retries,
+    /// and returns `NodeError::Endpoint(EndpointError::SendAdmissionRejected { reason })`.
+    pub async fn send_with_receive_ack_with_admission<F, Fut>(
+        &self,
+        peer_id: &PeerId,
+        data: &[u8],
+        timeout: Duration,
+        admission: F,
+    ) -> Result<(), NodeError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        self.inner
+            .send_with_receive_ack_with_admission(peer_id, data, timeout, admission)
+            .await
+            .map_err(NodeError::Endpoint)
+    }
+
+    /// Same as [`Node::send_with_receive_ack_with_admission`] with a caller-supplied
+    /// ACK-v2 request id (#360).
+    pub async fn send_with_receive_ack_with_request_id_and_admission<F, Fut>(
+        &self,
+        peer_id: &PeerId,
+        request_id: [u8; 16],
+        data: &[u8],
+        timeout: Duration,
+        admission: F,
+    ) -> Result<(), NodeError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        self.inner
+            .send_with_receive_ack_with_request_id_and_admission(
+                peer_id, request_id, data, timeout, admission,
+            )
+            .await
+            .map_err(NodeError::Endpoint)
+    }
+
+    /// Install an application-level receive admission handler invoked before ACK-v2
+    /// sends `Accepted` (#301).
+    ///
+    /// Returning `Err(ReceiveRejectReason::Backpressured)` defers acceptance without
+    /// delivering to `recv()` or caching a permanent rejection, so the sender retains
+    /// its retry obligation and delivers exactly once after capacity returns.
+    pub fn set_receive_ack_admission_handler(&self, handler: crate::ReceiveAckAdmissionHandler) {
+        self.inner.set_receive_ack_admission_handler(handler);
+    }
+
+    /// Clear any previously installed receive ACK admission handler (#301).
+    pub fn clear_receive_ack_admission_handler(&self) {
+        self.inner.clear_receive_ack_admission_handler();
+    }
+
     /// Actively probe peer liveness and measure round-trip time.
     ///
     /// Sends a lightweight probe envelope and waits for the peer's reader task
