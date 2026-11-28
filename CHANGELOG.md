@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Wave 4 Phase 4A-2 — Unified `MultiplexedUdpSocket` and single `InnerEndpoint` (#375, #385).**
   Replaces the separate secondary relay Quinn endpoint with one unified `MultiplexedUdpSocket` supporting P7 single-process multi-port `P2pConfig::extra_bind_slots` (`NatTraversalConfig::extra_bind_slots`), `pub mod socket_slot` (`SocketSlotId`, `MAX_PHYSICAL_SLOTS`), `ServerConfig` / `ClientConfig::pin_to_physical_slot`, validated `(remote_addr, local_slot)` path identity with `PendingSlotValidation` anti-hijack, disjoint process-internal synthetic ULA virtual paths (`fd00:53a0:5251::/48`) with intake/emission isolation, and dynamic per-path virtual MTU clamping.
 - **Wave 3 Part B2 — Stateless Retry, Happy Eyeballs v3 family-health cache, and path-adaptive NAT keepalives (#374, #379).**
-  Adds opt-in stateless `Incoming::retry()` flood protection (`StatelessRetryPolicy`), per-interface Happy Eyeballs v3 family-health caching, and opt-in path-adaptive NAT keepalives (`KeepAlivePolicy::Adaptive(AdaptiveKeepAlive)`: `22 s` IPv4 NAT/CGNAT vs `55 s` native IPv6; default remains `KeepAlivePolicy::Fixed` at `15 s`).
+  Adds opt-in stateless `Incoming::retry()` flood protection (`StatelessRetryPolicy`), per-interface Happy Eyeballs v3 family-health caching, and opt-in path-adaptive NAT keepalives (`KeepAlivePolicy::PathAdaptive(AdaptiveKeepAlive)` / `KeepAlivePolicy::path_adaptive()`: `22 s` IPv4 NAT/CGNAT vs `55 s` native IPv6; default remains `KeepAlivePolicy::Fixed` at `15 s`).
 - **Non-blocking live-epoch lookup and runtime bootstrap mutation/blocklist APIs (#330, #361, #387).**
   Adds `try_connection_live_epoch` and `block_bootstrap_node` / `unblock_bootstrap_node` / `is_bootstrap_node_blocked` on `NatTraversalEndpoint`, `P2pEndpoint`, and `Node` (with IPv4-mapped normalization and auto-expiring timed blocks), plus `remove_bootstrap_node` on `P2pEndpoint` and `Node` and `add_bootstrap_node` on `Node`.
 - **Sender and receiver ACK-v2 admission hooks (#360, #301, #388).**
@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Source-compatibility notes for downstream crates (`saorsa-gossip`, `x0x`):**
   - `Transmit` adds public field `local_slot: SocketSlotId`.
   - `EndpointError` (not `#[non_exhaustive]`) adds `SendAdmissionRejected { reason: String }` and `SendAdmissionTimeout`.
-  - `P2pConfig` adds public field `extra_bind_slots: Vec<SocketAddr>`; `NatTraversalConfig` adds `extra_bind_slots`, `stateless_retry`, and `keep_alive_policy`.
+  - `ConfigError` (not `#[non_exhaustive]`) adds `InvalidBindSlots(String)`.
+  - `P2pConfig` adds public field `extra_bind_slots: Vec<SocketAddr>`; `NatConfig` adds `stateless_retry` and `keep_alive_policy`; `NatTraversalConfig` adds `extra_bind_slots`, `stateless_retry`, and `keep_alive_policy`.
 
 ### Fixed
 
