@@ -5133,11 +5133,23 @@ impl NatTraversalEndpoint {
     }
 
     pub fn bootstrap_addresses(&self) -> Vec<SocketAddr> {
+        let now = Instant::now();
+        // Consistent lock order: blocked -> removed -> bootstrap_nodes.
+        let blocked = self.blocked_bootstrap_nodes.read();
+        let removed = self.removed_bootstrap_nodes.read();
         self.bootstrap_nodes
             .read()
             .iter()
             .map(|n| n.address)
-            .filter(|addr| !self.is_bootstrap_node_blocked(*addr))
+            .filter(|addr| {
+                let normalized = normalize_socket_addr(*addr);
+                let is_blocked = match blocked.get(&normalized) {
+                    Some(None) => true,
+                    Some(Some(until)) => now < *until,
+                    None => false,
+                };
+                !is_blocked && !removed.contains(&normalized)
+            })
             .collect()
     }
 
@@ -5146,7 +5158,7 @@ impl NatTraversalEndpoint {
             .get(&peer_id)
             .map(|v| *v.value())
             .or_else(|| self.connections.get(&peer_id).map(|c| c.remote_address()))
-            .filter(|addr| !self.is_bootstrap_node_blocked(*addr))
+            .filter(|addr| !self.is_bootstrap_node_suppressed(*addr))
     }
 
     pub fn preferred_coordinator(&self) -> Option<SocketAddr> {
@@ -6506,10 +6518,22 @@ impl NatTraversalEndpoint {
     }
 
     fn active_bootstrap_nodes_snapshot(&self) -> Vec<BootstrapNode> {
+        let now = Instant::now();
+        // Consistent lock order: blocked -> removed -> bootstrap_nodes.
+        let blocked = self.blocked_bootstrap_nodes.read();
+        let removed = self.removed_bootstrap_nodes.read();
         self.bootstrap_nodes
             .read()
             .iter()
-            .filter(|n| !self.is_bootstrap_node_suppressed(n.address))
+            .filter(|n| {
+                let normalized = normalize_socket_addr(n.address);
+                let is_blocked = match blocked.get(&normalized) {
+                    Some(None) => true,
+                    Some(Some(until)) => now < *until,
+                    None => false,
+                };
+                !is_blocked && !removed.contains(&normalized)
+            })
             .cloned()
             .collect()
     }
