@@ -402,7 +402,7 @@ pub use p2p_endpoint::{
     AckStageDiagnosticsSnapshot, AckStageLatencySnapshot, ConnectionHealth, ConnectionMetrics,
     ConnectionTransportStats, DataChannelDiagnosticsSnapshot, DirectPathStatus,
     DirectPathUnavailableReason, DisconnectReason, EndpointError, EndpointStats, P2pEndpoint,
-    P2pEvent, PeerConnection, PeerLifecycleEvent, TraversalPhase,
+    P2pEvent, PeerConnection, PeerLifecycleEvent, ReceiveAckAdmissionHandler, TraversalPhase,
 };
 
 /// P2P configuration with builder pattern
