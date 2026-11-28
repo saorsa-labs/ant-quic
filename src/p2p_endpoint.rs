@@ -2137,6 +2137,8 @@ enum CachedProbeOutcome {
     NoAddress,
     AckTimeout,
     AckResponseIncomplete,
+    SendAdmissionRejected(String),
+    SendAdmissionTimeout,
     AlreadyConnected(PeerId),
     OperationTimeout,
 }
@@ -2162,6 +2164,10 @@ impl CachedProbeOutcome {
             Self::NoAddress => Err(EndpointError::NoAddress),
             Self::AckTimeout => Err(EndpointError::AckTimeout),
             Self::AckResponseIncomplete => Err(EndpointError::AckResponseIncomplete),
+            Self::SendAdmissionRejected(reason) => {
+                Err(EndpointError::SendAdmissionRejected { reason })
+            }
+            Self::SendAdmissionTimeout => Err(EndpointError::SendAdmissionTimeout),
             Self::AlreadyConnected(peer_id) => Err(EndpointError::AlreadyConnected(peer_id)),
             Self::OperationTimeout => Err(EndpointError::Timeout),
         }
@@ -2185,6 +2191,8 @@ impl CachedProbeOutcome {
             | Self::NoAddress
             | Self::AckTimeout
             | Self::AckResponseIncomplete
+            | Self::SendAdmissionRejected(_)
+            | Self::SendAdmissionTimeout
             | Self::AlreadyConnected(_)
             | Self::OperationTimeout => PROBE_FAILURE_CACHE_TTL,
         }
@@ -8627,6 +8635,10 @@ impl P2pEndpoint {
             Err(EndpointError::NoAddress) => CachedProbeOutcome::NoAddress,
             Err(EndpointError::AckTimeout) => CachedProbeOutcome::AckTimeout,
             Err(EndpointError::AckResponseIncomplete) => CachedProbeOutcome::AckResponseIncomplete,
+            Err(EndpointError::SendAdmissionRejected { reason }) => {
+                CachedProbeOutcome::SendAdmissionRejected(reason.clone())
+            }
+            Err(EndpointError::SendAdmissionTimeout) => CachedProbeOutcome::SendAdmissionTimeout,
             Err(EndpointError::AlreadyConnected(peer_id)) => {
                 CachedProbeOutcome::AlreadyConnected(*peer_id)
             }
