@@ -742,11 +742,11 @@ impl MasqueRelayServer {
         session_id: u64,
         connection: QuicConnection,
     ) {
-        // Get the UDP socket for this session
-        let udp_socket = {
+        // Get the UDP socket and lock-free forwarding handle for this session
+        let (udp_socket, forwarding) = {
             let sessions = self.sessions.read().await;
             match sessions.get(&session_id) {
-                Some(s) => s.udp_socket().cloned(),
+                Some(s) => (s.udp_socket().cloned(), s.forwarding_handle()),
                 None => {
                     tracing::warn!(session_id, "Cannot start forwarding: session not found");
                     return;
@@ -773,6 +773,8 @@ impl MasqueRelayServer {
         let server3 = Arc::clone(self);
         let socket2 = Arc::clone(&socket);
         let conn2 = connection.clone();
+        let forwarding_out = forwarding.clone();
+        let forwarding_in = forwarding;
 
         // Run both directions concurrently; exit when either side finishes.
         // Third arm: periodic relay-traffic heartbeat so external test harnesses
@@ -785,6 +787,11 @@ impl MasqueRelayServer {
                 loop {
                     match socket.recv_from(&mut buf).await {
                         Ok((len, source)) => {
+                            forwarding_out.touch_activity();
+                            if !forwarding_out.check_rate_limit(len) {
+                                server.stats.record_rate_limit();
+                                continue;
+                            }
                             let payload = Bytes::copy_from_slice(&buf[..len]);
                             tracing::trace!(
                                 session_id,
@@ -851,8 +858,13 @@ impl MasqueRelayServer {
                             let mut cursor = data.clone();
                             match UncompressedDatagram::decode(&mut cursor) {
                                 Ok(datagram) => {
+                                    forwarding_in.touch_activity();
                                     let target = datagram.target;
                                     let payload = &datagram.payload;
+                                    if !forwarding_in.check_rate_limit(payload.len()) {
+                                        server2.stats.record_rate_limit();
+                                        continue;
+                                    }
                                     tracing::trace!(
                                         session_id,
                                         target = %target,
@@ -973,10 +985,10 @@ impl MasqueRelayServer {
         // session and then could not serve it, so the client must see an error and
         // re-establish. A graceful finish here would look to the client like a relay
         // session that opened and closed normally, having forwarded nothing.
-        let udp_socket = {
+        let (udp_socket, forwarding) = {
             let sessions = self.sessions.read().await;
             match sessions.get(&session_id) {
-                Some(s) => s.udp_socket().cloned(),
+                Some(s) => (s.udp_socket().cloned(), s.forwarding_handle()),
                 None => {
                     tracing::warn!(
                         session_id,
@@ -1014,6 +1026,9 @@ impl MasqueRelayServer {
 
         // `true` once the forwarding loop ends with no half-written frame on the
         // send stream, which is the only state in which a graceful finish is safe.
+        let forwarding_out = forwarding.clone();
+        let forwarding_in = forwarding;
+
         let send_stream_intact = tokio::select! {
             // Direction 1: UDP → Stream (target → relay → client)
             intact = async {
@@ -1021,6 +1036,11 @@ impl MasqueRelayServer {
                 loop {
                     match socket.recv_from(&mut buf).await {
                         Ok((len, source)) => {
+                            forwarding_out.touch_activity();
+                            if !forwarding_out.check_rate_limit(len) {
+                                stats.record_rate_limit();
+                                continue;
+                            }
                             let payload = Bytes::copy_from_slice(&buf[..len]);
                             tracing::trace!(
                                 session_id, source = %source, len,
@@ -1103,6 +1123,11 @@ impl MasqueRelayServer {
                     let mut cursor = Bytes::from(frame_buf);
                     match UncompressedDatagram::decode(&mut cursor) {
                         Ok(datagram) => {
+                            forwarding_in.touch_activity();
+                            if !forwarding_in.check_rate_limit(datagram.payload.len()) {
+                                stats2.record_rate_limit();
+                                continue;
+                            }
                             tracing::trace!(
                                 session_id, target = %datagram.target,
                                 len = datagram.payload.len(),
@@ -1371,10 +1396,10 @@ impl MasqueRelayServer {
         let uncompressed_ctx = Arc::new(AtomicU64::new(if mux_v1 { UNASSIGNED_CTX } else { 0 }));
         let lane = Arc::new(lane);
 
-        let udp_socket = {
+        let (udp_socket, forwarding) = {
             let sessions = self.sessions.read().await;
             match sessions.get(&session_id) {
-                Some(s) => s.udp_socket().cloned(),
+                Some(s) => (s.udp_socket().cloned(), s.forwarding_handle()),
                 None => {
                     tracing::warn!(
                         session_id,
@@ -1428,6 +1453,9 @@ impl MasqueRelayServer {
         let lane_stream = Arc::clone(&lane);
         let uncompressed_ctx_out = Arc::clone(&uncompressed_ctx);
         let uncompressed_ctx_stream = Arc::clone(&uncompressed_ctx);
+        let forwarding_out = forwarding.clone();
+        let forwarding_stream = forwarding.clone();
+        let forwarding_dgram = forwarding;
 
         let send_stream_intact = tokio::select! {
             // Direction 1: UDP → Client (datagram lane for <= P_max short-header, stream lane otherwise)
@@ -1437,6 +1465,11 @@ impl MasqueRelayServer {
                     match Self::udp_recv_with_ecn(&socket, udp_state_out.as_deref(), &mut buf).await {
                         Ok(packets) => {
                             for (payload, source, ecn) in packets {
+                                forwarding_out.touch_activity();
+                                if !forwarding_out.check_rate_limit(payload.len()) {
+                                    stats_out.record_rate_limit();
+                                    continue;
+                                }
                                 let mut sent_via_datagram = false;
                                 let mut sent_bytes = 0usize;
 
@@ -1751,6 +1784,11 @@ impl MasqueRelayServer {
 
                     let mut cursor = Bytes::from(frame_buf);
                     if let Ok(datagram) = UncompressedDatagram::decode(&mut cursor) {
+                        forwarding_stream.touch_activity();
+                        if !forwarding_stream.check_rate_limit(datagram.payload.len()) {
+                            stats_stream_in.record_rate_limit();
+                            continue;
+                        }
                         stats_stream_in.record_bytes(datagram.payload.len() as u64);
                         stats_stream_in.record_datagram();
                         if let Err(e) = socket_stream.send_to(&datagram.payload, datagram.target).await {
@@ -1798,6 +1836,11 @@ impl MasqueRelayServer {
                     if let Some((target, ecn)) = comp_target {
                         let mut cursor = data;
                         if let Ok(comp) = CompressedDatagram::decode(&mut cursor) {
+                            forwarding_dgram.touch_activity();
+                            if !forwarding_dgram.check_rate_limit(comp.payload.len()) {
+                                stats_dgram_in.record_rate_limit();
+                                continue;
+                            }
                             stats_dgram_in.record_bytes(comp.payload.len() as u64);
                             stats_dgram_in.record_datagram();
                             if let Err(e) = Self::udp_send_with_ecn(
@@ -1822,6 +1865,11 @@ impl MasqueRelayServer {
 
                     let mut cursor = data;
                     if let Ok(datagram) = UncompressedDatagram::decode(&mut cursor) {
+                        forwarding_dgram.touch_activity();
+                        if !forwarding_dgram.check_rate_limit(datagram.payload.len()) {
+                            stats_dgram_in.record_rate_limit();
+                            continue;
+                        }
                         stats_dgram_in.record_bytes(datagram.payload.len() as u64);
                         stats_dgram_in.record_datagram();
                         if let Err(e) = socket_dgram.send_to(&datagram.payload, datagram.target).await {
@@ -4253,5 +4301,127 @@ mod tests {
             !mux_entry_present_for_test(client_id),
             "dead connection's mux entry must be pruned cleanly"
         );
+    }
+
+    /// #381: active stream relay traffic must refresh `last_activity` so
+    /// `cleanup_expired_sessions()` only reaps truly idle sessions, never an
+    /// active stream that outlives `session_timeout`.
+    #[tokio::test]
+    async fn active_stream_relay_session_is_not_reaped_by_idle_timeout() {
+        let mut config = MasqueRelayConfig::default();
+        config.session_config.session_timeout = Duration::from_millis(120);
+        let server = Arc::new(MasqueRelayServer::new(
+            config,
+            "127.0.0.1:9000".parse().unwrap(),
+        ));
+        let (session_id, relay_udp_addr) = live_session_with_socket(&server).await;
+
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (client_conn, relay_conn) = relay_loopback_pair().await;
+
+        let server_clone = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move {
+            let (send, recv) = relay_conn.accept_bi().await.unwrap();
+            server_clone
+                .run_stream_forwarding_loop(session_id, send, recv)
+                .await;
+        });
+
+        let (mut c_send, c_recv) = client_conn.open_bi().await.unwrap();
+
+        // Keep sending packets across 220ms (> 120ms idle timeout).
+        for i in 0..4u8 {
+            let dgram = UncompressedDatagram::new(
+                VarInt::from_u32(0),
+                target_addr,
+                Bytes::from(vec![i; 32]),
+            )
+            .encode();
+            write_frame(&mut c_send, &dgram).await;
+            let mut buf = [0u8; 256];
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+                    .await
+                    .expect("target recv timeout")
+                    .expect("target recv ok");
+            assert_eq!(n, 32);
+            assert_eq!(from, relay_udp_addr);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                server.cleanup_expired_sessions().await,
+                0,
+                "active session must not be reaped at tick {i}"
+            );
+        }
+
+        // Now stay idle past the 120ms timeout: cleanup must reap it.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(
+            server.cleanup_expired_sessions().await,
+            1,
+            "idle session must be reaped after session_timeout elapses"
+        );
+
+        drop((c_send, c_recv, client_conn));
+        let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+    }
+
+    /// #381: live stream relay enforces per-session `bandwidth_limit` and records
+    /// `rate_limit_rejections` when exceeded.
+    #[tokio::test]
+    async fn live_stream_relay_enforces_bandwidth_rate_limit() {
+        let mut config = MasqueRelayConfig::default();
+        config.session_config.bandwidth_limit = 200; // 200 bytes/sec
+        let server = Arc::new(MasqueRelayServer::new(
+            config,
+            "127.0.0.1:9000".parse().unwrap(),
+        ));
+        let (session_id, _relay_udp_addr) = live_session_with_socket(&server).await;
+
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (client_conn, relay_conn) = relay_loopback_pair().await;
+
+        let server_clone = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move {
+            let (send, recv) = relay_conn.accept_bi().await.unwrap();
+            server_clone
+                .run_stream_forwarding_loop(session_id, send, recv)
+                .await;
+        });
+
+        let (mut c_send, _c_recv) = client_conn.open_bi().await.unwrap();
+        let payload = Bytes::from(vec![0xAB; 150]);
+        let dgram = UncompressedDatagram::new(VarInt::from_u32(0), target_addr, payload).encode();
+
+        // First 150B packet fits within 200B/s budget.
+        write_frame(&mut c_send, &dgram).await;
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+            .await
+            .expect("first packet must be forwarded")
+            .expect("target recv ok");
+        assert_eq!(n, 150);
+
+        // Second 150B packet in the same 1s window exceeds 200B/s and must be rate-limited.
+        write_frame(&mut c_send, &dgram).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), target.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "rate-limited second packet must not be forwarded"
+        );
+        assert!(
+            server
+                .stats()
+                .rate_limit_rejections
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "rate_limit_rejections counter must increment"
+        );
+
+        drop((c_send, client_conn));
+        let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
     }
 }

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use crate::VarInt;
@@ -43,14 +43,6 @@ use crate::masque::{
     Datagram,
 };
 use crate::relay::error::{RelayError, RelayResult, SessionErrorKind};
-
-/// Get current time as milliseconds since UNIX epoch
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// Configuration for relay sessions
 #[derive(Debug, Clone)]
@@ -165,24 +157,109 @@ pub struct RelaySession {
     target_to_context: HashMap<SocketAddr, VarInt>,
     /// Session creation time
     created_at: Instant,
-    /// Last activity time
-    last_activity: Instant,
+    /// Lock-free forwarding handle shared with live server forwarding loops (#381).
+    /// Tracks monotonic activity (so active sessions are not reaped by idle timeout)
+    /// and enforces per-session `bandwidth_limit`.
+    forwarding: SessionForwardingHandle,
     /// Session statistics
     stats: Arc<RelaySessionStats>,
     /// Whether this session is bridging between IPv4 and IPv6
     is_bridging: bool,
     /// Bound UDP socket for this session (relay data plane)
     udp_socket: Option<Arc<UdpSocket>>,
-    /// Bytes forwarded in current rate limit window
-    bytes_in_window: AtomicU64,
-    /// Rate limit window start time (epoch millis for atomic storage)
-    window_start_ms: AtomicU64,
+}
+
+/// Lock-free handle shared between a [`RelaySession`] and its live forwarding tasks (#381).
+#[derive(Debug, Clone)]
+pub struct SessionForwardingHandle {
+    created_at: Instant,
+    /// Milliseconds elapsed since `created_at` at the last forwarded packet or capsule.
+    last_activity_ms: Arc<AtomicU64>,
+    /// Per-session bandwidth limit in bytes/sec (0 = unlimited).
+    bandwidth_limit: u64,
+    /// Bytes forwarded in the current 1-second rate-limit window.
+    bytes_in_window: Arc<AtomicU64>,
+    /// Window start time in milliseconds elapsed since `created_at`.
+    window_start_ms: Arc<AtomicU64>,
+}
+
+impl SessionForwardingHandle {
+    fn new(created_at: Instant, bandwidth_limit: u64) -> Self {
+        Self {
+            created_at,
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+            bandwidth_limit,
+            bytes_in_window: Arc::new(AtomicU64::new(0)),
+            window_start_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Record forward/reverse activity on this session so idle expiry resets.
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    /// Elapsed time since the last recorded activity on this session.
+    pub fn idle_duration(&self) -> Duration {
+        let now = self.elapsed_ms();
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+
+    /// Check the per-session 1-second bandwidth limit and account `bytes` if allowed.
+    ///
+    /// Returns `true` when within budget (or when `bandwidth_limit == 0`), `false` when rate-limited.
+    pub fn check_rate_limit(&self, bytes: usize) -> bool {
+        if self.bandwidth_limit == 0 {
+            return true;
+        }
+        let bytes_u64 = bytes as u64;
+        if bytes_u64 > self.bandwidth_limit {
+            return false;
+        }
+
+        let now = self.elapsed_ms();
+        let window_start = self.window_start_ms.load(Ordering::Acquire);
+        if now.saturating_sub(window_start) >= 1000 {
+            if self
+                .window_start_ms
+                .compare_exchange(window_start, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.bytes_in_window.store(bytes_u64, Ordering::Release);
+                return true;
+            }
+        }
+
+        loop {
+            let current = self.bytes_in_window.load(Ordering::Acquire);
+            let Some(next) = current.checked_add(bytes_u64) else {
+                return false;
+            };
+            if next > self.bandwidth_limit {
+                return false;
+            }
+            if self
+                .bytes_in_window
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
 }
 
 impl RelaySession {
     /// Create a new relay session
     pub fn new(session_id: u64, config: RelaySessionConfig, public_address: SocketAddr) -> Self {
         let now = Instant::now();
+        let forwarding = SessionForwardingHandle::new(now, config.bandwidth_limit);
         Self {
             session_id,
             config,
@@ -192,13 +269,16 @@ impl RelaySession {
             context_manager: ContextManager::new(false), // Server role (odd IDs)
             target_to_context: HashMap::new(),
             created_at: now,
-            last_activity: now,
+            forwarding,
             stats: Arc::new(RelaySessionStats::new()),
             is_bridging: false,
             udp_socket: None,
-            bytes_in_window: AtomicU64::new(0),
-            window_start_ms: AtomicU64::new(now_ms()),
         }
+    }
+
+    /// Clone a lock-free handle for updating activity and checking per-session rate limits (#381).
+    pub fn forwarding_handle(&self) -> SessionForwardingHandle {
+        self.forwarding.clone()
     }
 
     /// Get session ID
@@ -236,9 +316,9 @@ impl RelaySession {
         self.created_at.elapsed()
     }
 
-    /// Check if session has timed out
+    /// Check if session has timed out (idle duration exceeds `session_timeout`).
     pub fn is_timed_out(&self) -> bool {
-        self.last_activity.elapsed() > self.config.session_timeout
+        self.forwarding.idle_duration() > self.config.session_timeout
     }
 
     /// Check if session is active
@@ -281,33 +361,7 @@ impl RelaySession {
     /// Returns `true` if the transfer is within limits, `false` if rate limited.
     /// Uses atomic operations for lock-free rate limiting.
     pub fn check_rate_limit(&self, bytes: usize) -> bool {
-        // If no limit configured, allow all
-        if self.config.bandwidth_limit == 0 {
-            return true;
-        }
-
-        let now = now_ms();
-        let window_start = self.window_start_ms.load(Ordering::Relaxed);
-
-        // Reset window if expired (1 second window)
-        if now.saturating_sub(window_start) >= 1000 {
-            self.window_start_ms.store(now, Ordering::Relaxed);
-            self.bytes_in_window.store(bytes as u64, Ordering::Relaxed);
-            return bytes as u64 <= self.config.bandwidth_limit;
-        }
-
-        // Check if adding these bytes would exceed the limit
-        let current = self
-            .bytes_in_window
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-        if current + bytes as u64 > self.config.bandwidth_limit {
-            // Undo the add since we're rejecting
-            self.bytes_in_window
-                .fetch_sub(bytes as u64, Ordering::Relaxed);
-            return false;
-        }
-
-        true
+        self.forwarding.check_rate_limit(bytes)
     }
 
     /// Activate the session
@@ -315,7 +369,7 @@ impl RelaySession {
         match self.state {
             RelaySessionState::Pending => {
                 self.state = RelaySessionState::Active;
-                self.last_activity = Instant::now();
+                self.forwarding.touch_activity();
                 Ok(())
             }
             _ => Err(RelayError::SessionError {
@@ -342,7 +396,7 @@ impl RelaySession {
             });
         }
 
-        self.last_activity = Instant::now();
+        self.forwarding.touch_activity();
         self.stats.record_capsule();
 
         match capsule {
