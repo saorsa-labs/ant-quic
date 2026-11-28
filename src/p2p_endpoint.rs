@@ -70,7 +70,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex as ParkingMutex, RwLock as ParkingRwLock};
 use rand::RngCore;
 use serde::Serialize;
-use tokio::sync::{Mutex as TokioMutex, Notify, RwLock, Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -1862,7 +1862,9 @@ pub struct P2pEndpoint {
     ack_bidi_serialization: Arc<tokio::sync::Mutex<()>>,
 
     /// Probe single-flight/cache state keyed by peer.
-    probe_flights: Arc<TokioMutex<HashMap<ProbeFlightKey, ProbeFlightState>>>,
+    /// Uses a synchronous mutex so `ProbeFlightGuard::drop` can always release an
+    /// in-flight slot immediately when a `probe_peer` future is cancelled (#332).
+    probe_flights: Arc<ParkingMutex<HashMap<ProbeFlightKey, ProbeFlightState>>>,
 
     /// Cumulative active probe request envelopes successfully emitted.
     active_probe_requests_sent: Arc<AtomicU64>,
@@ -2088,7 +2090,7 @@ struct PeerActivityRecord {
     last_received_at: Option<Instant>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum CachedProbeOutcome {
     Success(Duration),
     Rejected(ReceiveRejectReason),
@@ -2098,6 +2100,15 @@ enum CachedProbeOutcome {
     NotSupported,
     PeerNotFound(PeerId),
     ShuttingDown,
+    Connection(String),
+    Authentication(String),
+    Config(String),
+    AllStrategiesFailed(String),
+    NoAddress,
+    AckTimeout,
+    AckResponseIncomplete,
+    AlreadyConnected(PeerId),
+    OperationTimeout,
 }
 
 impl CachedProbeOutcome {
@@ -2111,10 +2122,19 @@ impl CachedProbeOutcome {
             Self::NotSupported => Err(EndpointError::NotSupported),
             Self::PeerNotFound(peer_id) => Err(EndpointError::PeerNotFound(peer_id)),
             Self::ShuttingDown => Err(EndpointError::ShuttingDown),
+            Self::Connection(msg) => Err(EndpointError::Connection(msg)),
+            Self::Authentication(msg) => Err(EndpointError::Authentication(msg)),
+            Self::Config(msg) => Err(EndpointError::Config(msg)),
+            Self::AllStrategiesFailed(msg) => Err(EndpointError::AllStrategiesFailed(msg)),
+            Self::NoAddress => Err(EndpointError::NoAddress),
+            Self::AckTimeout => Err(EndpointError::AckTimeout),
+            Self::AckResponseIncomplete => Err(EndpointError::AckResponseIncomplete),
+            Self::AlreadyConnected(peer_id) => Err(EndpointError::AlreadyConnected(peer_id)),
+            Self::OperationTimeout => Err(EndpointError::Timeout),
         }
     }
 
-    fn ttl(self) -> Duration {
+    fn ttl(&self) -> Duration {
         match self {
             Self::Success(_) => PROBE_SUCCESS_CACHE_TTL,
             Self::Rejected(_)
@@ -2123,19 +2143,28 @@ impl CachedProbeOutcome {
             | Self::OverBudget
             | Self::NotSupported
             | Self::PeerNotFound(_)
-            | Self::ShuttingDown => PROBE_FAILURE_CACHE_TTL,
+            | Self::ShuttingDown
+            | Self::Connection(_)
+            | Self::Authentication(_)
+            | Self::Config(_)
+            | Self::AllStrategiesFailed(_)
+            | Self::NoAddress
+            | Self::AckTimeout
+            | Self::AckResponseIncomplete
+            | Self::AlreadyConnected(_)
+            | Self::OperationTimeout => PROBE_FAILURE_CACHE_TTL,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct CachedProbeResult {
     completed_at: Instant,
     outcome: CachedProbeOutcome,
 }
 
 impl CachedProbeResult {
-    fn fresh(self, now: Instant) -> bool {
+    fn fresh(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.completed_at) <= self.outcome.ttl()
     }
 }
@@ -2152,9 +2181,64 @@ struct ProbeFlightKey {
     stable_id: usize,
 }
 
+/// RAII guard for an active probe flight (#332).
+///
+/// Clears `in_flight` and wakes queued waiters on drop if the owning `probe_peer`
+/// future is cancelled before `finish` runs, without writing a bogus cached outcome.
+#[derive(Debug)]
+struct ProbeFlightGuard {
+    flights: Arc<ParkingMutex<HashMap<ProbeFlightKey, ProbeFlightState>>>,
+    key: ProbeFlightKey,
+    flight: Arc<Notify>,
+    completed: bool,
+}
+
+impl ProbeFlightGuard {
+    fn finish(mut self, result: &Result<Duration, EndpointError>) {
+        self.completed = true;
+        let outcome = P2pEndpoint::cacheable_probe_outcome(self.key, result);
+        {
+            let mut flights = self.flights.lock();
+            let state = flights.entry(self.key).or_default();
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &self.flight))
+            {
+                state.in_flight = None;
+                state.last_result = Some(CachedProbeResult {
+                    completed_at: Instant::now(),
+                    outcome,
+                });
+            }
+        }
+        self.flight.notify_waiters();
+    }
+}
+
+impl Drop for ProbeFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut flights = self.flights.lock();
+            if let Some(state) = flights.get_mut(&self.key)
+                && state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &self.flight))
+            {
+                state.in_flight = None;
+            }
+        }
+        self.flight.notify_waiters();
+    }
+}
+
 #[derive(Debug)]
 enum ProbeFlightDecision {
-    Start(Arc<Notify>),
+    Start(ProbeFlightGuard),
     Cached(CachedProbeOutcome),
 }
 
@@ -4288,7 +4372,7 @@ impl P2pEndpoint {
         let ack_diagnostics = Arc::new(AckDiagnostics::default());
         let ack_liveness = Arc::new(AckLivenessTracker::default());
         let ack_request_dedupe = Arc::new(AckRequestDedupeCache::default());
-        let probe_flights = Arc::new(TokioMutex::new(HashMap::new()));
+        let probe_flights = Arc::new(ParkingMutex::new(HashMap::new()));
         let active_probe_requests_sent = Arc::new(AtomicU64::new(0));
         let probe_semaphore = Arc::new(Semaphore::new(PROBE_GLOBAL_CONCURRENCY));
         let (peer_event_tx, _) = broadcast::channel(PEER_EVENT_CHANNEL_CAPACITY);
@@ -4657,6 +4741,7 @@ impl P2pEndpoint {
             .known_peers
             .iter()
             .filter_map(|addr| addr.as_socket_addr())
+            .filter(|addr| !self.inner.is_bootstrap_node_suppressed(*addr))
             .collect();
 
         for addr in self.inner.bootstrap_addresses() {
@@ -4676,6 +4761,7 @@ impl P2pEndpoint {
             .known_peers
             .iter()
             .filter_map(TransportAddr::as_socket_addr)
+            .filter(|addr| !self.inner.is_bootstrap_node_suppressed(*addr))
         {
             snapshot.add_locator_claim(
                 None,
@@ -4691,6 +4777,7 @@ impl P2pEndpoint {
             .await
             .iter()
             .copied()
+            .filter(|addr| !self.inner.is_bootstrap_node_suppressed(*addr))
         {
             snapshot.add_locator_claim(
                 None,
@@ -8412,7 +8499,24 @@ impl P2pEndpoint {
             Err(EndpointError::NotSupported) => CachedProbeOutcome::NotSupported,
             Err(EndpointError::PeerNotFound(_)) => CachedProbeOutcome::PeerNotFound(key.peer_id),
             Err(EndpointError::ShuttingDown) => CachedProbeOutcome::ShuttingDown,
-            Err(_) => CachedProbeOutcome::Timeout,
+            Err(EndpointError::Connection(msg)) => CachedProbeOutcome::Connection(msg.clone()),
+            Err(EndpointError::NatTraversal(err)) => {
+                CachedProbeOutcome::Connection(err.to_string())
+            }
+            Err(EndpointError::Authentication(msg)) => {
+                CachedProbeOutcome::Authentication(msg.clone())
+            }
+            Err(EndpointError::Config(msg)) => CachedProbeOutcome::Config(msg.clone()),
+            Err(EndpointError::AllStrategiesFailed(msg)) => {
+                CachedProbeOutcome::AllStrategiesFailed(msg.clone())
+            }
+            Err(EndpointError::NoAddress) => CachedProbeOutcome::NoAddress,
+            Err(EndpointError::AckTimeout) => CachedProbeOutcome::AckTimeout,
+            Err(EndpointError::AckResponseIncomplete) => CachedProbeOutcome::AckResponseIncomplete,
+            Err(EndpointError::AlreadyConnected(peer_id)) => {
+                CachedProbeOutcome::AlreadyConnected(*peer_id)
+            }
+            Err(EndpointError::Timeout) => CachedProbeOutcome::OperationTimeout,
         }
     }
 
@@ -8423,55 +8527,37 @@ impl P2pEndpoint {
     ) -> Result<ProbeFlightDecision, EndpointError> {
         loop {
             let wait_for_existing = {
-                let mut flights = self.probe_flights.lock().await;
+                let mut flights = self.probe_flights.lock();
                 let state = flights.entry(key).or_default();
                 let now = Instant::now();
-                if let Some(cached) = state.last_result
+                if let Some(ref cached) = state.last_result
                     && cached.fresh(now)
                 {
-                    return Ok(ProbeFlightDecision::Cached(cached.outcome));
+                    return Ok(ProbeFlightDecision::Cached(cached.outcome.clone()));
                 }
 
                 if let Some(notify) = state.in_flight.clone() {
-                    Some(notify)
+                    let mut notified = Box::pin(notify.notified_owned());
+                    notified.as_mut().enable();
+                    Some(notified)
                 } else {
                     let notify = Arc::new(Notify::new());
                     state.in_flight = Some(notify.clone());
-                    return Ok(ProbeFlightDecision::Start(notify));
+                    return Ok(ProbeFlightDecision::Start(ProbeFlightGuard {
+                        flights: Arc::clone(&self.probe_flights),
+                        key,
+                        flight: notify,
+                        completed: false,
+                    }));
                 }
             };
 
-            if let Some(notify) = wait_for_existing {
-                if timeout(timeout_duration, notify.notified()).await.is_err() {
+            if let Some(notified) = wait_for_existing {
+                if timeout(timeout_duration, notified).await.is_err() {
                     return Err(EndpointError::ProbeTimeout);
                 }
             }
         }
-    }
-
-    async fn finish_probe_flight(
-        &self,
-        key: ProbeFlightKey,
-        flight: Arc<Notify>,
-        result: &Result<Duration, EndpointError>,
-    ) {
-        let outcome = Self::cacheable_probe_outcome(key, result);
-        {
-            let mut flights = self.probe_flights.lock().await;
-            let state = flights.entry(key).or_default();
-            if state
-                .in_flight
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &flight))
-            {
-                state.in_flight = None;
-                state.last_result = Some(CachedProbeResult {
-                    completed_at: Instant::now(),
-                    outcome,
-                });
-            }
-        }
-        flight.notify_waiters();
     }
 
     async fn register_connected_peer(&self, peer_conn: PeerConnection) {
@@ -9679,14 +9765,14 @@ impl P2pEndpoint {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) | Err(_) => {
                 let result = Err(EndpointError::ProbeOverBudget);
-                self.finish_probe_flight(key, flight, &result).await;
+                flight.finish(&result);
                 return result;
             }
         };
 
         let result = self.probe_peer_inner(peer_id, timeout_duration).await;
         drop(permit);
-        self.finish_probe_flight(key, flight, &result).await;
+        flight.finish(&result);
         result
     }
 
@@ -9957,6 +10043,14 @@ impl P2pEndpoint {
     /// This is a snapshot, not provenance for data returned by [`Self::recv`].
     pub fn current_connection_generation(&self, peer: &PeerId) -> Option<u64> {
         self.inner.current_connection_generation(peer)
+    }
+
+    /// Non-blocking snapshot of the current Live winner's `(generation, live_epoch)` (#330).
+    ///
+    /// `live_epoch` advances every time a connection enters `Live`, including when a
+    /// previously superseded generation is restored via `WinnerUnavailableFallback`.
+    pub fn try_connection_live_epoch(&self, peer: &PeerId) -> Option<(u64, u64)> {
+        self.inner.try_connection_live_epoch(peer)
     }
 
     // === Application byte-streams ============================================
@@ -11465,8 +11559,16 @@ impl P2pEndpoint {
     pub async fn connect_known_peers(&self) -> Result<usize, EndpointError> {
         let mut connected = 0;
         let directory = self.peer_directory_snapshot().await;
-        let static_known_peers = if self.config.discovery.static_known_peers {
-            self.config.known_peers.clone()
+        let static_known_peers: Vec<_> = if self.config.discovery.static_known_peers {
+            self.config
+                .known_peers
+                .iter()
+                .filter(|addr| {
+                    addr.as_socket_addr()
+                        .is_none_or(|sa| !self.inner.is_bootstrap_node_suppressed(sa))
+                })
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
@@ -11688,6 +11790,37 @@ impl P2pEndpoint {
         }
         let mut stats = self.stats.write().await;
         stats.total_bootstrap_nodes += 1;
+    }
+
+    /// Remove a bootstrap/coordinator node at runtime (#361).
+    ///
+    /// Prevents internal NAT-traversal coordination and known-peer dials from
+    /// selecting `addr` until re-added via [`Self::add_known_peer`] or [`Self::add_bootstrap`].
+    pub fn remove_bootstrap_node(&self, addr: SocketAddr) {
+        let _ = self.inner.remove_bootstrap_node(addr);
+        if let Ok(mut manual) = self.manual_known_peer_udp_addrs.try_write() {
+            let normalized = crate::shared::normalize_socket_addr(addr);
+            manual.retain(|a| crate::shared::normalize_socket_addr(*a) != normalized);
+        }
+    }
+
+    /// Blocklist a bootstrap/coordinator node until `until` (or indefinitely when `None`) (#361).
+    pub fn block_bootstrap_node(&self, addr: SocketAddr, until: Option<Instant>) {
+        let _ = self.inner.block_bootstrap_node(addr, until);
+        if let Ok(mut manual) = self.manual_known_peer_udp_addrs.try_write() {
+            let normalized = crate::shared::normalize_socket_addr(addr);
+            manual.retain(|a| crate::shared::normalize_socket_addr(*a) != normalized);
+        }
+    }
+
+    /// Remove a bootstrap/coordinator node from the blocklist (#361).
+    pub fn unblock_bootstrap_node(&self, addr: SocketAddr) {
+        let _ = self.inner.unblock_bootstrap_node(addr);
+    }
+
+    /// Returns `true` if `addr` is currently blocked as a bootstrap/coordinator node (#361).
+    pub fn is_bootstrap_node_blocked(&self, addr: SocketAddr) -> bool {
+        self.inner.is_bootstrap_node_blocked(addr)
     }
 
     /// Get list of connected peers
@@ -25872,6 +26005,181 @@ mod tests {
 
                 a.shutdown().await;
                 b.shutdown().await;
+            }
+
+            /// #332 (item 1): dropping an in-flight probe future must release the
+            /// single-flight slot and wake queued waiters instead of wedging every
+            /// subsequent probe on `(peer, stable_id)` into `ProbeTimeout`.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn probe_flight_guard_drop_clears_inflight_and_wakes_waiter() {
+                let ((a_key, _), (_, b_peer)) = ordered_identities();
+                let a = keyed_node(&a_key).await;
+                let key = ProbeFlightKey {
+                    peer_id: b_peer,
+                    stable_id: 77,
+                };
+
+                let guard = match a
+                    .begin_probe_flight(key, Duration::from_secs(2))
+                    .await
+                    .expect("first caller starts probe flight")
+                {
+                    ProbeFlightDecision::Start(guard) => guard,
+                    ProbeFlightDecision::Cached(other) => {
+                        panic!("expected Start, got Cached({other:?})")
+                    }
+                };
+
+                // Queue a second caller behind the in-flight probe.
+                let a_waiter = a.clone();
+                let waiter = tokio::spawn(async move {
+                    a_waiter
+                        .begin_probe_flight(key, Duration::from_secs(2))
+                        .await
+                });
+                tokio::time::sleep(Duration::from_millis(25)).await;
+
+                // Simulate caller cancellation by dropping the leader's guard without `finish`.
+                drop(guard);
+
+                let decision = tokio::time::timeout(Duration::from_millis(500), waiter)
+                    .await
+                    .expect("waiter must wake immediately after cancellation")
+                    .expect("waiter task succeeded")
+                    .expect("waiter must not receive ProbeTimeout");
+                match decision {
+                    ProbeFlightDecision::Start(next_guard) => {
+                        next_guard.finish(&Ok(Duration::from_millis(5)));
+                    }
+                    ProbeFlightDecision::Cached(other) => {
+                        panic!("cancelled flight must not cache an outcome, got {other:?}");
+                    }
+                }
+
+                // Subsequent caller sees the real cached success.
+                match a
+                    .begin_probe_flight(key, Duration::from_secs(2))
+                    .await
+                    .expect("cached lookup")
+                {
+                    ProbeFlightDecision::Cached(outcome) => {
+                        assert_eq!(
+                            outcome.into_result().expect("cached success"),
+                            Duration::from_millis(5)
+                        );
+                    }
+                    ProbeFlightDecision::Start(_) => panic!("expected cached success"),
+                }
+
+                a.shutdown().await;
+            }
+
+            /// #332 (item 2): non-timeout probe errors must be cached under their
+            /// own error kind instead of collapsing into `ProbeTimeout`.
+            #[tokio::test]
+            async fn cacheable_probe_outcome_preserves_non_timeout_error_kinds() {
+                let key = ProbeFlightKey {
+                    peer_id: PeerId([0x11; 32]),
+                    stable_id: 9,
+                };
+
+                let conn_err = Err(EndpointError::Connection("local stream limit".into()));
+                let replayed = P2pEndpoint::cacheable_probe_outcome(key, &conn_err).into_result();
+                match replayed {
+                    Err(EndpointError::Connection(msg)) => {
+                        assert_eq!(msg, "local stream limit");
+                    }
+                    other => panic!("expected Connection error preserved, got {other:?}"),
+                }
+
+                let op_timeout = Err(EndpointError::Timeout);
+                assert!(matches!(
+                    P2pEndpoint::cacheable_probe_outcome(key, &op_timeout).into_result(),
+                    Err(EndpointError::Timeout)
+                ));
+
+                let probe_timeout = Err(EndpointError::ProbeTimeout);
+                assert!(matches!(
+                    P2pEndpoint::cacheable_probe_outcome(key, &probe_timeout).into_result(),
+                    Err(EndpointError::ProbeTimeout)
+                ));
+            }
+
+            /// #332: when S already has a live connection to Y and opens a MASQUE relay
+            /// session through Y (including via IPv4-mapped IPv6 spelling), both sides
+            /// keep one agreed winner and bidirectional traffic continues flowing.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn masque_relay_reuses_live_peer_connection_preserving_single_winner() {
+                let ((s_key, s_peer), (y_key, y_peer)) = ordered_identities();
+                let s = keyed_node(&s_key).await;
+                let y = keyed_node(&y_key).await;
+                let _accept_s = shim_accept(&s);
+                let _accept_y = shim_accept(&y);
+                let y_addr = shim_addr(&y);
+
+                s.connect_addr(y_addr).await.expect("S connects live to Y");
+                let s_gen_before = s
+                    .current_connection_generation(&y_peer)
+                    .expect("S has live winner for Y");
+                let y_gen_before = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(g) = y.current_connection_generation(&s_peer) {
+                            break g;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("Y has live winner for S");
+
+                // Pass IPv4-mapped IPv6 address if Y bound IPv4 to exercise normalization.
+                let relay_target = match y_addr {
+                    SocketAddr::V4(v4) => {
+                        SocketAddr::new(std::net::IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+                    }
+                    other => other,
+                };
+                let (_pub_addr, _relay_sock) = s
+                    .inner
+                    .establish_relay_session(relay_target)
+                    .await
+                    .expect("S opens relay session reusing live connection to Y");
+
+                // Neither side should have superseded its live winner.
+                assert_eq!(
+                    s.current_connection_generation(&y_peer),
+                    Some(s_gen_before),
+                    "S must keep the same winner generation after opening relay to Y"
+                );
+                assert_eq!(
+                    y.current_connection_generation(&s_peer),
+                    Some(y_gen_before),
+                    "Y must not observe a second superseding connection from S"
+                );
+
+                // Bidirectional traffic continues flowing over the single agreed winner.
+                s.send(&y_peer, b"s-to-y-after-relay")
+                    .await
+                    .expect("S -> Y send succeeds");
+                let (from_s, data_s) = tokio::time::timeout(Duration::from_secs(5), y.recv())
+                    .await
+                    .expect("Y recv timeout")
+                    .expect("Y recv ok");
+                assert_eq!(from_s, s_peer);
+                assert_eq!(data_s.as_slice(), b"s-to-y-after-relay");
+
+                y.send(&s_peer, b"y-to-s-after-relay")
+                    .await
+                    .expect("Y -> S send succeeds");
+                let (from_y, data_y) = tokio::time::timeout(Duration::from_secs(5), s.recv())
+                    .await
+                    .expect("S recv timeout")
+                    .expect("S recv ok");
+                assert_eq!(from_y, y_peer);
+                assert_eq!(data_y.as_slice(), b"y-to-s-after-relay");
+
+                s.shutdown().await;
+                y.shutdown().await;
             }
         }
     }
