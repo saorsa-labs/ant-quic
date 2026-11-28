@@ -659,6 +659,36 @@ impl Node {
             .map_err(NodeError::Endpoint)
     }
 
+    /// Add a known peer / bootstrap node address dynamically (#361).
+    ///
+    /// Clears any prior removal or block on `addr`.
+    pub async fn add_bootstrap_node(&self, addr: SocketAddr) {
+        self.inner.add_known_peer(addr).await;
+    }
+
+    /// Remove a bootstrap/coordinator node address at runtime (#361).
+    ///
+    /// Prevents internal NAT-traversal coordination and known-peer dials from
+    /// selecting `addr` until re-added.
+    pub fn remove_bootstrap_node(&self, addr: SocketAddr) {
+        self.inner.remove_bootstrap_node(addr);
+    }
+
+    /// Blocklist a bootstrap/coordinator node address until `until` (or indefinitely when `None`) (#361).
+    pub fn block_bootstrap_node(&self, addr: SocketAddr, until: Option<std::time::Instant>) {
+        self.inner.block_bootstrap_node(addr, until);
+    }
+
+    /// Remove a bootstrap/coordinator node address from the blocklist (#361).
+    pub fn unblock_bootstrap_node(&self, addr: SocketAddr) {
+        self.inner.unblock_bootstrap_node(addr);
+    }
+
+    /// Returns `true` if `addr` is currently blocked as a bootstrap/coordinator node (#361).
+    pub fn is_bootstrap_node_blocked(&self, addr: SocketAddr) -> bool {
+        self.inner.is_bootstrap_node_blocked(addr)
+    }
+
     /// Disconnect from a peer
     pub async fn disconnect(&self, peer_id: &PeerId) -> Result<(), NodeError> {
         self.inner
@@ -850,6 +880,15 @@ impl Node {
     /// This snapshot must not be used to stamp previously received data.
     pub fn current_connection_generation(&self, peer: &PeerId) -> Option<u64> {
         self.inner.current_connection_generation(peer)
+    }
+
+    /// Non-blocking snapshot of the current Live winner's `(generation, live_epoch)` for `peer` (#330).
+    ///
+    /// Unlike [`Self::current_connection_generation`], `live_epoch` changes every time a
+    /// connection becomes the winner — including when an earlier generation is restored via
+    /// `WinnerUnavailableFallback` — and is visible immediately before any lifecycle event is delivered.
+    pub fn try_connection_live_epoch(&self, peer: &PeerId) -> Option<(u64, u64)> {
+        self.inner.try_connection_live_epoch(peer)
     }
 
     // === Application byte-streams ============================================
