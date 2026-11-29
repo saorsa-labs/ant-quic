@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-11-29
+
+### Added
+
+- **Dual-stack MASQUE relay server plumbing (#397).**
+  - Both `NatTraversalEndpoint` constructors now forward `config.additional_bind_addrs` and `extra_bound_addrs` into `build_relay_server`, constructing `MasqueRelayServer::new_dual_stack` whenever both IPv4 and IPv6 addresses are bound.
+- **Happy Eyeballs v2/v3 direct multi-candidate racing (#397).**
+  - `connect_direct_candidates` routes multi-candidate dials (and NAT64 synthesis) through Happy Eyeballs racing with `handshake_timeout + min(n - 1, 8) * 250ms` so leading blackholes do not stall dialing and a slow handshake behind a blackhole still receives the full establishment budget.
+- **Wave 3/4 `NodeConfig` plumbing (#397).**
+  - Exposes `relay_forward_mode`, `auto_migrate`, `standby_relay_failover`, and `nat64_synthesis` on `NodeConfig` / `NodeConfigBuilder`, preserving conservative defaults.
+- **Eclipse-resistant, non-blocking bootstrap cache hardening (#397, ADR-023).**
+  - `BootstrapCache::add_from_connection` now merges non-destructively (front-inserts connected addresses up to 10, preserves `first_seen`, `stats`, `relay_paths`, `token`, and verified reachability evidence, refreshes `direct_reachability_scope`, and upgrades `PeerSource::Merge` to `PeerSource::Connection`).
+  - Adds `BootstrapCache::add_unverified_hint`, `CachedPeer::is_verified_tried`, `PeerCapabilities::is_verified_tried`, and `BootstrapCache::select_feeler_candidate` with `Tried`/`New` separation, 6-address hint sub-quota applied prior to netgroup admission, typed IPv4 `/16` and IPv6 `/32` `NetgroupKey` caps on both new inserts and non-`Tried` merges, `Tried`-preserving eviction, and a 30-minute feeler retry cooldown.
+  - `BootstrapCache::save()` is now non-blocking and serialised via `save_lock` + `tokio::task::spawn_blocking`, using unique per-save temp files with `sync_all` + Unix parent directory sync and dirty-flag restoration on I/O or task-join errors.
+  - Bumps `CacheData::CURRENT_VERSION` to `2` with a deterministic BLAKE3 checksum over canonical addresses and automatic v1-to-v2 migration for both plaintext and encrypted caches.
+  - Fixes `select_epsilon_greedy` for `count == 1` to explore probabilistically with clamped `epsilon`.
+
+### Changed
+
+- **Source-compatibility notes for downstream crates (`saorsa-gossip`, `x0x`):**
+  - `BootstrapCacheConfig` adds public field `max_peers_per_netgroup: usize` (default `32`).
+  - `NodeConfig` adds public fields `relay_forward_mode`, `auto_migrate`, `standby_relay_failover`, and `nat64_synthesis`.
+  - Cache files written by `0.34.0` use format version `2` (BLAKE3); downgrading to `<= 0.33.0` on the same cache directory will see a checksum mismatch and start with an empty cache.
+
 ## [0.33.0] - 2026-11-29
 
 ### Added
