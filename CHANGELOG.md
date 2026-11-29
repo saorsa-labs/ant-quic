@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-11-29
+
+### Added
+
+- **Wave 4 Phase 4A-3 — `InConnectionMigrationV1` non-disruptive relay-to-direct migration (#375, #392).**
+  - Reimplements `CidQueue` internals with a sequence-indexed (`BTreeMap`/`BTreeSet`) RFC 9000 §5.1.1 peer CID tracker supporting out-of-order retirement of losing probe CIDs without triggering spurious `CONNECTION_ID_LIMIT_ERROR`, while preserving live leased probe CIDs across `retire_prior_to`.
+  - Adds bounded concurrent off-path candidate probing (`MAX_CONCURRENT_PROBE_PATHS = 8`) with distinct spare DCIDs, paced 1,200-byte `PATH_CHALLENGE` probes, post-AEAD pre-dedup/pre-ACK client off-path packet admission filtering, 3× anti-amplification on inbound-seeded probes, asymmetric client-initiated path promotion (`Event::PathMigrated(PathMigrationInfo)`), `3 * max(pto, prev_pto)` previous-path drain grace (`Event::VirtualRouteDrained { remote }`), and pre-first-ACK blackhole rollback to the relay path.
+  - Adds `Connection` methods `probe_direct_candidates`, `cancel_probing_paths`, `active_probe_count`, `spare_remote_cid_count`, `is_probing_in_connection_migration`, and `validated_probe_paths` on the protocol connection, plus `high_level::Connection` wrappers `probe_direct_candidates`, `cancel_probing_paths`, `active_probe_count`, `spare_remote_cid_count`, `subscribe_path_migrations`, and `subscribe_virtual_route_drains`.
+  - Updates `P2pEndpoint` to rewrite `connected_peers`, `direct_path_statuses`, `successful_candidates`, `relay_advertised_peers`, and stats in place upon migration, update `traversal_method` on the live `connection_lifecycle` entry (keeping `generation` unchanged with zero `PeerLifecycleEvent::Replaced`), upsert direct non-synthetic peer hints into `bootstrap_cache`, and reclaim drained synthetic ULA virtual routes on `VirtualRouteDrained`, with automatic fallback to `0.30.x` dual-connection migration when the peer does not advertise `0x50C6` or when `in_connection_migration_v1` is `false`.
+  - Adds `NatConfig::in_connection_migration_v1` (default `true`, builder `P2pConfigBuilder::in_connection_migration_v1(bool)`) and `NatTraversalConfig::in_connection_migration_v1` (default `true`).
+
+### Changed
+
+- **Source-compatibility notes for downstream crates (`saorsa-gossip`, `x0x`):**
+  - `Event` (not `#[non_exhaustive]`) adds `PathMigrated(PathMigrationInfo)` and `VirtualRouteDrained { remote: SocketAddr }`.
+  - `NatConfig` and `NatTraversalConfig` add public field `in_connection_migration_v1: bool`.
+
+### Fixed
+
+- **macOS release workflow signing (#391).**
+  Keeps Developer ID `codesign --timestamp` mandatory in `.github/workflows/release.yml` while making Apple notarization non-blocking (`continue-on-error: true`).
+
 ## [0.31.1] - 2026-11-28
 
 ### Fixed
