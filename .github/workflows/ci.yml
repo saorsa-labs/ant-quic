@@ -126,15 +126,11 @@ jobs:
           # ant-quic replaces the affected code paths with its own PQC implementation.
           # atomic-polyfill is a transitive dep only used on no-std targets.
           # rustls-pemfile advisory is informational (unmaintained).
-          # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend only (transitive via
-          # x25519-dalek 2.0.1 / saorsa-pqc->hpke; ant-quic is pure-PQC and does not
-          # enable the opt-in AVX-512 backend).
           cargo audit \
             --ignore RUSTSEC-2026-0037 \
             --ignore RUSTSEC-2026-0049 \
             --ignore RUSTSEC-2023-0089 \
-            --ignore RUSTSEC-2025-0134 \
-            --ignore RUSTSEC-2026-0620
+            --ignore RUSTSEC-2025-0134
 
   # NAT traversal tests
   nat-tests:

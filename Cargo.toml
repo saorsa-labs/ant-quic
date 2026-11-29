@@ -95,8 +95,6 @@ tracing = { version = "0.1.10", default-features = false, features = ["std", "at
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-# Ed25519 removed in v0.2.0+ - Pure PQC uses ML-DSA-65 only
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 
 # Post-Quantum Cryptography - required in v0.12.0+
 saorsa-pqc = { version = "0.5" }
@@ -308,10 +306,6 @@ path = "tests/property_tests/main.rs"
 [package.metadata.docs.rs]
 no-default-features = true
 features = ["platform-verifier", "network-discovery"]
-
-# cargo-machete false positive
-[package.metadata.cargo-machete]
-ignored = ["x25519-dalek"]
 
  # Realistic clippy configuration - focus on meaningful issues
  [lints.clippy]
