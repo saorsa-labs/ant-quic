@@ -139,6 +139,13 @@ macro_rules! make_struct {
             /// address within the live connection.
             pub(crate) in_connection_migration_v1: bool,
 
+            /// Standby MASQUE relay failover (`PathStandbyRelayV1 = 0x50C7`,
+            /// ADR-021 Phase 4B). When both peers advertise this empty
+            /// parameter alongside `InConnectionMigrationV1`, a validated
+            /// virtual relay path may be retained in standby up to its idle TTL
+            /// for zero-handshake failover if the direct path fails.
+            pub(crate) path_standby_relay_v1: bool,
+
             /// Post-Quantum Cryptography algorithms supported by this endpoint
             ///
             /// When present, indicates support for PQC algorithms
@@ -187,6 +194,7 @@ macro_rules! make_struct {
                     ack_receive_v2: false,
                     datagram_mux_v1: false,
                     in_connection_migration_v1: false,
+                    path_standby_relay_v1: false,
                     pqc_algorithms: None,
 
                     original_dst_cid: None,
@@ -260,6 +268,7 @@ impl TransportParameters {
             ack_receive_v2: true,
             datagram_mux_v1: config.datagram_mux_v1,
             in_connection_migration_v1: config.in_connection_migration_v1,
+            path_standby_relay_v1: config.path_standby_relay_v1,
             pqc_algorithms: config.pqc_algorithms.clone(),
             ..Self::default()
         })
@@ -280,6 +289,7 @@ impl TransportParameters {
             || cached.ack_receive_v2 && !self.ack_receive_v2
             || cached.datagram_mux_v1 != self.datagram_mux_v1
             || cached.in_connection_migration_v1 && !self.in_connection_migration_v1
+            || cached.path_standby_relay_v1 && !self.path_standby_relay_v1
         {
             return Err(TransportError::PROTOCOL_VIOLATION(
                 "0-RTT accepted with incompatible transport parameters",
@@ -660,6 +670,12 @@ impl TransportParameters {
                         write_var!(0);
                     }
                 }
+                TransportParameterId::PathStandbyRelayV1 => {
+                    if self.path_standby_relay_v1 {
+                        write_var!(id as u64);
+                        write_var!(0);
+                    }
+                }
                 TransportParameterId::PqcAlgorithms => {
                     if let Some(ref algorithms) = self.pqc_algorithms {
                         write_var!(id as u64);
@@ -848,6 +864,12 @@ impl TransportParameters {
                         return Err(Error::Malformed);
                     }
                     params.in_connection_migration_v1 = true;
+                }
+                TransportParameterId::PathStandbyRelayV1 => {
+                    if params.path_standby_relay_v1 || len != 0 {
+                        return Err(Error::Malformed);
+                    }
+                    params.path_standby_relay_v1 = true;
                 }
                 TransportParameterId::PqcAlgorithms => {
                     if params.pqc_algorithms.is_some() {
@@ -1196,11 +1218,13 @@ pub(crate) enum TransportParameterId {
     DatagramMuxV1 = 0x50C4,
     // Non-disruptive in-connection relay-to-direct migration (ADR-021)
     InConnectionMigrationV1 = 0x50C6,
+    // Standby MASQUE relay failover (ADR-021 Phase 4B)
+    PathStandbyRelayV1 = 0x50C7,
 }
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 28] = [
+    const SUPPORTED: [Self; 29] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -1229,6 +1253,7 @@ impl TransportParameterId {
         Self::AckReceiveV2,
         Self::DatagramMuxV1,
         Self::InConnectionMigrationV1,
+        Self::PathStandbyRelayV1,
     ];
 }
 
@@ -1275,6 +1300,7 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::AckReceiveV2 == id => Self::AckReceiveV2,
             id if Self::DatagramMuxV1 == id => Self::DatagramMuxV1,
             id if Self::InConnectionMigrationV1 == id => Self::InConnectionMigrationV1,
+            id if Self::PathStandbyRelayV1 == id => Self::PathStandbyRelayV1,
             _ => return Err(()),
         };
         Ok(param)
@@ -2519,6 +2545,44 @@ mod test {
             .validate_resumption_from(&limit16)
             .expect_err("16 -> 5 0-RTT rollback must return PROTOCOL_VIOLATION");
         assert_eq!(rollback_err.code, TransportErrorCode::PROTOCOL_VIOLATION);
+    }
+
+    #[test]
+    fn test_path_standby_relay_v1_roundtrip_and_validation() {
+        assert_eq!(TransportParameterId::PathStandbyRelayV1 as u64, 0x50C7);
+        assert_eq!(
+            TransportParameterId::try_from(0x50C7),
+            Ok(TransportParameterId::PathStandbyRelayV1)
+        );
+
+        let mut params = TransportParameters::default();
+        assert!(!params.path_standby_relay_v1);
+        params.path_standby_relay_v1 = true;
+
+        let mut buf = Vec::new();
+        params.write(&mut buf).expect("write transport parameters");
+        let decoded = TransportParameters::read(Side::Server, &mut buf.as_slice())
+            .expect("decode valid PathStandbyRelayV1");
+        assert!(decoded.path_standby_relay_v1);
+
+        let mut bad = Vec::new();
+        bad.write_var_or_debug_assert(TransportParameterId::PathStandbyRelayV1 as u64);
+        bad.write_var_or_debug_assert(1);
+        bad.push(0x01);
+        assert_eq!(
+            TransportParameters::read(Side::Server, &mut bad.as_slice()),
+            Err(Error::Malformed)
+        );
+
+        let mut dup = Vec::new();
+        dup.write_var_or_debug_assert(TransportParameterId::PathStandbyRelayV1 as u64);
+        dup.write_var_or_debug_assert(0);
+        dup.write_var_or_debug_assert(TransportParameterId::PathStandbyRelayV1 as u64);
+        dup.write_var_or_debug_assert(0);
+        assert_eq!(
+            TransportParameters::read(Side::Server, &mut dup.as_slice()),
+            Err(Error::Malformed)
+        );
     }
 
     // Include comprehensive tests module

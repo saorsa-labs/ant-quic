@@ -4343,11 +4343,18 @@ impl P2pEndpoint {
                 }
                 nat_config.additional_bind_addrs.extend(extra_bound_addrs);
 
-                NatTraversalEndpoint::new_with_multiplexed_socket(
+                let standby = crate::nat_traversal_api::StandbyRelayOptions {
+                    enabled: config.nat.standby_relay_failover,
+                    ttl: config.nat.standby_relay_ttl,
+                    failover_pto_threshold: config.nat.standby_failover_pto_threshold,
+                    keepalive_interval: config.nat.standby_keepalive_interval,
+                };
+                NatTraversalEndpoint::new_with_multiplexed_socket_and_standby(
                     nat_config,
                     Some(event_callback),
                     Some(token_store.clone()),
                     multiplexed,
+                    standby,
                 )
                 .await
                 .map_err(|e| EndpointError::Config(e.to_string()))?
@@ -4377,11 +4384,18 @@ impl P2pEndpoint {
                 nat_config.transport_registry = Some(Arc::new(transport_registry));
                 nat_config.bind_addr = Some(actual_bind_addr);
 
-                NatTraversalEndpoint::new_with_socket(
+                let standby = crate::nat_traversal_api::StandbyRelayOptions {
+                    enabled: config.nat.standby_relay_failover,
+                    ttl: config.nat.standby_relay_ttl,
+                    failover_pto_threshold: config.nat.standby_failover_pto_threshold,
+                    keepalive_interval: config.nat.standby_keepalive_interval,
+                };
+                NatTraversalEndpoint::new_with_socket_and_standby(
                     nat_config,
                     Some(event_callback),
                     Some(token_store.clone()),
                     Some(quinn_socket),
+                    standby,
                 )
                 .await
                 .map_err(|e2| EndpointError::Config(e2.to_string()))?
@@ -8969,6 +8983,8 @@ impl P2pEndpoint {
         let stable_id = connection.stable_id();
         let mut migrations = connection.subscribe_path_migrations();
         let mut drains = connection.subscribe_virtual_route_drains();
+        let mut standby_updates = connection.subscribe_virtual_route_standby();
+        let mut standby_evictions = endpoint.inner.subscribe_standby_route_evictions();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -8989,6 +9005,31 @@ impl P2pEndpoint {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    standby = standby_updates.recv() => match standby {
+                        Ok((remote, is_standby)) => {
+                            endpoint.inner.mark_virtual_route_standby(remote, is_standby);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    evicted = async {
+                        match standby_evictions.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match evicted {
+                        Ok(remote) => {
+                            let _ = connection.evict_standby_relay_route(remote);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(current) = connection.standby_relay_remote() {
+                                let _ = connection.evict_standby_relay_route(current);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            standby_evictions = None;
+                        }
                     }
                 }
             }

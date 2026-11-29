@@ -434,6 +434,11 @@ impl RelaySessionSlot {
     }
 }
 
+/// Maximum simultaneous standby virtual routes retained for zero-handshake
+/// relay failover (ADR-014 / ADR-021 Phase 4B). Idle standby routes are evicted
+/// before active relayed clients can ever be rejected at `MAX_VIRTUAL_ROUTES`.
+pub const MAX_STANDBY_VIRTUAL_ROUTES: usize = MAX_VIRTUAL_ROUTES / 4;
+
 #[derive(Debug)]
 struct VirtualRouteEntry {
     relay_slot: u16,
@@ -446,6 +451,8 @@ struct VirtualRouteEntry {
     /// Milliseconds since `VirtualRouteTable::created_at` of the latest
     /// outbound send, inbound receive, or registration on this route.
     last_activity_ms: AtomicU64,
+    /// True while this route is held in idle standby failover mode (ADR-021 Phase 4B).
+    standby: bool,
 }
 
 impl VirtualRouteEntry {
@@ -474,10 +481,14 @@ struct VirtualRouteTable {
     created_at: Instant,
     /// Minimum idle duration before a route is eligible for reclamation at cap.
     route_idle_timeout: Duration,
+    /// Broadcast channel notifying connections when an idle standby virtual
+    /// route is evicted under ADR-014 cap pressure (ADR-021 Phase 4B).
+    standby_evictions: tokio::sync::broadcast::Sender<SocketAddr>,
 }
 
 impl VirtualRouteTable {
     fn new() -> Self {
+        let (standby_evictions, _) = tokio::sync::broadcast::channel(64);
         Self {
             relays: HashMap::new(),
             relay_addr_to_slot: HashMap::new(),
@@ -488,6 +499,7 @@ impl VirtualRouteTable {
             by_target: HashMap::new(),
             created_at: Instant::now(),
             route_idle_timeout: DEFAULT_VIRTUAL_ROUTE_IDLE_TIMEOUT,
+            standby_evictions,
         }
     }
 
@@ -529,6 +541,45 @@ impl VirtualRouteTable {
                 .remove(&(entry.relay_slot, entry.real_target));
         }
         true
+    }
+
+    fn standby_route_count(&self) -> usize {
+        self.by_synthetic.values().filter(|e| e.standby).count()
+    }
+
+    fn evict_oldest_standby_route(&mut self) -> bool {
+        let oldest = self
+            .by_synthetic
+            .iter()
+            .filter(|(_, e)| e.standby)
+            .min_by_key(|(_, e)| e.last_activity_ms.load(Ordering::Relaxed))
+            .map(|(&synth, _)| synth);
+        if let Some(synth) = oldest {
+            if self.remove_route(synth) {
+                let _ = self.standby_evictions.send(synth);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_route_standby(&mut self, synthetic_addr: SocketAddr, standby: bool) -> bool {
+        let already_standby = match self.by_synthetic.get(&synthetic_addr) {
+            Some(entry) => entry.standby,
+            None => return false,
+        };
+        if standby && !already_standby {
+            while self.standby_route_count() >= MAX_STANDBY_VIRTUAL_ROUTES {
+                if !self.evict_oldest_standby_route() {
+                    break;
+                }
+            }
+        }
+        if let Some(entry) = self.by_synthetic.get_mut(&synthetic_addr) {
+            entry.standby = standby;
+            return true;
+        }
+        false
     }
 
     fn allocate_slot_and_gen(&mut self, relay_addr: SocketAddr) -> io::Result<(u16, u32)> {
@@ -606,6 +657,10 @@ impl VirtualRouteTable {
             }
         }
 
+        if self.by_synthetic.len() >= MAX_VIRTUAL_ROUTES && self.evict_oldest_standby_route() {
+            trace!("evicted oldest standby virtual route to admit active relayed client");
+        }
+
         if self.by_synthetic.len() >= MAX_VIRTUAL_ROUTES {
             stats
                 .virtual_route_cap_rejected
@@ -627,6 +682,7 @@ impl VirtualRouteTable {
             real_target: normalized,
             synthetic_addr,
             last_activity_ms: AtomicU64::new(now_ms),
+            standby: false,
         };
         self.by_synthetic.insert(synthetic_addr, entry);
         self.by_target
@@ -1132,6 +1188,27 @@ impl MultiplexedUdpSocket {
     /// sessions to that peer have closed).
     pub fn remove_virtual_route(&self, synthetic_addr: SocketAddr) -> bool {
         self.virtual_routes.write().remove_route(synthetic_addr)
+    }
+
+    /// Mark or unmark a synthetic virtual route as an idle standby failover
+    /// route (ADR-014 / ADR-021 Phase 4B). Enforces `MAX_STANDBY_VIRTUAL_ROUTES`.
+    pub fn mark_virtual_route_standby(&self, synthetic_addr: SocketAddr, standby: bool) -> bool {
+        self.virtual_routes
+            .write()
+            .set_route_standby(synthetic_addr, standby)
+    }
+
+    /// Number of synthetic virtual routes currently marked as idle standby.
+    #[must_use]
+    pub fn standby_virtual_route_count(&self) -> usize {
+        self.virtual_routes.read().standby_route_count()
+    }
+
+    /// Subscribe to ADR-014 standby virtual route evictions so owning
+    /// connections can retire their standby CID and avoid failing over onto an
+    /// evicted route (ADR-021 Phase 4B).
+    pub fn subscribe_standby_evictions(&self) -> tokio::sync::broadcast::Receiver<SocketAddr> {
+        self.virtual_routes.read().standby_evictions.subscribe()
     }
 
     /// Override the virtual route idle timeout (for deterministic unit tests).
@@ -2078,5 +2155,53 @@ mod tests {
         if tokio::net::UdpSocket::bind("[::1]:0").await.is_ok() {
             assert_loopback_round_trip("[::1]:0").await;
         }
+    }
+
+    #[test]
+    fn standby_virtual_routes_enforce_cap_and_evict_before_active_clients() {
+        let mut table = VirtualRouteTable::new();
+        let relay_slot = 1u16;
+        let route_gen = 1u32;
+
+        // Populate `MAX_VIRTUAL_ROUTES` routes directly so we can test ADR-014
+        // standby cap + priority eviction without spinning up MASQUE sockets.
+        let mut standby_addrs = Vec::new();
+        for i in 0..MAX_VIRTUAL_ROUTES {
+            let port = (10000 + (i % 50000)) as u16;
+            let ip = Ipv4Addr::new(10, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            let real_target = SocketAddr::new(IpAddr::V4(ip), port);
+            let synth = make_synthetic_virtual_addr(relay_slot, route_gen, (i + 1) as u32, port);
+            table.by_synthetic.insert(
+                synth,
+                VirtualRouteEntry {
+                    relay_slot,
+                    route_gen,
+                    peer_id: (i + 1) as u32,
+                    real_target,
+                    synthetic_addr: synth,
+                    last_activity_ms: AtomicU64::new(i as u64),
+                    standby: false,
+                },
+            );
+            table.by_target.insert((relay_slot, real_target), synth);
+            if i <= MAX_STANDBY_VIRTUAL_ROUTES {
+                standby_addrs.push(synth);
+            }
+        }
+        assert_eq!(table.by_synthetic.len(), MAX_VIRTUAL_ROUTES);
+
+        // Marking `MAX_STANDBY_VIRTUAL_ROUTES + 1` routes standby must evict the
+        // oldest standby route (index 0) and keep count capped at MAX_STANDBY_VIRTUAL_ROUTES.
+        for &addr in &standby_addrs {
+            assert!(table.set_route_standby(addr, true));
+        }
+        assert_eq!(table.standby_route_count(), MAX_STANDBY_VIRTUAL_ROUTES);
+        assert!(!table.by_synthetic.contains_key(&standby_addrs[0]));
+        assert!(table.by_synthetic.contains_key(&standby_addrs[1]));
+
+        // Explicit oldest standby eviction frees room for an active relayed client.
+        assert!(table.evict_oldest_standby_route());
+        assert!(!table.by_synthetic.contains_key(&standby_addrs[1]));
+        assert_eq!(table.standby_route_count(), MAX_STANDBY_VIRTUAL_ROUTES - 1);
     }
 }

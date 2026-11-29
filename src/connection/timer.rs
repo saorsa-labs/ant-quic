@@ -29,10 +29,12 @@ pub(crate) enum Timer {
     MaxAckDelay = 8,
     /// When to perform NAT traversal operations (coordination, validation retries)
     NatTraversal = 9,
+    /// When to send a keepalive probe on or evict an idle standby relay path (ADR-021 Phase 4B)
+    StandbyRelay = 10,
 }
 
 impl Timer {
-    pub(crate) const VALUES: [Self; 10] = [
+    pub(crate) const VALUES: [Self; 11] = [
         Self::LossDetection,
         Self::Idle,
         Self::Close,
@@ -43,13 +45,14 @@ impl Timer {
         Self::PushNewCid,
         Self::MaxAckDelay,
         Self::NatTraversal,
+        Self::StandbyRelay,
     ];
 }
 
 /// A table of data associated with each distinct kind of `Timer`
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct TimerTable {
-    data: [Option<Instant>; 10],
+    data: [Option<Instant>; 11],
 }
 
 impl TimerTable {
@@ -81,12 +84,13 @@ mod tests {
 
     #[test]
     fn timer_values_cover_all_indices_in_order() {
-        assert_eq!(Timer::VALUES.len(), 10);
+        assert_eq!(Timer::VALUES.len(), 11);
         for (index, timer) in Timer::VALUES.iter().enumerate() {
             assert_eq!(*timer as usize, index);
         }
         assert_eq!(Timer::VALUES[0], Timer::LossDetection);
         assert_eq!(Timer::VALUES[9], Timer::NatTraversal);
+        assert_eq!(Timer::VALUES[10], Timer::StandbyRelay);
     }
 
     #[test]

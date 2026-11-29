@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Wave 4 Phase 4B — `PathStandbyRelayV1` (`0x50C7`) standby MASQUE relay failover (#375, #395).**
+  - Adds opt-in zero-length QUIC transport parameter `PathStandbyRelayV1` (`0x50C7`) with fail-closed 0-RTT downgrade validation (`cached && !current => PROTOCOL_VIOLATION`), negotiated alongside `InConnectionMigrationV1` (`0x50C6`).
+  - Retains a validated virtual MASQUE relay path in standby up to `standby_relay_ttl` (default `120 s`, opt-in `standby_relay_failover = false`), probes it with low-frequency `PATH_CHALLENGE` keepalives, reconciles its leased CID on `NEW_CONNECTION_ID` `retire_prior_to` (re-leasing a spare CID or evicting cleanly per RFC 9000 §5.1.2), evicts after 2 missed keepalives or local mux cap eviction, and fails over in place after consecutive direct-path PTO losses (`standby_failover_pto_threshold`, default `3`) with zero PQC handshake and zero stream loss.
+  - Adds local ADR-014 standby virtual-route quota accounting on `MultiplexedUdpSocket` (`MAX_STANDBY_VIRTUAL_ROUTES = MAX_VIRTUAL_ROUTES / 4`, priority eviction of idle standby routes before refusing active relayed clients, and eviction broadcast to owning connections).
+  - Source-compatibility notes for `0.33.0`: `NatConfig` adds `standby_relay_failover`, `standby_relay_ttl`, `standby_failover_pto_threshold`, and `standby_keepalive_interval`; `Event` adds `VirtualRouteStandby { remote, standby }`.
+
 ## [0.32.0] - 2026-11-29
 
 ### Added
