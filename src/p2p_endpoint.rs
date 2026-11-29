@@ -1705,6 +1705,9 @@ pub struct P2pEndpoint {
     /// network, shared by every direct dual-stack race of this endpoint.
     family_health: Arc<happy_eyeballs::FamilyHealthCache>,
 
+    /// Per-network RFC 8781 / RFC 7050 NAT64 prefix cache for IPv6-only synthesis.
+    nat64_cache: Arc<crate::nat64::Nat64PrefixCache>,
+
     /// Internal NAT traversal endpoint
     inner: Arc<NatTraversalEndpoint>,
 
@@ -4444,6 +4447,7 @@ impl P2pEndpoint {
             #[cfg(test)]
             force_relay_stage: Arc::default(),
             family_health: Arc::default(),
+            nat64_cache: Arc::default(),
             inner: inner_arc,
             // v0.2: auth_manager removed
             connected_peers: Arc::new(RwLock::new(HashMap::new())),
@@ -5506,6 +5510,9 @@ impl P2pEndpoint {
             }
         }
 
+        let direct_candidate_addrs = self
+            .augment_candidates_with_nat64(&direct_candidate_addrs)
+            .await;
         let (he_config, fingerprint) = self.happy_eyeballs_config_for(&direct_candidate_addrs);
         let endpoint = self.clone();
         self.race_dual_stack_and_finalize(
@@ -5526,6 +5533,33 @@ impl P2pEndpoint {
             },
         )
         .await
+    }
+
+    /// Access the per-network NAT64 prefix cache (`PREF64` / RFC 7050).
+    #[must_use]
+    pub fn nat64_cache(&self) -> &Arc<crate::nat64::Nat64PrefixCache> {
+        &self.nat64_cache
+    }
+
+    async fn augment_candidates_with_nat64(&self, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+        let has_synthesizable_v4_only = !candidates.is_empty()
+            && candidates.iter().all(SocketAddr::is_ipv4)
+            && candidates.iter().any(|addr| match addr {
+                SocketAddr::V4(v4) => crate::nat64::is_synthesizable_ipv4(*v4.ip()),
+                SocketAddr::V6(_) => false,
+            });
+        if !has_synthesizable_v4_only {
+            return candidates.to_vec();
+        }
+        let fingerprint = happy_eyeballs::NetworkFingerprint::current();
+        if !fingerprint.is_ipv6_only() {
+            return candidates.to_vec();
+        }
+        let prefix = self
+            .nat64_cache
+            .resolve_for_fingerprint(fingerprint, crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT)
+            .await;
+        crate::nat64::synthesize_candidates(candidates, fingerprint, prefix)
     }
 
     /// #374: the Happy Eyeballs configuration for a direct race over
@@ -6767,6 +6801,8 @@ impl P2pEndpoint {
                         }
                     }
 
+                    let direct_addresses =
+                        self.augment_candidates_with_nat64(&direct_addresses).await;
                     let (he_config, he_fingerprint) =
                         self.happy_eyeballs_config_for(&direct_addresses);
                     // A dial that cannot hole-punch (address-only, synthetic
@@ -14176,6 +14212,7 @@ impl Clone for P2pEndpoint {
             #[cfg(test)]
             force_relay_stage: Arc::clone(&self.force_relay_stage),
             family_health: Arc::clone(&self.family_health),
+            nat64_cache: Arc::clone(&self.nat64_cache),
             inner: Arc::clone(&self.inner),
             // v0.2: auth_manager removed - TLS handles peer authentication
             connected_peers: Arc::clone(&self.connected_peers),

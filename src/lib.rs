@@ -150,6 +150,7 @@ pub mod connection_strategy;
 
 /// RFC 8305 Happy Eyeballs v2 for parallel IPv4/IPv6 connection racing
 pub mod happy_eyeballs;
+pub mod nat64;
 
 /// Stateless QUIC Retry policy for inbound connections
 pub mod inbound_retry;
