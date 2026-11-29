@@ -28,13 +28,51 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bootstrap_cache");
+    target.with_file_name(format!("{base}.{pid}.{seq}.tmp"))
+}
+
+fn write_atomic_fsync(target: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let temp_file = unique_temp_path(target);
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::create(&temp_file)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&temp_file);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&temp_file, target) {
+        let _ = fs::remove_file(&temp_file);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = target.parent() {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
 /// Serializable cache data structure
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheData {
     /// Cache format version for migration
     pub version: u32,
@@ -55,7 +93,7 @@ pub struct CacheData {
 
 impl CacheData {
     /// Current cache format version
-    pub const CURRENT_VERSION: u32 = 1;
+    pub const CURRENT_VERSION: u32 = 2;
 
     /// Create new empty cache data
     pub fn new(instance_id: String) -> Self {
@@ -71,8 +109,51 @@ impl CacheData {
         }
     }
 
-    /// Calculate checksum of peer data
+    /// Calculate checksum of peer data using BLAKE3 for determinism across
+    /// builds and platforms (DefaultHasher is not stable across Rust versions).
+    ///
+    /// Each address list is length-prefixed and each address is encoded
+    /// canonically (1-byte family tag + raw IP octets + 2-byte LE port) so the
+    /// hash is allocation-free and collision-free.
     pub fn calculate_checksum(&self) -> u64 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.version.to_le_bytes());
+        hasher.update(&(self.peers.len() as u64).to_le_bytes());
+
+        let mut ids: Vec<_> = self.peers.keys().collect();
+        ids.sort();
+        for id in &ids {
+            hasher.update(id.as_slice());
+            if let Some(peer) = self.peers.get(*id) {
+                hasher.update(&(peer.addresses.len() as u64).to_le_bytes());
+                for addr in &peer.addresses {
+                    Self::hash_socket_addr(&mut hasher, addr);
+                }
+            }
+        }
+
+        let hash = hasher.finalize();
+        let bytes: [u8; 8] = hash.as_bytes()[..8].try_into().unwrap_or([0u8; 8]);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn hash_socket_addr(hasher: &mut blake3::Hasher, addr: &SocketAddr) {
+        match addr {
+            SocketAddr::V4(v4) => {
+                hasher.update(&[4]);
+                hasher.update(&v4.ip().octets());
+                hasher.update(&v4.port().to_le_bytes());
+            }
+            SocketAddr::V6(v6) => {
+                hasher.update(&[6]);
+                hasher.update(&v6.ip().octets());
+                hasher.update(&v6.port().to_le_bytes());
+            }
+        }
+    }
+
+    /// Legacy v1 checksum using DefaultHasher (for migration only).
+    pub(crate) fn calculate_checksum_v1(&self) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
@@ -80,7 +161,6 @@ impl CacheData {
         self.version.hash(&mut hasher);
         self.peers.len().hash(&mut hasher);
 
-        // Hash peer IDs in sorted order for determinism
         let mut ids: Vec<_> = self.peers.keys().collect();
         ids.sort();
         for id in ids {
@@ -99,14 +179,19 @@ impl CacheData {
         self.checksum = self.calculate_checksum();
     }
 
-    /// Verify integrity
+    /// Verify integrity. V1 caches use the legacy DefaultHasher checksum;
+    /// v2+ use BLAKE3.
     pub fn verify(&self) -> bool {
-        self.checksum == self.calculate_checksum()
+        if self.version <= 1 {
+            self.checksum == self.calculate_checksum_v1()
+        } else {
+            self.checksum == self.calculate_checksum()
+        }
     }
 }
 
 /// File-based persistence with optional locking
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CachePersistence {
     cache_file: PathBuf,
     lock_file: PathBuf,
@@ -154,31 +239,35 @@ impl CachePersistence {
         };
 
         let data = fs::read_to_string(&self.cache_file)?;
-        let cache: CacheData = serde_json::from_str(&data)
+        let mut cache: CacheData = serde_json::from_str(&data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        // Verify integrity
-        if !cache.verify() {
-            warn!("Cache checksum mismatch, data may be corrupted");
-            // Return empty cache rather than corrupted data
+        if cache.version >= 2 && !cache.verify() {
+            warn!("v2+ cache checksum mismatch — rejecting corrupted data");
             return Ok(CacheData::new(self.instance_id.clone()));
         }
 
-        // Handle version migration if needed
+        if cache.version <= 1 && !cache.verify() {
+            warn!(
+                "v1 cache checksum mismatch across toolchain; \
+                 migrating parsed peers to v2"
+            );
+        }
+
         if cache.version < CacheData::CURRENT_VERSION {
             info!(
                 "Migrating cache from version {} to {}",
                 cache.version,
                 CacheData::CURRENT_VERSION
             );
-            // Future: add migration logic here
+            cache.version = CacheData::CURRENT_VERSION;
         }
 
         info!("Loaded {} peers from cache", cache.peers.len());
         Ok(cache)
     }
 
-    /// Save cache to disk atomically
+    /// Save cache to disk atomically via temp-file + rename + fsync.
     pub fn save(&self, cache: &mut CacheData) -> io::Result<()> {
         let _lock = if self.enable_locking {
             Some(self.acquire_exclusive_lock()?)
@@ -189,15 +278,9 @@ impl CachePersistence {
         cache.instance_id.clone_from(&self.instance_id);
         cache.finalize();
 
-        // Write to temp file first
-        let temp_file = self.cache_file.with_extension("tmp");
-        let data = serde_json::to_string_pretty(cache)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        fs::write(&temp_file, data)?;
-
-        // Atomic rename
-        fs::rename(&temp_file, &self.cache_file)?;
+        let data =
+            serde_json::to_vec(cache).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic_fsync(&self.cache_file, &data)?;
 
         debug!("Saved {} peers to cache", cache.peers.len());
         Ok(())
@@ -400,12 +483,28 @@ impl EncryptedCachePersistence {
         let encrypted_data = fs::read(&self.inner.cache_file)?;
         let json_data = self.decrypt(&encrypted_data)?;
 
-        let cache: CacheData = serde_json::from_slice(&json_data)
+        let mut cache: CacheData = serde_json::from_slice(&json_data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        if !cache.verify() {
-            warn!("Encrypted cache checksum mismatch, data may be corrupted");
+        if cache.version >= 2 && !cache.verify() {
+            warn!("Encrypted v2+ cache checksum mismatch, data may be corrupted");
             return Ok(CacheData::new(self.inner.instance_id.clone()));
+        }
+
+        if cache.version <= 1 && !cache.verify() {
+            warn!(
+                "Encrypted v1 cache checksum mismatch across toolchain; \
+                 migrating parsed peers to v2"
+            );
+        }
+
+        if cache.version < CacheData::CURRENT_VERSION {
+            info!(
+                "Migrating encrypted cache from version {} to {}",
+                cache.version,
+                CacheData::CURRENT_VERSION
+            );
+            cache.version = CacheData::CURRENT_VERSION;
         }
 
         info!("Loaded {} peers from encrypted cache", cache.peers.len());
@@ -428,10 +527,7 @@ impl EncryptedCachePersistence {
 
         let encrypted_data = self.encrypt(&json_data)?;
 
-        // Write atomically
-        let temp_file = self.inner.cache_file.with_extension("tmp");
-        fs::write(&temp_file, &encrypted_data)?;
-        fs::rename(&temp_file, &self.inner.cache_file)?;
+        write_atomic_fsync(&self.inner.cache_file, &encrypted_data)?;
 
         debug!("Saved {} peers to encrypted cache", cache.peers.len());
         Ok(())
@@ -789,6 +885,63 @@ mod tests {
     }
 
     #[test]
+    fn test_v1_mismatched_checksum_migrates() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = CachePersistence::new(temp_dir.path(), false).unwrap();
+
+        let mut data = CacheData::new("test".to_string());
+        data.version = 1;
+        let peer = CachedPeer::new(
+            PeerId([88u8; 32]),
+            vec!["127.0.0.1:9088".parse().unwrap()],
+            PeerSource::Seed,
+        );
+        data.peers.insert(peer.peer_id.0, peer);
+        data.checksum = 0xDEAD_BEEF; // intentionally wrong
+
+        let json = serde_json::to_string(&data).unwrap();
+        std::fs::write(
+            temp_dir.path().join("bootstrap_cache.json"),
+            json.as_bytes(),
+        )
+        .unwrap();
+
+        let loaded = persistence.load().unwrap();
+        assert_eq!(
+            loaded.peers.len(),
+            1,
+            "v1 with wrong checksum still migrates"
+        );
+        assert_eq!(loaded.version, CacheData::CURRENT_VERSION);
+    }
+
+    #[test]
+    fn test_v2_corrupted_checksum_rejected() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = CachePersistence::new(temp_dir.path(), false).unwrap();
+
+        let mut data = CacheData::new("test".to_string());
+        data.version = 2;
+        let peer = CachedPeer::new(
+            PeerId([99u8; 32]),
+            vec!["127.0.0.1:9099".parse().unwrap()],
+            PeerSource::Seed,
+        );
+        data.peers.insert(peer.peer_id.0, peer);
+        data.checksum = 0xDEAD_BEEF; // intentionally wrong for v2
+
+        let json = serde_json::to_string(&data).unwrap();
+        std::fs::write(
+            temp_dir.path().join("bootstrap_cache.json"),
+            json.as_bytes(),
+        )
+        .unwrap();
+
+        let loaded = persistence.load().unwrap();
+        assert!(loaded.peers.is_empty(), "corrupted v2 must be rejected");
+    }
+
+    #[test]
     fn test_encrypt_decrypt_roundtrip() {
         let temp_dir = TempDir::new().unwrap();
         let key = [0xAB; 32];
@@ -802,5 +955,37 @@ mod tests {
 
         let decrypted = persistence.decrypt(&ciphertext).unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn test_encrypted_v1_migrates_and_resaves_as_v2() {
+        let temp_dir = TempDir::new().unwrap();
+        let key = [0x55u8; 32];
+        let persistence = EncryptedCachePersistence::new(temp_dir.path(), false, key).unwrap();
+
+        let mut data = CacheData::new("legacy".to_string());
+        data.version = 1;
+        let peer = CachedPeer::new(
+            PeerId([71u8; 32]),
+            vec!["203.0.113.71:9000".parse().unwrap()],
+            PeerSource::Seed,
+        );
+        data.peers.insert(peer.peer_id.0, peer);
+        data.checksum = data.calculate_checksum_v1();
+
+        let json_data = serde_json::to_vec(&data).unwrap();
+        let encrypted = persistence.encrypt(&json_data).unwrap();
+        fs::write(&persistence.inner.cache_file, encrypted).unwrap();
+
+        let mut loaded = persistence.load().unwrap();
+        assert_eq!(loaded.version, CacheData::CURRENT_VERSION);
+        assert_eq!(loaded.peers.len(), 1);
+
+        // Saving and reloading must succeed with v2 BLAKE3 checksum.
+        persistence.save(&mut loaded).unwrap();
+        let reloaded = persistence.load().unwrap();
+        assert_eq!(reloaded.version, CacheData::CURRENT_VERSION);
+        assert_eq!(reloaded.peers.len(), 1);
+        assert!(reloaded.peers.contains_key(&[71u8; 32]));
     }
 }

@@ -517,3 +517,137 @@ async fn fallback_peer_dial_to_silent_target_stays_bounded() {
 
     shutdown_all([&dialer, &target]).await;
 }
+
+/// Multi-candidate Happy Eyeballs regression (B2): when a leading candidate is
+/// a silent blackhole and the second candidate has a slow handshake (> 2.082 s
+/// adaptive budget), the direct pre-pass still gives the race the full
+/// establishment budget plus stagger allowance so the dial succeeds in-pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_dial_prepass_multi_candidate_slow_handshake_behind_blackhole() {
+    let (dialer, _dialer_cache) = isolated_endpoint(ESTABLISHMENT_BUDGET).await;
+    let (target, _target_cache) = isolated_endpoint(ESTABLISHMENT_BUDGET).await;
+    let _dialer_accept = accept_pump(&dialer);
+    let _target_accept = accept_pump(&target);
+    let target_id = target.peer_id();
+
+    let blackhole = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind blackhole socket");
+    let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+    let gate = HandshakeGate::spawn(loopback_addr(&target), false).await;
+    let gate_addr = gate.addr;
+
+    let started = tokio::time::Instant::now();
+    let dial = {
+        let dialer = dialer.clone();
+        spawn_timed_dial(async move {
+            dialer
+                .connect_peer_with_addrs(target_id, vec![blackhole_addr, gate_addr])
+                .await
+        })
+    };
+    let outcome = finish_after_gate(&gate, started, dial).await;
+
+    assert!(
+        gate.held() > 0,
+        "the second candidate must reach the closed gate while the blackhole stalls"
+    );
+    match outcome.result {
+        Ok(connection) => {
+            assert!(!outcome.returned_while_gated);
+            assert_eq!(connection.peer_id, target_id);
+        }
+        Err(error) => panic!(
+            "multi-candidate pre-pass [blackhole, slow_target] failed after {:?} \
+             (attempt started after {:?}, returned while gated: {}): `{error}`",
+            outcome.returned_after, outcome.attempt_started_after, outcome.returned_while_gated
+        ),
+    }
+
+    drop(blackhole);
+    shutdown_all([&dialer, &target]).await;
+}
+
+/// Multi-candidate Happy Eyeballs racing (B3): leading silent blackholes must
+/// not force sequential per-address timeouts before reaching a live candidate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_dial_prepass_multi_candidate_leading_blackholes_reaches_live_target_fast() {
+    let (dialer, _dialer_cache) = isolated_endpoint(ESTABLISHMENT_BUDGET).await;
+    let (target, _target_cache) = isolated_endpoint(ESTABLISHMENT_BUDGET).await;
+    let _dialer_accept = accept_pump(&dialer);
+    let _target_accept = accept_pump(&target);
+    let target_id = target.peer_id();
+
+    let mut blackholes = Vec::new();
+    let mut candidates = Vec::new();
+    for _ in 0..3 {
+        let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind blackhole socket");
+        candidates.push(sock.local_addr().expect("blackhole addr"));
+        blackholes.push(sock);
+    }
+    candidates.push(loopback_addr(&target));
+
+    let started = tokio::time::Instant::now();
+    let conn = timeout(
+        ESTABLISHMENT_BUDGET,
+        dialer.connect_peer_with_addrs(target_id, candidates),
+    )
+    .await
+    .expect("multi-candidate dial must complete within budget")
+    .expect("multi-candidate dial must reach live target behind blackholes");
+    let elapsed = started.elapsed();
+
+    assert_eq!(conn.peer_id, target_id);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected Happy Eyeballs stagger (~750ms) instead of sequential timeouts, took {elapsed:?}"
+    );
+
+    drop(blackholes);
+    shutdown_all([&dialer, &target]).await;
+}
+
+/// Multi-candidate convergence (B3 / ADR-017): racing two live addresses that
+/// both reach the same peer must converge to a single live connection on both
+/// sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_dial_prepass_two_live_addrs_converges_to_single_connection() {
+    let (dialer, _dialer_cache) = isolated_endpoint(ESTABLISHMENT_BUDGET).await;
+    let (target, _target_cache) = isolated_endpoint(ESTABLISHMENT_BUDGET).await;
+    let _dialer_accept = accept_pump(&dialer);
+    let _target_accept = accept_pump(&target);
+    let target_id = target.peer_id();
+
+    let forwarder = HandshakeGate::spawn(loopback_addr(&target), false).await;
+    forwarder.open();
+    let addrs = vec![forwarder.addr, loopback_addr(&target)];
+
+    let conn = timeout(
+        ESTABLISHMENT_BUDGET,
+        dialer.connect_peer_with_addrs(target_id, addrs),
+    )
+    .await
+    .expect("two-live-addr dial must complete within budget")
+    .expect("two-live-addr dial must succeed");
+    assert_eq!(conn.peer_id, target_id);
+
+    // Allow any losing attempt to close/deduplicate cleanly.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let dialer_peers = dialer.connected_peers().await;
+    let target_peers = target.connected_peers().await;
+    assert_eq!(
+        dialer_peers.len(),
+        1,
+        "dialer must converge to one live connection, got {dialer_peers:?}"
+    );
+    assert_eq!(
+        target_peers.len(),
+        1,
+        "target must converge to one live connection, got {target_peers:?}"
+    );
+
+    shutdown_all([&dialer, &target]).await;
+}

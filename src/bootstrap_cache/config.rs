@@ -54,6 +54,11 @@ pub struct BootstrapCacheConfig {
 
     /// Quality score weights
     pub weights: QualityWeights,
+
+    /// Maximum unverified peers per `/16` (IPv4) or `/32` (IPv6) netgroup.
+    /// Non-global addresses (loopback, LAN, link-local) are exempt.
+    /// `0` disables the cap. Default: `32`.
+    pub max_peers_per_netgroup: usize,
 }
 
 /// Weights for quality score calculation
@@ -84,6 +89,7 @@ impl Default for BootstrapCacheConfig {
             enable_file_locking: true,
             persist: true,
             weights: QualityWeights::default(),
+            max_peers_per_netgroup: 32,
         }
     }
 }
@@ -182,6 +188,12 @@ impl BootstrapCacheConfigBuilder {
     /// Set quality weights
     pub fn weights(mut self, weights: QualityWeights) -> Self {
         self.config.weights = weights;
+        self
+    }
+
+    /// Set the per-netgroup cap for unverified peers (`0` disables).
+    pub fn max_peers_per_netgroup(mut self, n: usize) -> Self {
+        self.config.max_peers_per_netgroup = n;
         self
     }
 

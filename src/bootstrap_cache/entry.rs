@@ -128,7 +128,7 @@ pub struct PeerCapabilities {
 }
 
 impl PeerCapabilities {
-    fn refresh_effective_helper_flags(&mut self) {
+    pub(crate) fn refresh_effective_helper_flags(&mut self) {
         let globally_reachable = self.has_global_direct_reachability();
         self.supports_relay = globally_reachable || self.hinted_supports_relay;
         self.supports_coordination = globally_reachable || self.hinted_supports_coordination;
@@ -293,6 +293,12 @@ impl PeerCapabilities {
         self.known_addresses().iter().any(|addr| addr.is_ipv6())
     }
 
+    /// Whether this peer has fresh outbound-verified direct reachability
+    /// evidence (the `Tried` bucket in Bitcoin-style table terminology).
+    pub fn is_verified_tried(&self) -> bool {
+        !self.reachable_addresses.is_empty()
+    }
+
     /// Check if this peer supports dual-stack (both IPv4 and IPv6)
     ///
     /// A dual-stack peer can bridge traffic between IPv4 and IPv6 networks
@@ -418,6 +424,12 @@ pub struct RelayPathHint {
 }
 
 impl CachedPeer {
+    /// Whether this peer has fresh outbound-verified direct reachability
+    /// evidence (the `Tried` bucket in Bitcoin-style table terminology).
+    pub fn is_verified_tried(&self) -> bool {
+        self.capabilities.is_verified_tried()
+    }
+
     /// Create a new peer entry
     pub fn new(peer_id: PeerId, addresses: Vec<SocketAddr>, source: PeerSource) -> Self {
         let now = SystemTime::now();

@@ -11,6 +11,47 @@ use super::entry::CachedPeer;
 use crate::reachability::{ReachabilityScope, socket_addr_scope};
 use rand::Rng;
 use std::collections::HashSet;
+use std::net::SocketAddr;
+
+/// Typed netgroup key that distinguishes IPv4 `/16` from IPv6 `/32` so that
+/// an IPv4 prefix can never collide with an IPv6 prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NetgroupKey {
+    V4([u8; 2]),
+    V6([u8; 4]),
+}
+
+/// Netgroup key: IPv4 `/16` or IPv6 `/32`. Returns `None` for non-global
+/// (loopback, LAN, link-local) addresses — those are exempt from eclipse caps.
+pub(crate) fn netgroup_key(addr: SocketAddr) -> Option<NetgroupKey> {
+    let scope = socket_addr_scope(addr).unwrap_or(ReachabilityScope::Loopback);
+    if scope != ReachabilityScope::Global {
+        return None;
+    }
+    match addr {
+        SocketAddr::V4(v4) => {
+            let o = v4.ip().octets();
+            Some(NetgroupKey::V4([o[0], o[1]]))
+        }
+        SocketAddr::V6(v6) => {
+            let o = v6.ip().octets();
+            Some(NetgroupKey::V6([o[0], o[1], o[2], o[3]]))
+        }
+    }
+}
+
+/// All distinct global netgroup keys across a peer's addresses.
+fn peer_netgroup_keys(peer: &CachedPeer) -> Vec<NetgroupKey> {
+    let mut keys = Vec::new();
+    for addr in &peer.addresses {
+        if let Some(k) = netgroup_key(*addr) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
 
 /// Peer selection strategy
 #[derive(Debug, Clone, Copy)]
@@ -139,23 +180,82 @@ pub fn select_epsilon_greedy(peers: &[CachedPeer], count: usize, epsilon: f64) -
     let mut selected = Vec::with_capacity(count.min(peers.len()));
     let mut used_indices = HashSet::new();
 
-    // Sort indices by quality for exploitation
-    let mut sorted_indices: Vec<usize> = (0..peers.len()).collect();
-    sorted_indices.sort_by(|&a, &b| {
+    // Partition into Tried (outbound-verified direct) and New, each sorted
+    // by quality descending. Exploitation prefers Tried with netgroup
+    // diversity so a single /16 or /32 cannot dominate reconnection.
+    let mut tried_indices: Vec<usize> = (0..peers.len())
+        .filter(|&i| peers[i].is_verified_tried())
+        .collect();
+    tried_indices.sort_by(|&a, &b| {
+        peers[b]
+            .quality_score
+            .partial_cmp(&peers[a].quality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut new_indices: Vec<usize> = (0..peers.len())
+        .filter(|&i| !peers[i].is_verified_tried())
+        .collect();
+    new_indices.sort_by(|&a, &b| {
         peers[b]
             .quality_score
             .partial_cmp(&peers[a].quality_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Calculate how many to explore vs exploit
     let target_count = count.min(peers.len());
-    let explore_count = ((target_count as f64) * epsilon).ceil() as usize;
+    let epsilon = if epsilon.is_nan() {
+        0.0
+    } else {
+        epsilon.clamp(0.0, 1.0)
+    };
+
+    let explore_count = if epsilon < 1.0 && target_count == 1 {
+        // Probabilistic: single slot explored with probability `epsilon`.
+        usize::from(rng.gen_bool(epsilon))
+    } else {
+        let raw = ((target_count as f64) * epsilon).round() as usize;
+        if epsilon < 1.0 {
+            raw.min(target_count.saturating_sub(1))
+        } else {
+            raw.min(target_count)
+        }
+    };
     let exploit_count = target_count.saturating_sub(explore_count);
 
-    // Exploit: select top quality peers
-    for &idx in sorted_indices.iter().take(exploit_count) {
-        if used_indices.insert(idx) && selected.len() < target_count {
+    // Exploit: Tried peers first with netgroup diversity, then remaining.
+    let mut exploit_netgroups: HashSet<NetgroupKey> = HashSet::new();
+
+    // Pass 1: one Tried peer per unique global netgroup.
+    for &idx in &tried_indices {
+        if selected.len() >= exploit_count {
+            break;
+        }
+        let keys = peer_netgroup_keys(&peers[idx]);
+        if keys.iter().any(|k| exploit_netgroups.contains(k)) {
+            continue;
+        }
+        for k in &keys {
+            exploit_netgroups.insert(*k);
+        }
+        if used_indices.insert(idx) {
+            selected.push(&peers[idx]);
+        }
+    }
+    // Pass 2: remaining Tried peers (same netgroup is OK now).
+    for &idx in &tried_indices {
+        if selected.len() >= exploit_count {
+            break;
+        }
+        if used_indices.insert(idx) {
+            selected.push(&peers[idx]);
+        }
+    }
+    // Pass 3: fill remaining exploitation slots from New peers by quality.
+    for &idx in &new_indices {
+        if selected.len() >= exploit_count {
+            break;
+        }
+        if used_indices.insert(idx) {
             selected.push(&peers[idx]);
         }
     }
@@ -197,8 +297,8 @@ pub fn select_epsilon_greedy(peers: &[CachedPeer], count: usize, epsilon: f64) -
         }
     }
 
-    // Fill any remaining slots with best available
-    for &idx in &sorted_indices {
+    // Fill any remaining slots with best available (Tried first).
+    for &idx in tried_indices.iter().chain(new_indices.iter()) {
         if selected.len() >= target_count {
             break;
         }
@@ -706,5 +806,69 @@ mod tests {
         // Looking for IPv4 target - should return empty
         let selected = select_relays_for_target(&peers, 10, "8.8.8.8:443".parse().unwrap(), false);
         assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn test_netgroup_key_v4_v6_no_collision() {
+        let v4: SocketAddr = "38.4.1.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2604:0000::1]:443".parse().unwrap();
+        let k4 = netgroup_key(v4);
+        let k6 = netgroup_key(v6);
+        assert!(k4.is_some());
+        assert!(k6.is_some());
+        assert_ne!(k4, k6, "IPv4 and IPv6 netgroup keys must never collide");
+    }
+
+    #[test]
+    fn test_epsilon_greedy_count_one_exploits() {
+        let mut tried = CachedPeer::new(
+            PeerId([1; 32]),
+            vec!["203.0.113.1:9000".parse().unwrap()],
+            PeerSource::Connection,
+        );
+        tried.quality_score = 0.95;
+        tried.stats.success_count = 5;
+        tried.capabilities.record_direct_observation(
+            "203.0.113.1:9000".parse().unwrap(),
+            std::time::SystemTime::now(),
+        );
+
+        let mut peers = vec![tried];
+        for i in 2..=6u8 {
+            let mut untested = CachedPeer::new(
+                PeerId([i; 32]),
+                vec![format!("198.51.100.{i}:9000").parse().unwrap()],
+                PeerSource::Merge,
+            );
+            untested.quality_score = 0.5;
+            peers.push(untested);
+        }
+
+        // With epsilon=0.0, count=1 must always exploit the Tried peer.
+        for _ in 0..20 {
+            let sel = select_epsilon_greedy(&peers, 1, 0.0);
+            assert_eq!(sel.len(), 1);
+            assert!(sel[0].is_verified_tried());
+        }
+
+        // With epsilon=0.1, count=1 must exploit the vast majority of the time
+        // (and not deterministically explore on every call).
+        let mut exploit_wins = 0usize;
+        for _ in 0..200 {
+            let sel = select_epsilon_greedy(&peers, 1, 0.1);
+            assert_eq!(sel.len(), 1);
+            if sel[0].is_verified_tried() {
+                exploit_wins += 1;
+            }
+        }
+        assert!(
+            exploit_wins > 130,
+            "with epsilon=0.1 and count=1, exploitation must win most of the time (got {exploit_wins}/200)"
+        );
+
+        // Out-of-range epsilon values must be clamped rather than panicking.
+        assert_eq!(select_epsilon_greedy(&peers, 1, -0.5).len(), 1);
+        assert_eq!(select_epsilon_greedy(&peers, 1, 1.5).len(), 1);
+        assert_eq!(select_epsilon_greedy(&peers, 1, f64::NAN).len(), 1);
     }
 }
