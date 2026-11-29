@@ -1992,6 +1992,28 @@ impl crate::high_level::runtime::AsyncUdpSocket for FailingLocalAddrsSocket {
 ///     ..Default::default()
 /// };
 /// ```
+/// Internal standby MASQUE relay failover configuration threaded from
+/// `P2pConfig::nat` into `TransportConfig` without changing `NatTraversalConfig`
+/// struct literals (ADR-021 Phase 4B).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StandbyRelayOptions {
+    pub(crate) enabled: bool,
+    pub(crate) ttl: Duration,
+    pub(crate) failover_pto_threshold: u32,
+    pub(crate) keepalive_interval: Duration,
+}
+
+impl Default for StandbyRelayOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl: Duration::from_secs(120),
+            failover_pto_threshold: 3,
+            keepalive_interval: Duration::from_secs(25),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NatTraversalConfig {
     /// Known peer addresses for initial discovery
@@ -3214,7 +3236,14 @@ impl NatTraversalEndpoint {
             relay_server_config,
             multiplexed_socket,
             extra_bound_addrs,
-        ) = Self::create_inner_endpoint(&config, token_store, registry_ref, None).await?;
+        ) = Self::create_inner_endpoint(
+            &config,
+            token_store,
+            registry_ref,
+            None,
+            StandbyRelayOptions::default(),
+        )
+        .await?;
         let event_tx = PollEventQueue::new();
 
         // Update discovery manager with the actual bound address and any additional addresses
@@ -3667,6 +3696,23 @@ impl NatTraversalEndpoint {
         token_store: Option<Arc<dyn crate::TokenStore>>,
         multiplexed_socket: Arc<crate::high_level::MultiplexedUdpSocket>,
     ) -> Result<Self, NatTraversalError> {
+        Self::new_with_multiplexed_socket_and_standby(
+            config,
+            event_callback,
+            token_store,
+            multiplexed_socket,
+            StandbyRelayOptions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_multiplexed_socket_and_standby(
+        config: NatTraversalConfig,
+        event_callback: Option<Box<dyn Fn(NatTraversalEvent) + Send + Sync>>,
+        token_store: Option<Arc<dyn crate::TokenStore>>,
+        multiplexed_socket: Arc<crate::high_level::MultiplexedUdpSocket>,
+        standby: StandbyRelayOptions,
+    ) -> Result<Self, NatTraversalError> {
         let abs_socket: Arc<dyn crate::high_level::runtime::AsyncUdpSocket> =
             Arc::clone(&multiplexed_socket) as _;
         Self::new_with_socket_inner(
@@ -3676,6 +3722,7 @@ impl NatTraversalEndpoint {
             None,
             Some(abs_socket),
             Some(multiplexed_socket),
+            standby,
         )
         .await
     }
@@ -3686,6 +3733,23 @@ impl NatTraversalEndpoint {
         token_store: Option<Arc<dyn crate::TokenStore>>,
         quinn_socket: Option<std::net::UdpSocket>,
     ) -> Result<Self, NatTraversalError> {
+        Self::new_with_socket_and_standby(
+            config,
+            event_callback,
+            token_store,
+            quinn_socket,
+            StandbyRelayOptions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_socket_and_standby(
+        config: NatTraversalConfig,
+        event_callback: Option<Box<dyn Fn(NatTraversalEvent) + Send + Sync>>,
+        token_store: Option<Arc<dyn crate::TokenStore>>,
+        quinn_socket: Option<std::net::UdpSocket>,
+        standby: StandbyRelayOptions,
+    ) -> Result<Self, NatTraversalError> {
         Self::new_with_socket_inner(
             config,
             event_callback,
@@ -3693,6 +3757,7 @@ impl NatTraversalEndpoint {
             quinn_socket,
             None,
             None,
+            standby,
         )
         .await
     }
@@ -3704,6 +3769,7 @@ impl NatTraversalEndpoint {
         quinn_socket: Option<std::net::UdpSocket>,
         abstract_socket: Option<Arc<dyn crate::high_level::runtime::AsyncUdpSocket>>,
         multiplexed_socket: Option<Arc<crate::high_level::MultiplexedUdpSocket>>,
+        standby: StandbyRelayOptions,
     ) -> Result<Self, NatTraversalError> {
         // Wrap the callback in Arc so it can be shared with background tasks
         let event_callback: Option<Arc<dyn Fn(NatTraversalEvent) + Send + Sync>> =
@@ -3767,12 +3833,19 @@ impl NatTraversalEndpoint {
                 &config,
                 token_store.clone(),
                 abs_socket,
+                standby,
             )
             .await?;
             (ep, addr, None, multiplexed_socket, Vec::new())
         } else {
-            Self::create_inner_endpoint(&config, token_store.clone(), registry_ref, quinn_socket)
-                .await?
+            Self::create_inner_endpoint(
+                &config,
+                token_store.clone(),
+                registry_ref,
+                quinn_socket,
+                standby,
+            )
+            .await?
         };
         let event_tx = PollEventQueue::new();
 
@@ -6643,6 +6716,17 @@ impl NatTraversalEndpoint {
         now_unix_ms().saturating_add(expiry_ms)
     }
 
+    fn apply_standby_relay_options(
+        transport_config: &mut TransportConfig,
+        standby: StandbyRelayOptions,
+    ) {
+        if standby.enabled && !standby.ttl.is_zero() {
+            transport_config.standby_relay_ttl(Some(standby.ttl));
+            transport_config.standby_failover_pto_threshold(standby.failover_pto_threshold);
+            transport_config.standby_keepalive_interval(standby.keepalive_interval);
+        }
+    }
+
     /// Create a QUIC endpoint with NAT traversal configured (async version)
     ///
     /// v0.13.0: role parameter removed - all nodes are symmetric P2P nodes.
@@ -6651,6 +6735,7 @@ impl NatTraversalEndpoint {
         token_store: Option<Arc<dyn crate::TokenStore>>,
         transport_registry: &crate::transport::TransportRegistry,
         quinn_socket: Option<std::net::UdpSocket>,
+        standby: StandbyRelayOptions,
     ) -> Result<
         (
             InnerEndpoint,
@@ -6708,7 +6793,8 @@ impl NatTraversalEndpoint {
             let mut server_config = ServerConfig::with_crypto(Arc::new(server_crypto));
 
             // Configure transport parameters for NAT traversal
-            let transport_config = Self::build_nat_transport_config(config);
+            let mut transport_config = Self::build_nat_transport_config(config);
+            Self::apply_standby_relay_options(&mut transport_config, standby);
 
             // QUIC flow-control windows (stream_receive_window, send_window) use
             // TransportConfig defaults — calculated from bandwidth-delay products.
@@ -6767,7 +6853,8 @@ impl NatTraversalEndpoint {
             }
 
             // Configure transport parameters for NAT traversal
-            let transport_config = Self::build_nat_transport_config(config);
+            let mut transport_config = Self::build_nat_transport_config(config);
+            Self::apply_standby_relay_options(&mut transport_config, standby);
 
             // QUIC flow-control windows (stream_receive_window, send_window) use
             // TransportConfig defaults — calculated from bandwidth-delay products.
@@ -6933,6 +7020,7 @@ impl NatTraversalEndpoint {
         config: &NatTraversalConfig,
         token_store: Option<Arc<dyn crate::TokenStore>>,
         abstract_socket: Arc<dyn crate::high_level::runtime::AsyncUdpSocket>,
+        standby: StandbyRelayOptions,
     ) -> Result<(InnerEndpoint, SocketAddr), NatTraversalError> {
         use std::sync::Arc;
 
@@ -6963,7 +7051,8 @@ impl NatTraversalEndpoint {
 
             let mut server_config = ServerConfig::with_crypto(Arc::new(server_crypto));
 
-            let transport_config = Self::build_nat_transport_config(config);
+            let mut transport_config = Self::build_nat_transport_config(config);
+            Self::apply_standby_relay_options(&mut transport_config, standby);
             server_config.transport_config(Arc::new(transport_config));
             Some(server_config)
         };
@@ -6998,7 +7087,8 @@ impl NatTraversalEndpoint {
                 client_config.token_store(store);
             }
 
-            let transport_config = Self::build_nat_transport_config(config);
+            let mut transport_config = Self::build_nat_transport_config(config);
+            Self::apply_standby_relay_options(&mut transport_config, standby);
             client_config.transport_config(Arc::new(transport_config));
             client_config
         };
@@ -8121,10 +8211,10 @@ impl NatTraversalEndpoint {
         if !crate::socket_slot::is_synthetic_virtual_addr(remote_addr) {
             return;
         }
-        let still_in_use = self
-            .connections
-            .iter()
-            .any(|entry| entry.value().remote_address() == remote_addr);
+        let still_in_use = self.connections.iter().any(|entry| {
+            entry.value().remote_address() == remote_addr
+                || entry.value().standby_relay_remote() == Some(remote_addr)
+        });
         if !still_in_use {
             if let Some(mux) = self.multiplexed_socket.read().as_ref() {
                 let _ = mux.remove_virtual_route(remote_addr);
@@ -8136,6 +8226,14 @@ impl NatTraversalEndpoint {
     /// post-migration drain grace completes (ADR-021 §4.4).
     pub(crate) fn reclaim_drained_virtual_route(&self, synthetic_addr: SocketAddr) {
         self.release_unused_virtual_route(synthetic_addr);
+    }
+
+    /// Update ADR-014 standby-route accounting on `MultiplexedUdpSocket` when a
+    /// connection's virtual relay route enters or leaves standby failover mode.
+    pub(crate) fn mark_virtual_route_standby(&self, synthetic_addr: SocketAddr, standby: bool) {
+        if let Some(mux) = self.multiplexed_socket.read().as_ref() {
+            let _ = mux.mark_virtual_route_standby(synthetic_addr, standby);
+        }
     }
 
     /// Rewrite live connection metadata in place after an in-connection path

@@ -63,6 +63,20 @@ pub struct TransportConfig {
     /// relay-to-direct in-connection migration when both peers advertise it.
     /// Defaults to `true`.
     pub(crate) in_connection_migration_v1: bool,
+    /// Advertise the `PathStandbyRelayV1` (`0x50C7`) QUIC transport parameter
+    /// (ADR-021 Phase 4B), enabling standby relay path retention and
+    /// zero-handshake failover when negotiated alongside `InConnectionMigrationV1`.
+    /// Defaults to `false` (opt-in).
+    pub(crate) path_standby_relay_v1: bool,
+    /// Idle eviction TTL for a validated virtual MASQUE relay path retained in
+    /// standby after migrating to a direct path (ADR-021 Phase 4B / ADR-014).
+    /// `None` disables standby retention.
+    pub(crate) standby_relay_ttl: Option<Duration>,
+    /// Consecutive PTO expirations on an active direct path before failing over
+    /// to an available standby relay path without a new handshake. Clamped to `>= 1`.
+    pub(crate) standby_failover_pto_threshold: u32,
+    /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay path.
+    pub(crate) standby_keepalive_interval: Duration,
     #[cfg(test)]
     pub(crate) active_connection_id_limit_override: Option<u32>,
     #[cfg(test)]
@@ -405,6 +419,48 @@ impl TransportConfig {
         self
     }
 
+    /// Whether to advertise `PathStandbyRelayV1` (`0x50C7`, ADR-021 Phase 4B).
+    ///
+    /// Defaults to `false`. Enabling a non-zero [`Self::standby_relay_ttl`]
+    /// also advertises this parameter automatically.
+    pub fn path_standby_relay_v1(&mut self, value: bool) -> &mut Self {
+        self.path_standby_relay_v1 = value;
+        self
+    }
+
+    /// Configure the idle eviction TTL for a validated virtual relay path kept
+    /// in standby after relay-to-direct migration (ADR-021 Phase 4B / ADR-014).
+    ///
+    /// Passing `Some(ttl)` with `ttl > Duration::ZERO` enables standby retention
+    /// and advertises `PathStandbyRelayV1 (0x50C7)`. Passing `None` or
+    /// `Some(Duration::ZERO)` disables standby retention.
+    pub fn standby_relay_ttl(&mut self, ttl: Option<Duration>) -> &mut Self {
+        match ttl {
+            Some(d) if !d.is_zero() => {
+                self.standby_relay_ttl = Some(d);
+                self.path_standby_relay_v1 = true;
+            }
+            _ => {
+                self.standby_relay_ttl = None;
+            }
+        }
+        self
+    }
+
+    /// Consecutive PTO expirations on an active direct path before failing over
+    /// to an active standby relay path (default `3`, minimum `1`).
+    pub fn standby_failover_pto_threshold(&mut self, threshold: u32) -> &mut Self {
+        self.standby_failover_pto_threshold = threshold.max(1);
+        self
+    }
+
+    /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay
+    /// path (default `25 s`, minimum `1 s`).
+    pub fn standby_keepalive_interval(&mut self, interval: Duration) -> &mut Self {
+        self.standby_keepalive_interval = interval.max(Duration::from_secs(1));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn active_connection_id_limit_override(&mut self, value: u32) -> &mut Self {
         self.active_connection_id_limit_override = Some(value);
@@ -605,6 +661,10 @@ impl Default for TransportConfig {
             datagram_send_buffer_size: 1024 * 1024,
             datagram_mux_v1: true,
             in_connection_migration_v1: true,
+            path_standby_relay_v1: false,
+            standby_relay_ttl: None,
+            standby_failover_pto_threshold: 3,
+            standby_keepalive_interval: Duration::from_secs(25),
             #[cfg(test)]
             active_connection_id_limit_override: None,
             #[cfg(test)]
@@ -652,6 +712,10 @@ impl fmt::Debug for TransportConfig {
             datagram_send_buffer_size,
             datagram_mux_v1,
             in_connection_migration_v1,
+            path_standby_relay_v1,
+            standby_relay_ttl,
+            standby_failover_pto_threshold,
+            standby_keepalive_interval,
             #[cfg(test)]
                 active_connection_id_limit_override: _,
             #[cfg(test)]
@@ -694,6 +758,13 @@ impl fmt::Debug for TransportConfig {
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             .field("datagram_mux_v1", datagram_mux_v1)
             .field("in_connection_migration_v1", in_connection_migration_v1)
+            .field("path_standby_relay_v1", path_standby_relay_v1)
+            .field("standby_relay_ttl", standby_relay_ttl)
+            .field(
+                "standby_failover_pto_threshold",
+                standby_failover_pto_threshold,
+            )
+            .field("standby_keepalive_interval", standby_keepalive_interval)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload)
             .field("nat_traversal_config", nat_traversal_config)

@@ -732,6 +732,26 @@ impl Connection {
             .supports_in_connection_migration_v1()
     }
 
+    /// Returns `true` if both endpoints negotiated `PathStandbyRelayV1`
+    /// (`0x50C7`) alongside `InConnectionMigrationV1` (`0x50C6`) per ADR-021 Phase 4B.
+    pub fn supports_path_standby_relay_v1(&self) -> bool {
+        self.0
+            .state
+            .lock("supports_path_standby_relay_v1")
+            .inner
+            .supports_path_standby_relay_v1()
+    }
+
+    /// Synthetic virtual remote address currently retained in standby relay
+    /// failover mode, if any (ADR-021 Phase 4B).
+    pub fn standby_relay_remote(&self) -> Option<SocketAddr> {
+        self.0
+            .state
+            .lock("standby_relay_remote")
+            .inner
+            .standby_relay_remote()
+    }
+
     /// Number of currently unleased spare remote CIDs available for speculative
     /// direct-candidate probing (ADR-021 §3).
     pub fn spare_remote_cid_count(&self) -> usize {
@@ -790,6 +810,15 @@ impl Connection {
     /// `3 * max(pto, prev_pto)` grace window (ADR-021 §4.4).
     pub fn subscribe_virtual_route_drains(&self) -> tokio::sync::broadcast::Receiver<SocketAddr> {
         self.0.shared.virtual_route_drains.subscribe()
+    }
+
+    /// Subscribe to virtual MASQUE route standby-retention state transitions
+    /// `(remote, standby)` so `MultiplexedUdpSocket` accounts standby routes
+    /// separately under ADR-014 quota governance (ADR-021 Phase 4B).
+    pub fn subscribe_virtual_route_standby(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(SocketAddr, bool)> {
+        self.0.shared.virtual_route_standby.subscribe()
     }
 
     /// Close the connection immediately.
@@ -1657,12 +1686,14 @@ pub(crate) struct Shared {
     closed: Notify,
     path_migrations: tokio::sync::broadcast::Sender<crate::PathMigrationInfo>,
     virtual_route_drains: tokio::sync::broadcast::Sender<SocketAddr>,
+    virtual_route_standby: tokio::sync::broadcast::Sender<(SocketAddr, bool)>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
         let (path_migrations, _) = tokio::sync::broadcast::channel(16);
         let (virtual_route_drains, _) = tokio::sync::broadcast::channel(16);
+        let (virtual_route_standby, _) = tokio::sync::broadcast::channel(16);
         Self {
             stream_budget_available: Default::default(),
             stream_incoming: Default::default(),
@@ -1673,6 +1704,7 @@ impl Default for Shared {
             closed: Notify::new(),
             path_migrations,
             virtual_route_drains,
+            virtual_route_standby,
         }
     }
 }
@@ -1947,6 +1979,9 @@ impl State {
                 }
                 VirtualRouteDrained { remote } => {
                     let _ = shared.virtual_route_drains.send(remote);
+                }
+                VirtualRouteStandby { remote, standby } => {
+                    let _ = shared.virtual_route_standby.send((remote, standby));
                 }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {

@@ -373,6 +373,23 @@ pub struct NatConfig {
     /// Enable opt-in RFC 6052 / RFC 7050 / RFC 8781 `PREF64`/NAT64 IPv4-to-IPv6
     /// synthesis on IPv6-only networks (ADR-021 Phase 4C). Default: `false`.
     pub nat64_synthesis: bool,
+
+    /// Retain a validated virtual MASQUE relay path in standby after migrating
+    /// to a direct path so sudden direct-path loss fails over without a new
+    /// handshake (`PathStandbyRelayV1 = 0x50C7`, ADR-021 Phase 4B). Default: `false`.
+    pub standby_relay_failover: bool,
+
+    /// Idle eviction TTL for a standby relay failover path (ADR-014 / ADR-021 Phase 4B).
+    /// Default: `120 s`.
+    pub standby_relay_ttl: Duration,
+
+    /// Consecutive PTO expirations on an active direct path before failing over
+    /// to an active standby relay path. Default: `3`.
+    pub standby_failover_pto_threshold: u32,
+
+    /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay path.
+    /// Default: `25 s`.
+    pub standby_keepalive_interval: Duration,
 }
 
 /// Best-effort policy for router-assisted port mapping.
@@ -417,6 +434,10 @@ impl Default for NatConfig {
             keep_alive_policy: crate::KeepAlivePolicy::Fixed,
             in_connection_migration_v1: true,
             nat64_synthesis: false,
+            standby_relay_failover: false,
+            standby_relay_ttl: Duration::from_secs(120),
+            standby_failover_pto_threshold: 3,
+            standby_keepalive_interval: Duration::from_secs(25),
         }
     }
 }
@@ -971,6 +992,42 @@ impl P2pConfigBuilder {
     pub fn nat64_synthesis(mut self, enabled: bool) -> Self {
         let mut nat = self.nat.unwrap_or_default();
         nat.nat64_synthesis = enabled;
+        self.nat = Some(nat);
+        self
+    }
+
+    /// Enable or disable opt-in standby MASQUE relay failover (`PathStandbyRelayV1`,
+    /// ADR-021 Phase 4B). Default: `false`.
+    pub fn standby_relay_failover(mut self, enabled: bool) -> Self {
+        let mut nat = self.nat.unwrap_or_default();
+        nat.standby_relay_failover = enabled;
+        self.nat = Some(nat);
+        self
+    }
+
+    /// Configure the idle eviction TTL for a standby relay failover path
+    /// (ADR-014 / ADR-021 Phase 4B). Default: `120 s`.
+    pub fn standby_relay_ttl(mut self, ttl: Duration) -> Self {
+        let mut nat = self.nat.unwrap_or_default();
+        nat.standby_relay_ttl = ttl;
+        self.nat = Some(nat);
+        self
+    }
+
+    /// Consecutive direct-path PTO expirations before failing over to standby
+    /// relay (default `3`, minimum `1`).
+    pub fn standby_failover_pto_threshold(mut self, threshold: u32) -> Self {
+        let mut nat = self.nat.unwrap_or_default();
+        nat.standby_failover_pto_threshold = threshold.max(1);
+        self.nat = Some(nat);
+        self
+    }
+
+    /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay path
+    /// (default `25 s`, minimum `1 s`).
+    pub fn standby_keepalive_interval(mut self, interval: Duration) -> Self {
+        let mut nat = self.nat.unwrap_or_default();
+        nat.standby_keepalive_interval = interval.max(Duration::from_secs(1));
         self.nat = Some(nat);
         self
     }
