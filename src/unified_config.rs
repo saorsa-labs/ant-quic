@@ -369,6 +369,10 @@ pub struct NatConfig {
     /// Advertise `InConnectionMigrationV1` (`0x50C6`) for non-disruptive
     /// in-connection relay-to-direct migration (ADR-021 §4). Default: `true`.
     pub in_connection_migration_v1: bool,
+
+    /// Enable opt-in RFC 6052 / RFC 7050 / RFC 8781 `PREF64`/NAT64 IPv4-to-IPv6
+    /// synthesis on IPv6-only networks (ADR-021 Phase 4C). Default: `false`.
+    pub nat64_synthesis: bool,
 }
 
 /// Best-effort policy for router-assisted port mapping.
@@ -412,6 +416,7 @@ impl Default for NatConfig {
             stateless_retry: crate::StatelessRetryPolicy::Disabled,
             keep_alive_policy: crate::KeepAlivePolicy::Fixed,
             in_connection_migration_v1: true,
+            nat64_synthesis: false,
         }
     }
 }
@@ -957,6 +962,15 @@ impl P2pConfigBuilder {
     pub fn in_connection_migration_v1(mut self, enabled: bool) -> Self {
         let mut nat = self.nat.unwrap_or_default();
         nat.in_connection_migration_v1 = enabled;
+        self.nat = Some(nat);
+        self
+    }
+
+    /// Enable or disable opt-in `PREF64`/NAT64 synthesis on IPv6-only networks
+    /// (ADR-021 Phase 4C). Default: `false`.
+    pub fn nat64_synthesis(mut self, enabled: bool) -> Self {
+        let mut nat = self.nat.unwrap_or_default();
+        nat.nat64_synthesis = enabled;
         self.nat = Some(nat);
         self
     }

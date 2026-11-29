@@ -590,6 +590,7 @@ async fn pending_registered_punch_keeps_existing_lifecycle_retirement() {
             Some(peer),
             deadline,
             deadline,
+            &std::collections::HashMap::new(),
         )
         .await
         .expect("direct wins while fallback is pending");
@@ -657,6 +658,7 @@ async fn ready_punch_winner_closes_an_already_completed_direct_result() {
             Some(peer),
             deadline,
             deadline,
+            &std::collections::HashMap::new(),
         )
         .await
         .expect("ready punch wins");

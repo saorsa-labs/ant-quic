@@ -568,6 +568,24 @@ impl NetworkFingerprint {
         }
     }
 
+    /// Selected local IPv4 source address for the default route, if any.
+    #[must_use]
+    pub const fn ipv4_source(&self) -> Option<std::net::Ipv4Addr> {
+        self.ipv4_source
+    }
+
+    /// Selected local IPv6 source address for the default route, if any.
+    #[must_use]
+    pub const fn ipv6_source(&self) -> Option<std::net::Ipv6Addr> {
+        self.ipv6_source
+    }
+
+    /// Whether the host currently has an IPv6 default route and no IPv4 default route.
+    #[must_use]
+    pub const fn is_ipv6_only(&self) -> bool {
+        self.ipv4_source.is_none() && self.ipv6_source.is_some()
+    }
+
     /// The fingerprint of the current default routes.
     ///
     /// Each family is resolved by `connect()`ing an unbound UDP socket to a
