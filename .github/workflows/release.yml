@@ -277,7 +277,7 @@ jobs:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
           # Sign the main binary
-          codesign --force --options runtime --sign "$MACOS_SIGNING_IDENTITY" \
+          codesign --force --options runtime --sign "$MACOS_SIGNING_IDENTITY" --timestamp \
             target/${{ matrix.target }}/release/${{ matrix.binary }}
 
           # Verify signature
@@ -285,8 +285,16 @@ jobs:
 
           echo "✅ Binary signed successfully"
 
+      # Notarization contacts Apple and validates the Developer Program License
+      # Agreement; an expired/unsigned agreement returns HTTP 403 and is an
+      # account-level blocker, not a build defect. Binaries are still codesigned
+      # (the Sign step above uses an offline cert), so keep notarization
+      # non-blocking (matching saorsa-labs/x0x release.yml) so a lapsed
+      # agreement cannot block Linux/Windows binaries, GitHub Release, or
+      # crates.io publish.
       - name: Notarize macOS Binaries
         if: matrix.os == 'macos-latest' && env.MACOS_NOTARIZATION_APPLE_ID != ''
+        continue-on-error: true
         env:
           MACOS_NOTARIZATION_APPLE_ID: ${{ secrets.MACOS_NOTARIZATION_APPLE_ID }}
           MACOS_NOTARIZATION_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
@@ -294,24 +302,28 @@ jobs:
         run: |
           # Create ZIP for notarization (required format)
           cd target/${{ matrix.target }}/release
-          zip ant-quic-notarize.zip ${{ matrix.binary }}
+          ditto -c -k --keepParent ${{ matrix.binary }} "$RUNNER_TEMP/ant-quic-notarize.zip"
 
           # Submit for notarization
           echo "Submitting ant-quic for notarization..."
-          xcrun notarytool submit ant-quic-notarize.zip \
+          if xcrun notarytool submit "$RUNNER_TEMP/ant-quic-notarize.zip" \
             --apple-id "$MACOS_NOTARIZATION_APPLE_ID" \
             --password "$MACOS_NOTARIZATION_PASSWORD" \
             --team-id "$MACOS_NOTARIZATION_TEAM_ID" \
-            --wait
-
-          # Staple the notarization ticket to binary
-          xcrun stapler staple ${{ matrix.binary }} || echo "Stapling binary (may fail for CLI tools)"
+            --wait; then
+            echo "✅ Notarization complete"
+          else
+            echo "::warning::Notarization failed (likely an expired Apple Developer agreement); shipping signed-but-un-notarized binary."
+          fi
 
           # Cleanup
-          rm -f ant-quic-notarize.zip
+          rm -f "$RUNNER_TEMP/ant-quic-notarize.zip"
           cd -
 
-          echo "✅ Notarization complete"
+      - name: Clean up macOS keychain
+        if: matrix.os == 'macos-latest' && always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
       - name: Package ant-quic (Unix)
         if: matrix.os != 'windows-latest'
