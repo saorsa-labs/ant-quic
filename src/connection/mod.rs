@@ -1371,6 +1371,13 @@ impl Connection {
                         buf,
                     );
                     self.stats.udp_tx.on_sent(1, buf.len());
+                    if let Some(probe) = self
+                        .probing_paths
+                        .iter_mut()
+                        .find(|p| p.remote == remote && p.local_slot == response_slot)
+                    {
+                        probe.total_sent = probe.total_sent.saturating_add(buf.len() as u64);
+                    }
 
                     // Trace packet sent
                     #[cfg(feature = "trace")]
@@ -1962,9 +1969,78 @@ impl Connection {
     }
 
     fn prev_path_matches(&self, remote: SocketAddr, local_slot: SocketSlotId) -> bool {
-        self.prev_path
-            .as_ref()
-            .is_some_and(|(_, prev)| prev.remote == remote && prev.local_slot == local_slot)
+        self.in_connection_migration.is_some()
+            && self
+                .prev_path
+                .as_ref()
+                .is_some_and(|(_, prev)| prev.remote == remote && prev.local_slot == local_slot)
+    }
+
+    fn finalize_in_connection_migration_before_overwrite(&mut self) {
+        if let Some(mig) = self.in_connection_migration.take() {
+            if self.rem_cids.retire_previous_active(mig.old_cid_seq) {
+                self.spaces[SpaceId::Data]
+                    .pending
+                    .retire_cids
+                    .push(mig.old_cid_seq);
+            }
+            if mig.old_local_slot.is_virtual() || is_synthetic_virtual_addr(mig.old_remote) {
+                self.events.push_back(Event::VirtualRouteDrained {
+                    remote: mig.old_remote,
+                });
+            }
+        }
+    }
+
+    /// ADR-021 §4.2: post-AEAD, pre-dedup / pre-ACK admission filter for off-path
+    /// 1-RTT packets on `Side::Client` when `InConnectionMigrationV1 (0x50C6)` is
+    /// negotiated. Returns `false` (leaving `dedup`, `pending_acks`, timers, and
+    /// stream state completely untouched) unless the decrypted payload contains ONLY
+    /// probing frames and either matches a tracked probe / `PATH_RESPONSE` token or
+    /// carries a `PATH_CHALLENGE`.
+    fn client_off_path_probe_admitted(
+        &self,
+        now: Instant,
+        remote: SocketAddr,
+        local_slot: SocketSlotId,
+        payload: &bytes::BytesMut,
+    ) -> bool {
+        if !self.supports_in_connection_migration_v1()
+            || local_slot.is_virtual()
+            || is_synthetic_virtual_addr(remote)
+        {
+            return false;
+        }
+        let Ok(iter) = frame::Iter::new(payload.clone().freeze()) else {
+            return false;
+        };
+        let mut has_challenge = false;
+        let mut has_matching_response = false;
+        for result in iter {
+            let Ok(frame) = result else {
+                return false;
+            };
+            match frame {
+                Frame::Padding | Frame::NewConnectionId(_) => {}
+                Frame::PathChallenge(_) => has_challenge = true,
+                Frame::PathResponse(token) => {
+                    if self.probing_paths.iter().any(|p| {
+                        p.challenge == token
+                            && now < p.expires_at
+                            && remote.ip() == p.remote.ip()
+                            && local_slot == p.local_slot
+                    }) {
+                        has_matching_response = true;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let known_probe_addr = self
+            .probing_paths
+            .iter()
+            .any(|p| p.remote == remote && p.local_slot == local_slot && now < p.expires_at);
+        has_challenge || has_matching_response || known_probe_addr
     }
 
     fn retire_probe_cid(&mut self, seq: u64) {
@@ -2226,18 +2302,21 @@ impl Connection {
         })
     }
 
-    fn promote_probing_path_client(
+    fn promote_probing_path(
         &mut self,
         now: Instant,
         winner_index: usize,
         remote: SocketAddr,
         local_slot: SocketSlotId,
+        is_client: bool,
     ) {
-        if self.pin_to_physical_slot
-            && (local_slot.is_virtual() || is_synthetic_virtual_addr(remote))
+        if local_slot.is_virtual()
+            || is_synthetic_virtual_addr(remote)
+            || (remote == self.path.remote && local_slot == self.path.local_slot)
         {
             return;
         }
+        self.finalize_in_connection_migration_before_overwrite();
         let winner = self.cancel_other_probing_paths(winner_index);
         let old_remote = self.path.remote;
         let old_local_slot = self.path.local_slot;
@@ -2248,11 +2327,7 @@ impl Connection {
             winner.rem_cid,
             winner.reset_token,
         ) {
-            Some((old_seq, old_cid, old_token, skipped_retire)) => {
-                self.spaces[SpaceId::Data]
-                    .pending
-                    .retire_cids
-                    .extend(skipped_retire);
+            Some((old_seq, old_cid, old_token)) => {
                 if let Some(token) = winner.reset_token {
                     self.endpoint_events
                         .push_back(EndpointEventInner::ResetToken(remote, token));
@@ -2261,8 +2336,9 @@ impl Connection {
                 (old_seq, old_cid, old_token)
             }
             None => {
-                let (old_seq, old_cid, old_token) = self.rem_cids.active_entry();
-                (old_seq, old_cid, old_token)
+                // Leased CID was concurrently evicted by peer `retire_prior_to`; abort
+                // promotion rather than switching paths on a retired DCID.
+                return;
             }
         };
 
@@ -2285,104 +2361,13 @@ impl Connection {
         prev.challenge_pending = false;
         self.prev_path = Some((old_cid, prev));
 
-        let promoted_from_pn = self.spaces[SpaceId::Data].next_packet_number;
-        self.in_connection_migration = Some(InConnectionMigrationState {
-            old_cid_seq,
-            old_reset_token,
-            old_remote,
-            old_local_slot,
-            promoted_from_pn,
-            promoted_acked: false,
-        });
-
-        if let Some(max_datagram_size) = self.datagrams().max_size() {
-            drop_oversized_datagrams(&mut self.datagrams, &mut self.events, max_datagram_size);
-        }
-        self.notify_virtual_mtu_observers();
-
-        self.spin = false;
-        self.on_path_validated();
-        self.ping();
-        self.timers.set(
-            Timer::PathValidation,
-            now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
-        );
-        self.events
-            .push_back(Event::PathMigrated(PathMigrationInfo {
-                old_remote,
-                old_local_slot,
-                new_remote: remote,
-                new_local_slot: local_slot,
-                via_relay: local_slot.is_virtual() || is_synthetic_virtual_addr(remote),
-                rolled_back: false,
-            }));
-    }
-
-    fn promote_probing_path_server(
-        &mut self,
-        now: Instant,
-        winner_index: usize,
-        remote: SocketAddr,
-        local_slot: SocketSlotId,
-    ) {
-        if self.pin_to_physical_slot
-            && (local_slot.is_virtual() || is_synthetic_virtual_addr(remote))
-        {
-            return;
-        }
-        let winner = self.cancel_other_probing_paths(winner_index);
-        let old_remote = self.path.remote;
-        let old_local_slot = self.path.local_slot;
-        let prev_pto = self.pto(SpaceId::Data);
-
-        let (old_cid_seq, old_cid, old_reset_token) = match self.rem_cids.activate_leased(
-            winner.rem_cid_seq,
-            winner.rem_cid,
-            winner.reset_token,
-        ) {
-            Some((old_seq, old_cid, old_token, skipped_retire)) => {
-                self.spaces[SpaceId::Data]
-                    .pending
-                    .retire_cids
-                    .extend(skipped_retire);
-                if let Some(token) = winner.reset_token {
-                    self.endpoint_events
-                        .push_back(EndpointEventInner::ResetToken(remote, token));
-                    self.peer_params.stateless_reset_token = Some(token);
-                }
-                (old_seq, old_cid, old_token)
-            }
-            None => {
-                let (old_seq, old_cid, old_token) = self.rem_cids.active_entry();
-                (old_seq, old_cid, old_token)
-            }
-        };
-
-        let peer_max_udp_payload_size =
-            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
-        let mut new_path = PathData::new(
-            remote,
-            local_slot,
-            self.allow_mtud,
-            Some(peer_max_udp_payload_size),
-            now,
-            &self.config,
-        );
-        new_path.validated = true;
-        new_path.challenge = None;
-        new_path.challenge_pending = false;
-
-        let mut prev = mem::replace(&mut self.path, new_path);
-        prev.challenge = None;
-        prev.challenge_pending = false;
-        self.prev_path = Some((old_cid, prev));
         self.in_connection_migration = Some(InConnectionMigrationState {
             old_cid_seq,
             old_reset_token,
             old_remote,
             old_local_slot,
             promoted_from_pn: self.spaces[SpaceId::Data].next_packet_number,
-            promoted_acked: true,
+            promoted_acked: !is_client,
         });
 
         if let Some(max_datagram_size) = self.datagrams().max_size() {
@@ -2392,6 +2377,9 @@ impl Connection {
 
         self.spin = false;
         self.on_path_validated();
+        if is_client {
+            self.ping();
+        }
         self.timers.set(
             Timer::PathValidation,
             now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
@@ -2402,7 +2390,7 @@ impl Connection {
                 old_local_slot,
                 new_remote: remote,
                 new_local_slot: local_slot,
-                via_relay: local_slot.is_virtual() || is_synthetic_virtual_addr(remote),
+                via_relay: false,
                 rolled_back: false,
             }));
     }
@@ -2644,6 +2632,8 @@ impl Connection {
                                     .push(abandoned_seq);
                                 if let Some(token) = mig.old_reset_token {
                                     self.set_reset_token(token);
+                                } else {
+                                    self.peer_params.stateless_reset_token = None;
                                 }
                             } else {
                                 self.update_rem_cid();
@@ -4005,6 +3995,26 @@ impl Connection {
                 };
                 let _guard = span.enter();
 
+                // ADR-021 §4.2 (B1): filter off-path client packets AFTER AEAD
+                // authentication and BEFORE `dedup.insert` / `on_packet_authenticated`
+                // so a diverted non-probing packet leaves dedup, ACKs, spin, and timers
+                // completely untouched and the real on-path copy is never lost.
+                let is_off_path = remote != self.path.remote || local_slot != self.path.local_slot;
+                let matches_prev_path = self.prev_path_matches(remote, local_slot);
+                if is_off_path && self.side.is_client() && !matches_prev_path {
+                    if !matches!(self.state, State::Established)
+                        || packet.header.space() != SpaceId::Data
+                        || !self.client_off_path_probe_admitted(
+                            now,
+                            remote,
+                            local_slot,
+                            &packet.payload,
+                        )
+                    {
+                        return;
+                    }
+                }
+
                 let is_duplicate = |n| self.spaces[packet.header.space()].dedup.insert(n);
                 if number.is_some_and(is_duplicate) {
                     debug!("discarding possible duplicate packet");
@@ -4445,39 +4455,6 @@ impl Connection {
         let payload = packet.payload.freeze();
         let is_off_path = remote != self.path.remote || local_slot != self.path.local_slot;
         let matches_prev_path = self.prev_path_matches(remote, local_slot);
-        if is_off_path && self.side.is_client() && !matches_prev_path {
-            if !self.supports_in_connection_migration_v1()
-                || local_slot.is_virtual()
-                || is_synthetic_virtual_addr(remote)
-            {
-                return Ok(());
-            }
-            let mut has_challenge = false;
-            let mut has_matching_response = false;
-            for result in frame::Iter::new(payload.clone())? {
-                match result? {
-                    Frame::Padding | Frame::NewConnectionId(_) => {}
-                    Frame::PathChallenge(_) => has_challenge = true,
-                    Frame::PathResponse(token) => {
-                        if self
-                            .probing_paths
-                            .iter()
-                            .any(|p| p.challenge == token && now < p.expires_at)
-                        {
-                            has_matching_response = true;
-                        }
-                    }
-                    _ => return Ok(()),
-                }
-            }
-            let known_probe_addr = self
-                .probing_paths
-                .iter()
-                .any(|p| p.remote == remote && p.local_slot == local_slot && now < p.expires_at);
-            if !has_challenge && !has_matching_response && !known_probe_addr {
-                return Ok(());
-            }
-        }
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
@@ -4600,10 +4577,12 @@ impl Connection {
                                     && pending.local_slot == local_slot
                                     && now < pending.expires_at
                             });
-                    let probing_path_match = self
-                        .probing_paths
-                        .iter()
-                        .position(|p| p.challenge == token && now < p.expires_at);
+                    let probing_path_match = self.probing_paths.iter().position(|p| {
+                        p.challenge == token
+                            && now < p.expires_at
+                            && remote.ip() == p.remote.ip()
+                            && local_slot == p.local_slot
+                    });
                     if pending_slot_match {
                         if let Some(pending) = self.pending_slot_validation.take() {
                             trace!(
@@ -4621,7 +4600,7 @@ impl Connection {
                         }
                     } else if let Some(probe_idx) = probing_path_match {
                         if self.side.is_client() {
-                            self.promote_probing_path_client(now, probe_idx, remote, local_slot);
+                            self.promote_probing_path(now, probe_idx, remote, local_slot, true);
                         } else if let Some(probe) = self.probing_paths.get_mut(probe_idx) {
                             probe.validated = true;
                             probe.validated_remote = Some(remote);
@@ -4950,7 +4929,7 @@ impl Connection {
                     && p.validated_remote.unwrap_or(p.remote) == remote
                     && p.validated_local_slot.unwrap_or(p.local_slot) == local_slot
             }) {
-                self.promote_probing_path_server(now, probe_idx, remote, local_slot);
+                self.promote_probing_path(now, probe_idx, remote, local_slot, false);
                 return Ok(());
             }
         }
@@ -5018,6 +4997,7 @@ impl Connection {
 
     fn migrate(&mut self, now: Instant, remote: SocketAddr, local_slot: SocketSlotId) {
         trace!(%remote, ?local_slot, "migration initiated");
+        self.finalize_in_connection_migration_before_overwrite();
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
@@ -5092,6 +5072,7 @@ impl Connection {
             return;
         }
         trace!(%remote, ?local_slot, "promoting validated local-slot path");
+        self.finalize_in_connection_migration_before_overwrite();
         let peer_max_udp_payload_size =
             u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
         let mut new_path = if remote == self.path.remote
@@ -8597,7 +8578,7 @@ fn apply_new_connection_id(
     match rem_cids.insert(frame) {
         Ok(None) => Ok(NewCidOutcome::Stored { reset_token: None }),
         Ok(Some((retired, reset_token))) => {
-            pending.retire_cids(retired)?;
+            pending.retire_cids_list(retired)?;
             Ok(NewCidOutcome::Stored {
                 reset_token: Some(reset_token),
             })

@@ -8794,6 +8794,13 @@ impl P2pEndpoint {
             );
             self.upsert_peer_hints(peer_id, vec![info.new_remote], None)
                 .await;
+        } else if info.rolled_back {
+            publish_direct_path_status(
+                self.direct_path_statuses.as_ref(),
+                &self.event_tx,
+                peer_id,
+                DirectPathStatus::Pending,
+            );
         }
 
         self.inner.apply_in_connection_path_migration(
@@ -8804,7 +8811,7 @@ impl P2pEndpoint {
             new_method,
         );
 
-        if method_changed {
+        if method_changed && !info.rolled_back {
             let mut stats = self.stats.write().await;
             if info.via_relay {
                 stats.relayed_connections = stats.relayed_connections.saturating_add(1);

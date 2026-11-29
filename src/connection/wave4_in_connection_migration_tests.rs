@@ -660,9 +660,16 @@ fn client_off_path_security_gate_blocks_non_probing_and_unnegotiated_packets() {
     );
     assert_eq!(client_off.conn().remote_address(), VIRTUAL_SERVER_ADDR);
 
-    // Case 2: server_config.migration == false -> client still blocks non-probing off-path
-    // AND server itself refuses migration (`supports_in_connection_migration_v1 == false`).
-    let (client_nomig, mut server_nomig) = build_pair(start, true, true, false);
+    // Case 2: server_config.migration == false -> BOTH client (via peer
+    // disable_active_migration) and server refuse in-connection migration.
+    let (mut client_nomig, mut server_nomig) = build_pair(start, true, true, false);
+    assert!(!client_nomig.conn().supports_in_connection_migration_v1());
+    assert_eq!(
+        client_nomig
+            .conn_mut()
+            .probe_direct_candidates(now, &[(DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY)]),
+        0
+    );
     assert!(!server_nomig.conn().supports_in_connection_migration_v1());
     assert_eq!(
         server_nomig
@@ -671,17 +678,29 @@ fn client_off_path_security_gate_blocks_non_probing_and_unnegotiated_packets() {
         0
     );
 
-    // Case 3: 0x50C6 negotiated -> client STILL drops authenticated non-probing 1-RTT packet
-    // from unvalidated off-path address with zero stream delivery and zero path change!
+    // Case 3 (B1 regression): 0x50C6 negotiated -> client drops authenticated
+    // non-probing 1-RTT packet from an unvalidated off-path address BEFORE dedup
+    // and BEFORE ACK queueing, so re-delivering the exact same packet on the real
+    // active path afterwards delivers the stream bytes with zero packet loss.
     let (mut client, mut server) = build_pair(start, true, true, true);
+    let _ = client.collect_transmits(now);
+    let rx_before = client.conn().spaces[crate::packet::SpaceId::Data].rx_packet;
     let stream = server.conn_mut().streams().open(crate::Dir::Uni).unwrap();
+    let payload = b"unvalidated-off-path-stream-must-not-poison-dedup";
     server
         .conn_mut()
         .send_stream(stream)
-        .write(b"unvalidated-off-path-stream-must-drop")
+        .write(payload)
         .unwrap();
-    for (_, data) in server.collect_transmits(now) {
-        client.deliver(now, DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY, data);
+    let server_pkts: Vec<Vec<u8>> = server
+        .collect_transmits(now)
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect();
+    assert!(!server_pkts.is_empty());
+
+    for data in &server_pkts {
+        client.deliver(now, DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY, data.clone());
     }
     assert!(
         client
@@ -691,9 +710,73 @@ fn client_off_path_security_gate_blocks_non_probing_and_unnegotiated_packets() {
             .is_none(),
         "unvalidated non-probing off-path packet must never mutate stream state on Side::Client"
     );
+    assert_eq!(
+        client.conn().spaces[crate::packet::SpaceId::Data].rx_packet,
+        rx_before,
+        "dropped off-path non-probing packet must not advance rx_packet"
+    );
+    assert!(
+        client.collect_transmits(now).is_empty(),
+        "dropped off-path non-probing packet must not queue ACKs on Side::Client"
+    );
     assert_eq!(client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
     assert_eq!(client.conn().active_probe_count(), 0);
     assert!(client.conn().error.is_none());
-    let _ = client_nomig.conn().remote_address();
+
+    for data in server_pkts {
+        client.deliver(now, VIRTUAL_SERVER_ADDR, SocketSlotId::VIRTUAL, data);
+    }
+    let real_stream = client
+        .conn_mut()
+        .streams()
+        .accept(crate::Dir::Uni)
+        .expect("genuine copy on active path must not be discarded as duplicate");
+    let mut got = Vec::new();
+    {
+        let mut rs = client.conn_mut().recv_stream(real_stream);
+        let mut chunks = rs.read(true).unwrap();
+        while let Ok(Some(c)) = chunks.next(usize::MAX) {
+            got.extend_from_slice(&c.bytes);
+        }
+    }
+    assert_eq!(got.as_slice(), payload);
     let _ = frame::FrameType::PATH_CHALLENGE;
+}
+
+#[test]
+fn server_can_migrate_back_to_previous_path_after_ordinary_migration() {
+    let start = crate::Instant::now();
+    let (mut client, mut server) = build_pair(start, true, true, true);
+    let mut now = start + Duration::from_millis(100);
+
+    let rebind_b = SocketAddr::new(VIRTUAL_CLIENT_ADDR.ip(), VIRTUAL_CLIENT_ADDR.port() + 10);
+    let s1 = client.conn_mut().streams().open(crate::Dir::Uni).unwrap();
+    client.conn_mut().send_stream(s1).write(b"from-b").unwrap();
+    for (_, data) in client.collect_transmits(now) {
+        server.deliver(now, rebind_b, SocketSlotId::VIRTUAL, data);
+    }
+    assert_eq!(server.conn().remote_address(), rebind_b);
+    for (_, data) in server.collect_transmits(now) {
+        client.deliver(now, VIRTUAL_SERVER_ADDR, SocketSlotId::VIRTUAL, data);
+    }
+    for (_, data) in client.collect_transmits(now) {
+        server.deliver(now, rebind_b, SocketSlotId::VIRTUAL, data);
+    }
+    assert!(server.conn().path.validated);
+
+    now += Duration::from_millis(50);
+    let s2 = client.conn_mut().streams().open(crate::Dir::Uni).unwrap();
+    client
+        .conn_mut()
+        .send_stream(s2)
+        .write(b"back-to-a")
+        .unwrap();
+    for (_, data) in client.collect_transmits(now) {
+        server.deliver(now, VIRTUAL_CLIENT_ADDR, SocketSlotId::VIRTUAL, data);
+    }
+    assert_eq!(
+        server.conn().remote_address(),
+        VIRTUAL_CLIENT_ADDR,
+        "server must still migrate back to previous path A after ordinary A->B migration"
+    );
 }

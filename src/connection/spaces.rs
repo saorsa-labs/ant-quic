@@ -370,6 +370,20 @@ impl Retransmits {
         Ok(())
     }
 
+    /// Queue RETIRE_CONNECTION_ID frames for an explicit list of sequence numbers,
+    /// enforcing `MAX_PENDING_RETIRED_CIDS`.
+    pub(super) fn retire_cids_list(&mut self, cids: Vec<u64>) -> Result<(), TransportError> {
+        let num = cids.len() as u64;
+        if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
+            return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
+                "queued too many retired CIDs",
+            ));
+        }
+
+        self.retire_cids.extend(cids);
+        Ok(())
+    }
+
     /// Ensure the pending RETIRE_CONNECTION_ID queue cannot grow without bound
     ///
     /// Limit is somewhat arbitrary but very permissive.
