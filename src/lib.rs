@@ -358,8 +358,9 @@ pub use candidate_discovery::{
 pub use connection::nat_traversal::{CandidateSource, CandidateState};
 pub use connection::{
     Chunk, Chunks, ClosedStream, Connection, ConnectionError, ConnectionStats, DatagramDropStats,
-    Datagrams, Event, FinishError, PathStats, ReadError, ReadableError, RecvStream,
-    SendDatagramError, SendStream, StreamEvent, Streams, WriteError, Written,
+    Datagrams, Event, FinishError, MAX_CONCURRENT_PROBE_PATHS, PathMigrationInfo, PathStats,
+    ReadError, ReadableError, RecvStream, SendDatagramError, SendStream, StreamEvent, Streams,
+    WriteError, Written,
 };
 pub use coordinator_control::RejectionReason;
 pub use endpoint::{

@@ -44,6 +44,7 @@ fn test_peer_config() -> NatTraversalConfig {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     }
@@ -73,6 +74,7 @@ fn test_server_config() -> NatTraversalConfig {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     }
@@ -178,6 +180,7 @@ async fn test_error_handling_no_panic() {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     };
@@ -207,6 +210,7 @@ async fn test_error_handling_no_panic() {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     };
@@ -317,6 +321,7 @@ async fn test_malformed_config_handling() {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     };
@@ -351,6 +356,7 @@ async fn test_malformed_config_handling() {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     };
@@ -388,6 +394,7 @@ async fn test_input_sanitization() {
         max_concurrent_uni_streams: 100,
         stateless_retry: Default::default(),
         keep_alive_policy: Default::default(),
+        in_connection_migration_v1: true,
         additional_bind_addrs: Vec::new(),
         extra_bind_slots: Vec::new(),
     };
@@ -464,6 +471,7 @@ mod specific_regression_tests {
             max_concurrent_uni_streams: 100,
             stateless_retry: Default::default(),
             keep_alive_policy: Default::default(),
+            in_connection_migration_v1: true,
             additional_bind_addrs: Vec::new(),
             extra_bind_slots: Vec::new(),
         };
@@ -504,6 +512,7 @@ mod specific_regression_tests {
             max_concurrent_uni_streams: 100,
             stateless_retry: Default::default(),
             keep_alive_policy: Default::default(),
+            in_connection_migration_v1: true,
             additional_bind_addrs: Vec::new(),
             extra_bind_slots: Vec::new(),
         };

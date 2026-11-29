@@ -365,6 +365,10 @@ pub struct NatConfig {
     /// paths that may cross IPv4 NAT/CGNAT and 55 s on native IPv6 or public
     /// paths, each capped at 3/4 of the negotiated idle timeout.
     pub keep_alive_policy: crate::KeepAlivePolicy,
+
+    /// Advertise `InConnectionMigrationV1` (`0x50C6`) for non-disruptive
+    /// in-connection relay-to-direct migration (ADR-021 §4). Default: `true`.
+    pub in_connection_migration_v1: bool,
 }
 
 /// Best-effort policy for router-assisted port mapping.
@@ -407,6 +411,7 @@ impl Default for NatConfig {
             prefer_rfc_nat_traversal: true,
             stateless_retry: crate::StatelessRetryPolicy::Disabled,
             keep_alive_policy: crate::KeepAlivePolicy::Fixed,
+            in_connection_migration_v1: true,
         }
     }
 }
@@ -595,6 +600,7 @@ impl P2pConfig {
             extra_bind_slots: self.extra_bind_slots.clone(),
             stateless_retry: self.nat.stateless_retry,
             keep_alive_policy: self.nat.keep_alive_policy,
+            in_connection_migration_v1: self.nat.in_connection_migration_v1,
         }
     }
 
@@ -941,6 +947,16 @@ impl P2pConfigBuilder {
     pub fn keep_alive_policy(mut self, policy: crate::KeepAlivePolicy) -> Self {
         let mut nat = self.nat.unwrap_or_default();
         nat.keep_alive_policy = policy;
+        self.nat = Some(nat);
+        self
+    }
+
+    /// Enable or disable `InConnectionMigrationV1` (`0x50C6`) advertisement (ADR-021 §4).
+    ///
+    /// Default: `true`.
+    pub fn in_connection_migration_v1(mut self, enabled: bool) -> Self {
+        let mut nat = self.nat.unwrap_or_default();
+        nat.in_connection_migration_v1 = enabled;
         self.nat = Some(nat);
         self
     }

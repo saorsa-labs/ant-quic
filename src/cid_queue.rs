@@ -5,37 +5,68 @@
 //
 // Full details available at https://saorsalabs.com/licenses
 
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use crate::{ConnectionId, ResetToken, frame::NewConnectionId};
 
 /// DataType stored in CidQueue buffer
 type CidData = (ConnectionId, Option<ResetToken>);
 
-/// Sliding window of active Connection IDs
-///
-/// May contain gaps due to packet loss or reordering
+/// Active remote Connection ID window with RFC 9000 §5.1.1 out-of-order retirement
+/// support for ADR-021 speculative path probing.
 #[derive(Debug)]
 pub(crate) struct CidQueue {
-    /// Ring buffer indexed by `self.cursor`
-    buffer: [Option<CidData>; Self::LEN],
-    /// Index at which circular buffer addressing is based
-    cursor: usize,
-    /// Sequence number of `self.buffer[cursor]`
-    ///
-    /// The sequence number of the active CID; must be the smallest among CIDs in `buffer`.
-    offset: u64,
+    /// Currently active remote CID `(sequence, cid, reset_token)`.
+    active: (u64, ConnectionId, Option<ResetToken>),
+    /// Unleased, unretired spare CIDs keyed by sequence number.
+    spares: BTreeMap<u64, CidData>,
+    /// CIDs currently leased to speculative `probing_paths` (still active on the wire).
+    leased: BTreeMap<u64, CidData>,
+    /// Lowest sequence number not yet retired in-order (all `seq < retire_floor` are retired).
+    retire_floor: u64,
+    /// Sequences `>= retire_floor` retired out-of-order (e.g. losing speculative probes).
+    retired_above_floor: BTreeSet<u64>,
 }
 
 impl CidQueue {
     pub(crate) fn new(cid: ConnectionId) -> Self {
-        let mut buffer = [None; Self::LEN];
-        buffer[0] = Some((cid, None));
         Self {
-            buffer,
-            cursor: 0,
-            offset: 0,
+            active: (0, cid, None),
+            spares: BTreeMap::new(),
+            leased: BTreeMap::new(),
+            retire_floor: 0,
+            retired_above_floor: BTreeSet::new(),
         }
+    }
+
+    fn min_live_seq(&self) -> u64 {
+        let mut min_seq = self.active.0;
+        if let Some(&s) = self.spares.keys().next() {
+            min_seq = min_seq.min(s);
+        }
+        if let Some(&s) = self.leased.keys().next() {
+            min_seq = min_seq.min(s);
+        }
+        min_seq
+    }
+
+    fn advance_retire_floor(&mut self) {
+        let floor = self.min_live_seq();
+        if floor > self.retire_floor {
+            self.retire_floor = floor;
+            self.retired_above_floor.retain(|&s| s >= floor);
+        }
+        while self.retired_above_floor.remove(&self.retire_floor) {
+            self.retire_floor = self.retire_floor.saturating_add(1);
+        }
+    }
+
+    /// Number of out-of-order retired sequences held above `retire_floor`.
+    pub(crate) fn out_of_order_retired_count(&self) -> usize {
+        self.retired_above_floor.len()
     }
 
     /// Handle a `NEW_CONNECTION_ID` frame
@@ -46,94 +77,208 @@ impl CidQueue {
         &mut self,
         cid: NewConnectionId,
     ) -> Result<Option<(Range<u64>, ResetToken)>, InsertError> {
-        // Position of new CID wrt. the current active CID
-        let index = match cid.sequence.checked_sub(self.offset) {
-            None => return Err(InsertError::Retired),
-            Some(x) => x,
-        };
-
-        let retired_count = cid.retire_prior_to.saturating_sub(self.offset);
-        if index >= Self::LEN as u64 + retired_count {
-            return Err(InsertError::ExceedsLimit);
+        if cid.sequence < self.retire_floor || self.retired_above_floor.contains(&cid.sequence) {
+            return Err(InsertError::Retired);
         }
 
-        // Discard retired CIDs, if any
-        for i in 0..(retired_count.min(Self::LEN as u64) as usize) {
-            self.buffer[(self.cursor + i) % Self::LEN] = None;
+        let effective_floor = self.retire_floor.max(cid.retire_prior_to);
+        let already_known = cid.sequence == self.active.0
+            || self.spares.contains_key(&cid.sequence)
+            || self.leased.contains_key(&cid.sequence);
+
+        if !already_known {
+            // RFC 9000 §5.1.1: count unretired sequence slots in `[effective_floor..=cid.sequence]`
+            // excluding CIDs already retired out-of-order above `effective_floor`.
+            let retired_in_span = self
+                .retired_above_floor
+                .range(effective_floor..cid.sequence)
+                .count() as u64;
+            let unretired_span = cid
+                .sequence
+                .saturating_sub(effective_floor)
+                .saturating_add(1)
+                .saturating_sub(retired_in_span);
+            let live_after_retire = usize::from(self.active.0 >= effective_floor)
+                + self.spares.range(effective_floor..).count()
+                + self.leased.range(effective_floor..).count()
+                + 1;
+            if unretired_span > Self::LEN as u64 || live_after_retire > Self::LEN {
+                return Err(InsertError::ExceedsLimit);
+            }
         }
 
-        // Record the new CID
-        let index = ((self.cursor as u64 + index) % Self::LEN as u64) as usize;
-        self.buffer[index] = Some((cid.id, Some(cid.reset_token)));
+        let orig_floor = self.retire_floor;
+        let active_retired = cid.retire_prior_to > self.active.0;
 
-        if retired_count == 0 {
+        if cid.retire_prior_to > self.retire_floor {
+            self.spares.retain(|&s, _| s >= cid.retire_prior_to);
+            self.leased.retain(|&s, _| s >= cid.retire_prior_to);
+            self.retired_above_floor
+                .retain(|&s| s >= cid.retire_prior_to);
+            self.retire_floor = cid.retire_prior_to;
+        }
+
+        if cid.sequence == self.active.0 && !active_retired {
+            self.active = (cid.sequence, cid.id, Some(cid.reset_token));
+        } else if !self.leased.contains_key(&cid.sequence) {
+            self.spares
+                .insert(cid.sequence, (cid.id, Some(cid.reset_token)));
+        }
+
+        if !active_retired {
             return Ok(None);
         }
 
-        // The active CID was retired. Find the first known CID with sequence number of at least
-        // retire_prior_to, and inform the caller that all prior CIDs have been retired, and of
-        // the new CID's reset token.
-        self.cursor = ((self.cursor as u64 + retired_count) % Self::LEN as u64) as usize;
-        let (i, (_, token)) = match self.iter().next() {
-            Some(v) => v,
-            None => return Ok(None),
+        let Some((&next_seq, _)) = self.spares.iter().next() else {
+            return Ok(None);
         };
-        self.cursor = (self.cursor + i) % Self::LEN;
-        let orig_offset = self.offset;
-        self.offset = cid.retire_prior_to + i as u64;
-        // We don't immediately retire CIDs in the range (orig_offset +
-        // Self::LEN)..self.offset. These are CIDs that we haven't yet received from a
-        // NEW_CONNECTION_ID frame, since having previously received them would violate the
-        // connection ID limit we specified based on Self::LEN. If we do receive a such a frame
-        // in the future, e.g. due to reordering, we'll retire it then. This ensures we can't be
-        // made to buffer an arbitrarily large number of RETIRE_CONNECTION_ID frames.
-        let Some(token) = token else { return Ok(None) };
+        let Some((next_cid, next_token)) = self.spares.remove(&next_seq) else {
+            return Ok(None);
+        };
+        self.active = (next_seq, next_cid, next_token);
+        self.advance_retire_floor();
+
+        let Some(token) = next_token else {
+            return Ok(None);
+        };
         Ok(Some((
-            orig_offset..self.offset.min(orig_offset + Self::LEN as u64),
+            orig_floor..next_seq.min(orig_floor.saturating_add(Self::LEN as u64)),
             token,
         )))
     }
 
     /// Switch to next active CID if possible, return
     /// 1) the corresponding ResetToken and 2) a non-empty range preceding it to retire
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next(&mut self) -> Option<(ResetToken, Range<u64>)> {
-        let (i, cid_data) = self.iter().nth(1)?;
-        self.buffer[self.cursor] = None;
+        let (&next_seq, _) = self.spares.iter().next()?;
+        let (next_cid, next_token) = self.spares.remove(&next_seq)?;
+        let token = next_token?;
 
-        let orig_offset = self.offset;
-        self.offset += i as u64;
-        self.cursor = (self.cursor + i) % Self::LEN;
-        if let Some(token) = cid_data.1 {
-            Some((token, orig_offset..self.offset))
-        } else {
-            None
-        }
+        let orig_seq = self.active.0;
+        self.active = (next_seq, next_cid, Some(token));
+        self.advance_retire_floor();
+        Some((token, orig_seq..next_seq))
     }
 
-    /// Iterate CIDs in CidQueue that are not `None`, including the active CID
-    fn iter(&self) -> impl Iterator<Item = (usize, CidData)> + '_ {
-        (0..Self::LEN).filter_map(move |step| {
-            let index = (self.cursor + step) % Self::LEN;
-            self.buffer[index].map(|cid_data| (step, cid_data))
-        })
+    /// Switch to the next active CID while skipping any sequence numbers already retired
+    /// out-of-order or currently leased to an active probe path.
+    pub(crate) fn next_unretired(&mut self) -> Option<(ResetToken, Vec<u64>)> {
+        let (&next_seq, _) = self.spares.iter().next()?;
+        let (next_cid, next_token) = self.spares.remove(&next_seq)?;
+        let token = next_token?;
+
+        let orig_seq = self.active.0;
+        let mut to_retire = Vec::new();
+        for seq in orig_seq..next_seq {
+            if !self.retired_above_floor.contains(&seq) && !self.leased.contains_key(&seq) {
+                to_retire.push(seq);
+                if seq >= self.retire_floor {
+                    self.retired_above_floor.insert(seq);
+                }
+            }
+        }
+        self.active = (next_seq, next_cid, Some(token));
+        self.advance_retire_floor();
+        Some((token, to_retire))
+    }
+
+    /// Return the currently active remote CID entry `(sequence, cid, reset_token)`.
+    pub(crate) fn active_entry(&self) -> (u64, ConnectionId, Option<ResetToken>) {
+        self.active
+    }
+
+    /// Lease one distinct unused (spare) remote CID for a speculative direct path probe
+    /// without disturbing the active CID (ADR-021 §3/§4).
+    pub(crate) fn lease_spare(&mut self) -> Option<(u64, ConnectionId, Option<ResetToken>)> {
+        let (&seq, _) = self.spares.iter().next()?;
+        let (cid, token) = self.spares.remove(&seq)?;
+        self.leased.insert(seq, (cid, token));
+        Some((seq, cid, token))
+    }
+
+    /// Whether a leased probe CID sequence is still live (not evicted by peer `retire_prior_to`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_leased_valid(&self, seq: u64) -> bool {
+        self.leased.contains_key(&seq)
+    }
+
+    /// Mark a leased probe CID as retired (e.g. when its probe lost or expired).
+    /// Returns `true` when the caller should queue `RETIRE_CONNECTION_ID(seq)`.
+    pub(crate) fn mark_leased_retired(&mut self, seq: u64) -> bool {
+        if self.leased.remove(&seq).is_none() {
+            return false;
+        }
+        if seq >= self.retire_floor {
+            self.retired_above_floor.insert(seq);
+        }
+        self.advance_retire_floor();
+        true
+    }
+
+    /// Promote a validated leased probe CID to the active CID while returning the previous active
+    /// CID (unretired, so the caller can hold it on `prev_path` for drain/rollback).
+    /// Callers must cancel/retire losing probes before calling `activate_leased`.
+    pub(crate) fn activate_leased(
+        &mut self,
+        seq: u64,
+        cid: ConnectionId,
+        reset_token: Option<ResetToken>,
+    ) -> Option<(u64, ConnectionId, Option<ResetToken>, Vec<u64>)> {
+        self.leased.remove(&seq)?;
+        let (old_seq, old_cid, old_token) = self.active;
+        // Keep `old_seq` tracked as leased while held on `prev_path` so the active-CID
+        // accounting reflects it until `retire_previous_active` or `restore_previous_active`.
+        self.leased.insert(old_seq, (old_cid, old_token));
+        self.active = (seq, cid, reset_token);
+        Some((old_seq, old_cid, old_token, Vec::new()))
+    }
+
+    /// Retire the previously active CID held on `prev_path` once the drain grace completes.
+    pub(crate) fn retire_previous_active(&mut self, prev_seq: u64) -> bool {
+        if self.leased.remove(&prev_seq).is_some() {
+            if prev_seq >= self.retire_floor {
+                self.retired_above_floor.insert(prev_seq);
+            }
+            self.advance_retire_floor();
+            return true;
+        }
+        false
+    }
+
+    /// Restore a previously active CID on blackhole rollback before the promoted path received its
+    /// first 1-RTT ACK. Returns `Some(abandoned_seq)` so the caller queues `RETIRE_CONNECTION_ID`
+    /// for the failed promoted CID.
+    pub(crate) fn restore_previous_active(
+        &mut self,
+        prev_seq: u64,
+        prev_cid: ConnectionId,
+        prev_token: Option<ResetToken>,
+    ) -> Option<u64> {
+        self.leased.remove(&prev_seq)?;
+        let (abandoned_seq, _, _) = self.active;
+        self.active = (prev_seq, prev_cid, prev_token);
+        if abandoned_seq >= self.retire_floor {
+            self.retired_above_floor.insert(abandoned_seq);
+        }
+        self.advance_retire_floor();
+        Some(abandoned_seq)
     }
 
     /// Replace the initial CID
     pub(crate) fn update_initial_cid(&mut self, cid: ConnectionId) {
-        debug_assert_eq!(self.offset, 0);
-        self.buffer[self.cursor] = Some((cid, None));
+        debug_assert_eq!(self.active.0, 0);
+        self.active = (0, cid, None);
     }
 
     /// Return active remote CID itself
     pub(crate) fn active(&self) -> ConnectionId {
-        self.buffer[self.cursor]
-            .map(|(id, _)| id)
-            .unwrap_or_else(|| ConnectionId::new(&[]))
+        self.active.1
     }
 
     /// Return the sequence number of active remote CID
     pub(crate) fn active_seq(&self) -> u64 {
-        self.offset
+        self.active.0
     }
 
     /// Return the number of unused (spare) remote CIDs currently queued beyond the active CID.
@@ -142,7 +287,7 @@ impl CidQueue {
     /// (`min(MAX_CONCURRENT_PROBE_PATHS, rem_cids.spare_count())`) without reusing an active DCID.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn spare_count(&self) -> usize {
-        self.iter().count().saturating_sub(1)
+        self.spares.len()
     }
 
     /// Active Connection ID pool capacity (ADR-021: 1 active + 8 concurrent ADR-015 spray probes
@@ -357,5 +502,66 @@ mod tests {
         assert_eq!(q.spare_count(), 14);
         q.insert(cid(CidQueue::LEN as u64, 0)).unwrap();
         assert_eq!(q.spare_count(), 15);
+    }
+
+    #[test]
+    fn probe_cid_lease_retire_activate_and_rollback() {
+        let mut q = CidQueue::new(initial_cid());
+        for seq in 1..CidQueue::LEN as u64 {
+            let mut bytes = [0u8; 8];
+            bytes[0] = seq as u8;
+            q.insert(NewConnectionId {
+                sequence: seq,
+                id: ConnectionId::new(&bytes),
+                reset_token: ResetToken::from([seq as u8; crate::RESET_TOKEN_SIZE]),
+                retire_prior_to: 0,
+            })
+            .unwrap();
+        }
+        assert_eq!(q.spare_count(), 15);
+
+        // Lease 8 distinct spare CIDs without disturbing active seq 0.
+        let mut leased = Vec::new();
+        for _ in 0..8 {
+            leased.push(q.lease_spare().expect("spare CID available"));
+        }
+        assert_eq!(q.active(), initial_cid());
+        assert_eq!(q.active_seq(), 0);
+        assert_eq!(q.spare_count(), 7);
+        let unique_cids: std::collections::HashSet<_> = leased.iter().map(|(_, c, _)| *c).collect();
+        assert_eq!(unique_cids.len(), 8);
+
+        // Retire losing probes 1..=4 and 6..=8 before activating winner #5.
+        let (win_seq, win_cid, win_token) = leased[4];
+        assert_eq!(win_seq, 5);
+        for (idx, &(seq, _, _)) in leased.iter().enumerate() {
+            if idx != 4 {
+                assert!(q.mark_leased_retired(seq));
+                assert!(!q.mark_leased_retired(seq));
+            }
+        }
+
+        let (old_seq, old_cid, old_token, skipped) = q
+            .activate_leased(win_seq, win_cid, win_token)
+            .expect("activate leased winner");
+        assert_eq!(old_seq, 0);
+        assert_eq!(old_cid, initial_cid());
+        assert_eq!(old_token, None);
+        assert!(skipped.is_empty());
+        assert_eq!(q.active_seq(), 5);
+        assert_eq!(q.active(), win_cid);
+
+        // Rollback restores seq 0 as active and returns seq 5 for retirement.
+        let abandoned = q
+            .restore_previous_active(old_seq, old_cid, old_token)
+            .expect("rollback restores previous active CID");
+        assert_eq!(abandoned, 5);
+        assert_eq!(q.active_seq(), 0);
+        assert_eq!(q.active(), initial_cid());
+
+        // Subsequent next_unretired skips retired slots 1..=8 and only retires seq 0.
+        let (_, retired_next) = q.next_unretired().expect("next unretired spare at seq 9");
+        assert_eq!(q.active_seq(), 9);
+        assert_eq!(retired_next, vec![0]);
     }
 }
