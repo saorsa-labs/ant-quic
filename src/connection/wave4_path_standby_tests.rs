@@ -709,23 +709,63 @@ fn wave4_path_standby_retire_prior_to_reconciles_cid_and_eviction_drains_cleanly
         "old standby seq must be invalidated by retire_prior_to"
     );
     client.conn_mut().reconcile_standby_cid_after_new_cid();
-    if let Some(standby) = client.conn().standby_relay_path.as_ref() {
-        let new_seq = standby.cid_seq.expect("re-leased seq");
-        assert_ne!(new_seq, old_standby_seq);
-        assert!(client.conn().rem_cids.is_leased_valid(new_seq));
-    }
+    // With 16 CIDs issued, a spare CID must be re-leased unconditionally.
+    let re_leased_seq = client
+        .conn()
+        .standby_relay_path
+        .as_ref()
+        .and_then(|s| s.cid_seq)
+        .expect("standby must re-lease a valid spare CID when spares exist");
+    assert_ne!(re_leased_seq, old_standby_seq);
+    assert!(client.conn().rem_cids.is_leased_valid(re_leased_seq));
 
-    // Explicit mux-quota eviction removes standby immediately and emits VirtualRouteDrained.
-    if client.conn().standby_relay_remote().is_some() {
-        assert!(
-            client
-                .conn_mut()
-                .evict_standby_relay_route(VIRTUAL_SERVER_ADDR)
-        );
-        client.drain_events();
-        assert_eq!(client.conn().standby_relay_remote(), None);
-        assert!(client.drained_virtual_routes.contains(&VIRTUAL_SERVER_ADDR));
+    // Exhaust all remaining spare CIDs, then advance retire_prior_to past `re_leased_seq`:
+    // reconciliation with zero spares must evict standby cleanly without double-retiring.
+    while client.conn_mut().rem_cids.lease_spare().is_some() {}
+    let frame_evict = crate::frame::NewConnectionId {
+        sequence: re_leased_seq + 16,
+        retire_prior_to: re_leased_seq + 1,
+        id: crate::ConnectionId::new(&[0xEF; 8]),
+        reset_token: crate::ResetToken::from([0x12; 16]),
+    };
+    {
+        let conn = client.conn_mut();
+        let _ = super::apply_new_connection_id(
+            &mut conn.rem_cids,
+            &mut conn.spaces[crate::packet::SpaceId::Data].pending,
+            frame_evict,
+        )
+        .expect("apply second NEW_CONNECTION_ID");
     }
+    // Drain any freshly added spare from `frame_evict` so spare pool is empty.
+    while client.conn_mut().rem_cids.lease_spare().is_some() {}
+    assert!(!client.conn().rem_cids.is_leased_valid(re_leased_seq));
+    client.conn_mut().reconcile_standby_cid_after_new_cid();
+    client.drain_events();
+    assert_eq!(client.conn().standby_relay_remote(), None);
+    assert!(client.drained_virtual_routes.contains(&VIRTUAL_SERVER_ADDR));
+
+    // Explicit mux-quota eviction removes standby immediately on a fresh pair.
+    let (mut client2, mut server2, t2) = build_standby_pair(
+        now,
+        Some(Duration::from_secs(60)),
+        Some(Duration::from_secs(60)),
+        3,
+        Duration::from_secs(10),
+    );
+    let _ = migrate_relay_to_direct(t2, &mut client2, &mut server2);
+    assert!(
+        client2
+            .conn_mut()
+            .evict_standby_relay_route(VIRTUAL_SERVER_ADDR)
+    );
+    client2.drain_events();
+    assert_eq!(client2.conn().standby_relay_remote(), None);
+    assert!(
+        client2
+            .drained_virtual_routes
+            .contains(&VIRTUAL_SERVER_ADDR)
+    );
 
     // Close on server while server still holds standby must emit VirtualRouteDrained cleanly.
     assert_eq!(

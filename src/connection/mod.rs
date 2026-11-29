@@ -2188,7 +2188,7 @@ impl Connection {
         true
     }
 
-    fn promote_server_standby_relay_path(&mut self, now: Instant) {
+    fn promote_server_standby_relay_path(&mut self) {
         self.finalize_in_connection_migration_before_overwrite();
         let Some(mut standby) = self.standby_relay_path.take() else {
             return;
@@ -2216,7 +2216,6 @@ impl Connection {
         self.update_rem_cid();
         self.spin = false;
         self.on_path_validated();
-        let _ = now;
         self.events.push_back(Event::VirtualRouteStandby {
             remote: restored_remote,
             standby: false,
@@ -2945,11 +2944,8 @@ impl Connection {
                                 let standby_remote = prev_path.remote;
                                 let (cid, cid_seq, reset_token, next_keepalive_at) =
                                     if self.side.is_client() {
-                                        let keepalive_interval = self
-                                            .config
-                                            .standby_keepalive_interval
-                                            .min(ttl / 2)
-                                            .max(Duration::from_secs(1));
+                                        let keepalive_interval =
+                                            self.standby_keepalive_interval(ttl);
                                         let next_ka = (now + keepalive_interval < expires_at)
                                             .then_some(now + keepalive_interval);
                                         (
@@ -5392,7 +5388,7 @@ impl Connection {
                 && number == self.spaces[SpaceId::Data].rx_packet
                 && self.supports_path_standby_relay_v1()
             {
-                self.promote_server_standby_relay_path(now);
+                self.promote_server_standby_relay_path();
                 return Ok(());
             }
         }

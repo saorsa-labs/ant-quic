@@ -143,14 +143,14 @@ Replace `DualStackSocket` (`src/high_level/runtime/dual_stack.rs`) and the separ
     5. **Compatibility fallback (`<= 0.30.x`):** When either end did not negotiate `InConnectionMigrationV1 (0x50C6)` (or the server advertised RFC 9000 `disable_active_migration`, or `rem_cids.spare_count() == 0`), `P2pEndpoint` automatically uses [ADR-020](ADR-020-hybrid-relay-session-negotiation.md) Decision 5's verified new-handshake migration + [ADR-017](ADR-017-single-arbiter-connection-retirement.md) retirement.
   - **`auto_migrate` rollout gate:** `auto_migrate` remains `false` by default until the Wave 4 connection-lifecycle soak passes (matching [ADR-020](ADR-020-hybrid-relay-session-negotiation.md) Decision 6).
 
-### Phase 4B — Standby MASQUE Relay Failover (`PathStandbyRelayV1 = 0x50C7`)
+### Phase 4B — QUIC Multipath (`PATH_STANDBY` Relay Failover)
 
-Implemented behind opt-in negotiation (`PathStandbyRelayV1 = 0x50C7`, normative spec in `docs/rfcs/ant-quic-nat-traversal.md` §3.6 & §8.1; full multi-path `draft-ietf-quic-multipath` `initial_max_path_id` concurrent scheduling remains a future superseding ADR once the IETF draft reaches RFC per [ADR-012](ADR-012-standards-basis-refresh.md)):
+Deferred to a follow-on PR after Phase 4A soaks cleanly:
 
-- Negotiate empty opt-in transport parameter `PathStandbyRelayV1` (`0x50C7`) alongside `InConnectionMigrationV1` (`0x50C6`) with fail-closed 0-RTT downgrade validation (`cached && !current => PROTOCOL_VIOLATION`).
-- Instead of closing the MASQUE virtual path immediately after `3 * max(pto, prev_pto)` drain grace, retain it in standby up to a local maximum retention TTL (`standby_relay_ttl`, default `120 s`) with low-frequency `PATH_CHALLENGE` keepalives (`standby_keepalive_interval`, default `25 s`), CID rotation reconciliation on `retire_prior_to`, and eviction after `2` missed keepalives.
-- On Wi-Fi↔5G handoff or sudden NAT mapping expiry (`pto_count >= standby_failover_pto_threshold`, default `3` consecutive Data-space PTOs), gate failover on confirmed keepalive liveness (no unanswered challenge, valid leased CID, within liveness window) and immediately fail over in place to the validated standby relay path with **zero handshake and zero stream loss**; the server promotes its retained synthetic standby route on the first authenticated non-probing highest-PN packet with zero extra RTT.
-- **Local relay governance ([ADR-014](ADR-014-relay-resource-governance.md)):** `MultiplexedUdpSocket` caps local standby routes at `MAX_STANDBY_VIRTUAL_ROUTES = MAX_VIRTUAL_ROUTES / 4` (`1024`), evicts oldest idle standby routes before refusing active relayed clients, and broadcasts evictions so owning connections immediately retire their standby CID and never fail over onto a removed route.
+- Adopt `draft-ietf-quic-multipath` (active IETF QUIC WG draft; negotiated via `initial_max_path_id` transport parameter, keeping wire codepoints frozen behind negotiation per [ADR-012](ADR-012-standards-basis-refresh.md)).
+- Instead of closing the MASQUE virtual path after 3× PTO drain grace, retain it as a **`PATH_STANDBY`** path (`path_id = 0` or dedicated standby ID) with low-frequency keepalive while the direct physical path carries 100% of application data.
+- On Wi-Fi↔5G handoff or sudden NAT mapping expiry (detected via PTO loss on the direct path), the scheduler immediately fails traffic over to the already-validated `PATH_STANDBY` relay path with **zero handshake and zero stream loss** while triggering a fresh non-disruptive punch for the new interface.
+- **Relay governance ([ADR-014](ADR-014-relay-resource-governance.md)):** Standby MASQUE contexts must carry an idle eviction TTL (e.g. 120 s configurable) and separate quota accounting so idle standby paths cannot starve active relayed clients on VPS relays.
 
 ### Phase 4C — `PREF64`/NAT64 Synthesis & Optional Pure-PQC TCP/443 Last-Resort Relay
 
