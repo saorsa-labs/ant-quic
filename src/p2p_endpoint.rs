@@ -5511,7 +5511,8 @@ impl P2pEndpoint {
         }
 
         let discovery_start = tokio::time::Instant::now();
-        let discovery_budget = stage_budget.min(crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT);
+        let discovery_budget =
+            (stage_budget / 2).min(crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT);
         let (direct_candidate_addrs, nat64_reverse_map) = self
             .augment_candidates_with_nat64(&direct_candidate_addrs, discovery_budget)
             .await;
@@ -5694,8 +5695,13 @@ impl P2pEndpoint {
                 let connection = pending.into_connection().ok_or_else(|| {
                     EndpointError::Connection("Happy Eyeballs winner had no connection".into())
                 })?;
-                self.finalize_direct_connection(connection, canonical_addr, peer_id)
-                    .await
+                self.finalize_direct_connection_with_nat64(
+                    connection,
+                    canonical_addr,
+                    peer_id,
+                    nat64_reverse_map,
+                )
+                .await
             }
             Ok(Err(e)) => {
                 warn!(
@@ -6847,8 +6853,7 @@ impl P2pEndpoint {
                     let overall_rem = overall_deadline.saturating_duration_since(now_before_nat64);
                     let caller_rem =
                         caller_deadline.map(|d| d.saturating_duration_since(now_before_nat64));
-                    let discovery_budget = overall_rem
-                        .min(caller_rem.unwrap_or(overall_rem))
+                    let discovery_budget = (overall_rem.min(caller_rem.unwrap_or(overall_rem)) / 2)
                         .min(crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT);
                     let (direct_addresses, nat64_reverse_map) = self
                         .augment_candidates_with_nat64(&direct_addresses, discovery_budget)
@@ -6975,7 +6980,12 @@ impl P2pEndpoint {
 
                             // Complete the connection setup (peer ID, handlers, stats)
                             let peer_conn = self
-                                .finalize_direct_connection(connection, canonical_addr, peer_id)
+                                .finalize_direct_connection_with_nat64(
+                                    connection,
+                                    canonical_addr,
+                                    peer_id,
+                                    &nat64_reverse_map,
+                                )
                                 .await?;
                             return Ok((peer_conn, method));
                         }
@@ -7044,6 +7054,7 @@ impl P2pEndpoint {
                                         peer_id,
                                         deadline,
                                         overall_deadline,
+                                        &nat64_reverse_map,
                                     )
                                     .await;
                             }
@@ -7096,6 +7107,7 @@ impl P2pEndpoint {
         peer_id: Option<PeerId>,
         direct_deadline: tokio::time::Instant,
         overall_deadline: tokio::time::Instant,
+        nat64_reverse_map: &HashMap<SocketAddr, SocketAddr>,
     ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
         let _request = DialTraversalRequest {
             local_peer: self.inner.local_peer_id(),
@@ -7146,14 +7158,23 @@ impl P2pEndpoint {
             () = self.shutdown.cancelled() => return Err(EndpointError::ShuttingDown),
         };
         match result? {
-            DialWinner::Direct((connection, addr)) => {
-                let method = if addr.is_ipv6() {
+            DialWinner::Direct((connection, winning_addr)) => {
+                let canonical_addr = nat64_reverse_map
+                    .get(&winning_addr)
+                    .copied()
+                    .unwrap_or(winning_addr);
+                let method = if canonical_addr.is_ipv6() {
                     ConnectionMethod::DirectIPv6
                 } else {
                     ConnectionMethod::DirectIPv4
                 };
                 let peer = self
-                    .finalize_direct_connection(connection, addr, peer_id)
+                    .finalize_direct_connection_with_nat64(
+                        connection,
+                        canonical_addr,
+                        peer_id,
+                        nat64_reverse_map,
+                    )
                     .await?;
                 Ok((peer, method))
             }
@@ -7407,6 +7428,19 @@ impl P2pEndpoint {
         addr: SocketAddr,
         hint_peer_id: Option<PeerId>,
     ) -> Result<PeerConnection, EndpointError> {
+        let empty = HashMap::new();
+        self.finalize_direct_connection_with_nat64(connection, addr, hint_peer_id, &empty)
+            .await
+    }
+
+    async fn finalize_direct_connection_with_nat64(
+        &self,
+        connection: crate::high_level::Connection,
+        addr: SocketAddr,
+        hint_peer_id: Option<PeerId>,
+        nat64_reverse_map: &HashMap<SocketAddr, SocketAddr>,
+    ) -> Result<PeerConnection, EndpointError> {
+        let wire_addr = connection.remote_address();
         // Extract authenticated peer ID from TLS, or derive from address/hint
         let peer_id = self
             .inner
@@ -7450,9 +7484,20 @@ impl P2pEndpoint {
                         "connection lost lifecycle race with no live winner".to_string(),
                     )
                 })?;
+            let live_wire_addr = live_connection.remote_address();
+            let live_canonical_addr = nat64_reverse_map
+                .get(&live_wire_addr)
+                .copied()
+                .unwrap_or_else(|| {
+                    if live_wire_addr == wire_addr {
+                        addr
+                    } else {
+                        live_wire_addr
+                    }
+                });
             let peer_conn = PeerConnection {
                 peer_id,
-                remote_addr: TransportAddr::Udp(live_connection.remote_address()),
+                remote_addr: TransportAddr::Udp(live_canonical_addr),
                 traversal_method: TraversalMethod::Direct,
                 side: live_connection.side(),
                 authenticated: true,
@@ -7465,7 +7510,7 @@ impl P2pEndpoint {
         }
 
         // Register peer ID at low-level endpoint for PUNCH_ME_NOW routing
-        self.inner.register_connection_peer_id(addr, peer_id);
+        self.inner.register_connection_peer_id(wire_addr, peer_id);
         // Synthetic placeholder ids are not durable identities: recording them
         // would pollute `successful_candidates` and promote an address-only
         // peer into the bootstrap/coordinator set (issue #221).
@@ -27334,6 +27379,141 @@ mod tests {
             assert_eq!(on_map.get(&expected_v6), Some(&public_v4));
             assert_eq!(on_map.len(), 1);
             opted_in_ep.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn p2p_endpoint_nat64_race_and_finalize_preserves_canonical_ipv4_and_registers_wire_peer_id()
+         {
+            let server = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .expect("server endpoint");
+            let wire_addr = server.local_addr().expect("server addr");
+            let server_id = server.peer_id();
+            let accept_server = server.clone();
+            let accept_task = tokio::spawn(async move { accept_server.accept().await });
+
+            let dialer = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                    .nat64_synthesis(true)
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .expect("dialer endpoint");
+
+            let canonical_v4: SocketAddr = "93.184.216.34:5483".parse().unwrap();
+            let mut reverse_map = HashMap::new();
+            reverse_map.insert(wire_addr, canonical_v4);
+
+            let dialer_for_closure = dialer.clone();
+            let winner = dialer
+                .race_dual_stack_and_finalize_with_nat64(
+                    &[wire_addr],
+                    &HappyEyeballsConfig::default(),
+                    None,
+                    Duration::from_secs(10),
+                    Some(server_id),
+                    &reverse_map,
+                    move |addr| {
+                        let ep = dialer_for_closure.clone();
+                        async move {
+                            ep.attempt_direct_handshake(addr)
+                                .await
+                                .map(PendingDirectConnection::new)
+                                .map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await
+                .expect("race and finalize");
+
+            assert_eq!(winner.peer_id, server_id);
+            assert_eq!(winner.remote_addr, TransportAddr::Udp(canonical_v4));
+            assert_eq!(
+                dialer.inner.find_connection_by_peer_id(&server_id.0),
+                Some(wire_addr)
+            );
+            let stored = dialer
+                .connected_peers
+                .read()
+                .await
+                .get(&server_id)
+                .cloned()
+                .expect("connected peer entry");
+            assert_eq!(stored.remote_addr, TransportAddr::Udp(canonical_v4));
+
+            let _ = tokio::time::timeout(Duration::from_secs(5), accept_task).await;
+            dialer.shutdown().await;
+            server.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn p2p_endpoint_nat64_late_direct_reverse_maps_winner_to_canonical_ipv4() {
+            let server = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr("[::1]:0".parse::<SocketAddr>().unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .expect("server endpoint");
+            let wire_addr = server.local_addr().expect("server addr");
+            assert!(wire_addr.is_ipv6());
+            let server_id = server.peer_id();
+            let accept_server = server.clone();
+            let accept_task = tokio::spawn(async move { accept_server.accept().await });
+
+            let dialer = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr("[::1]:0".parse::<SocketAddr>().unwrap())
+                    .nat64_synthesis(true)
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .expect("dialer endpoint");
+
+            let conn = dialer
+                .attempt_direct_handshake(wire_addr)
+                .await
+                .expect("direct handshake");
+            let canonical_v4: SocketAddr = "93.184.216.34:5483".parse().unwrap();
+            let mut reverse_map = HashMap::new();
+            reverse_map.insert(wire_addr, canonical_v4);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+            let (peer, method) =
+                dialer
+                    .race_late_direct(
+                        std::future::ready(Ok((conn, wire_addr))),
+                        std::future::pending::<
+                            Result<(PeerConnection, ConnectionMethod), EndpointError>,
+                        >(),
+                        Some(server_id),
+                        deadline,
+                        deadline,
+                        &reverse_map,
+                    )
+                    .await
+                    .expect("late direct wins");
+
+            assert_eq!(peer.peer_id, server_id);
+            assert_eq!(method, ConnectionMethod::DirectIPv4);
+            assert_eq!(peer.remote_addr, TransportAddr::Udp(canonical_v4));
+            assert_eq!(
+                dialer.inner.find_connection_by_peer_id(&server_id.0),
+                Some(wire_addr)
+            );
+
+            let _ = tokio::time::timeout(Duration::from_secs(5), accept_task).await;
+            dialer.shutdown().await;
+            server.shutdown().await;
         }
     }
 }

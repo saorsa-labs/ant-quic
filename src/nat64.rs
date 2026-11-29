@@ -669,6 +669,11 @@ impl Nat64PrefixCache {
         now: Instant,
     ) {
         let mut guard = self.state.lock();
+        if let Some((in_flight_fp, _)) = guard.in_flight {
+            if in_flight_fp != fingerprint {
+                return;
+            }
+        }
         if let Some(active_fp) = guard.fingerprint {
             if active_fp != fingerprint {
                 if let Some(existing) = guard.entry {
@@ -677,6 +682,45 @@ impl Nat64PrefixCache {
                     }
                 }
             } else if let Some(existing) = guard.entry {
+                if existing.source == PrefixSource::Ra
+                    && existing.prefix.is_some()
+                    && now < existing.expires_at
+                {
+                    return;
+                }
+            }
+        }
+        guard.fingerprint = Some(fingerprint);
+        let ttl = if prefix.is_some() {
+            self.positive_ttl
+        } else {
+            self.negative_ttl
+        };
+        guard.entry = Some(CachedNat64Entry {
+            prefix,
+            source: PrefixSource::Dns64,
+            expires_at: now + ttl,
+        });
+    }
+
+    fn record_single_flight_discovery(
+        &self,
+        fingerprint: NetworkFingerprint,
+        notify: &Arc<Notify>,
+        prefix: Option<Nat64Prefix>,
+        now: Instant,
+    ) {
+        let mut guard = self.state.lock();
+        let still_owner = matches!(
+            &guard.in_flight,
+            Some((in_flight_fp, in_flight_notify))
+                if *in_flight_fp == fingerprint && Arc::ptr_eq(in_flight_notify, notify)
+        );
+        if !still_owner {
+            return;
+        }
+        if guard.fingerprint == Some(fingerprint) {
+            if let Some(existing) = guard.entry {
                 if existing.source == PrefixSource::Ra
                     && existing.prefix.is_some()
                     && now < existing.expires_at
@@ -823,7 +867,7 @@ impl Nat64PrefixCache {
         let _guard = InFlightGuard {
             state: &self.state,
             fingerprint,
-            notify,
+            notify: Arc::clone(&notify),
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -836,12 +880,12 @@ impl Nat64PrefixCache {
                 None
             }
             Err(_) => {
-                debug!("NAT64 DNS64 discovery exceeded caller budget");
-                return None;
+                debug!("NAT64 DNS64 discovery timed out within budget");
+                None
             }
         };
         let now = Instant::now();
-        self.record_discovery(fingerprint, discovered, now);
+        self.record_single_flight_discovery(fingerprint, &notify, discovered, now);
         self.get(fingerprint, now).flatten()
     }
 }
@@ -1237,6 +1281,185 @@ mod tests {
         for h in handles {
             assert_eq!(h.await.expect("join"), Some(Nat64Prefix::WELL_KNOWN));
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn nat64_cache_network_switch_interleaving_rejects_stale_leader() {
+        let cache = Arc::new(Nat64PrefixCache::new(
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        ));
+        let net_a = NetworkFingerprint::new(None, Some("2001:db9::a".parse().unwrap()));
+        let net_b = NetworkFingerprint::new(None, Some("2001:db9::b".parse().unwrap()));
+        let prefix_b =
+            Nat64Prefix::new("2001:db9:b::".parse().unwrap(), Nat64PrefixLength::Len96).unwrap();
+
+        let a_started = Arc::new(Notify::new());
+        let a_release = Arc::new(Notify::new());
+        let b_started = Arc::new(Notify::new());
+        let b_release = Arc::new(Notify::new());
+
+        let task_a = {
+            let cache = Arc::clone(&cache);
+            let a_started = Arc::clone(&a_started);
+            let a_release = Arc::clone(&a_release);
+            tokio::spawn(async move {
+                cache
+                    .resolve_with(net_a, Duration::from_secs(2), || async move {
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        Ok(Some(Nat64Prefix::WELL_KNOWN))
+                    })
+                    .await
+            })
+        };
+        a_started.notified().await;
+
+        let task_b = {
+            let cache = Arc::clone(&cache);
+            let b_started = Arc::clone(&b_started);
+            let b_release = Arc::clone(&b_release);
+            tokio::spawn(async move {
+                cache
+                    .resolve_with(net_b, Duration::from_secs(2), || async move {
+                        b_started.notify_one();
+                        b_release.notified().await;
+                        Ok(Some(prefix_b))
+                    })
+                    .await
+            })
+        };
+        b_started.notified().await;
+
+        a_release.notify_one();
+        assert_eq!(task_a.await.expect("join a"), None);
+
+        b_release.notify_one();
+        assert_eq!(task_b.await.expect("join b"), Some(prefix_b));
+        assert_eq!(cache.get(net_b, Instant::now()), Some(Some(prefix_b)));
+        assert_eq!(cache.get(net_a, Instant::now()), None);
+    }
+
+    #[tokio::test]
+    async fn nat64_cache_cancelled_leader_promotes_waiter() {
+        let cache = Arc::new(Nat64PrefixCache::default());
+        let fp = NetworkFingerprint::new(None, Some("2001:db9::c".parse().unwrap()));
+        let leader_started = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let leader_started = Arc::clone(&leader_started);
+            let calls = Arc::clone(&calls);
+            tokio::spawn(async move {
+                cache
+                    .resolve_with(fp, Duration::from_secs(2), || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        leader_started.notify_one();
+                        std::future::pending::<Result<Option<Nat64Prefix>, Nat64Error>>().await
+                    })
+                    .await
+            })
+        };
+        leader_started.notified().await;
+
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            tokio::spawn(async move {
+                cache
+                    .resolve_with(fp, Duration::from_secs(2), || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(Some(Nat64Prefix::WELL_KNOWN))
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        assert_eq!(
+            waiter.await.expect("join waiter"),
+            Some(Nat64Prefix::WELL_KNOWN)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn nat64_cache_waiter_budget_expiry_does_not_cancel_leader() {
+        let cache = Arc::new(Nat64PrefixCache::default());
+        let fp = NetworkFingerprint::new(None, Some("2001:db9::d".parse().unwrap()));
+        let leader_started = Arc::new(Notify::new());
+        let leader_release = Arc::new(Notify::new());
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let leader_started = Arc::clone(&leader_started);
+            let leader_release = Arc::clone(&leader_release);
+            tokio::spawn(async move {
+                cache
+                    .resolve_with(fp, Duration::from_secs(2), || async move {
+                        leader_started.notify_one();
+                        leader_release.notified().await;
+                        Ok(Some(Nat64Prefix::WELL_KNOWN))
+                    })
+                    .await
+            })
+        };
+        leader_started.notified().await;
+
+        let waiter_result = cache
+            .resolve_with(fp, Duration::from_millis(30), || async {
+                unreachable!("waiter must not start a duplicate discovery")
+            })
+            .await;
+        assert_eq!(waiter_result, None);
+
+        leader_release.notify_one();
+        assert_eq!(
+            leader.await.expect("join leader"),
+            Some(Nat64Prefix::WELL_KNOWN)
+        );
+        assert_eq!(
+            cache.get(fp, Instant::now()),
+            Some(Some(Nat64Prefix::WELL_KNOWN))
+        );
+    }
+
+    #[tokio::test]
+    async fn nat64_cache_timeout_negative_caches_blackholed_resolver() {
+        let cache = Arc::new(Nat64PrefixCache::new(
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        ));
+        let fp = NetworkFingerprint::new(None, Some("2001:db9::e".parse().unwrap()));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let first = cache
+            .resolve_with(fp, Duration::from_millis(25), || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(Some(Nat64Prefix::WELL_KNOWN))
+                }
+            })
+            .await;
+        assert_eq!(first, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = cache
+            .resolve_with(fp, Duration::from_millis(25), || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Nat64Prefix::WELL_KNOWN))
+                }
+            })
+            .await;
+        assert_eq!(second, None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
