@@ -157,6 +157,7 @@ mod nat_traversal_api_tests {
             max_concurrent_uni_streams: 100,
             stateless_retry: Default::default(),
             keep_alive_policy: Default::default(),
+            in_connection_migration_v1: true,
             additional_bind_addrs: Vec::new(),
             extra_bind_slots: Vec::new(),
         };
@@ -304,6 +305,7 @@ mod functional_tests {
             max_concurrent_uni_streams: 100,
             stateless_retry: Default::default(),
             keep_alive_policy: Default::default(),
+            in_connection_migration_v1: true,
             additional_bind_addrs: Vec::new(),
             extra_bind_slots: Vec::new(),
         };
@@ -496,6 +498,7 @@ mod performance_tests {
                 max_concurrent_uni_streams: 100,
                 stateless_retry: Default::default(),
                 keep_alive_policy: Default::default(),
+                in_connection_migration_v1: true,
                 additional_bind_addrs: Vec::new(),
                 extra_bind_slots: Vec::new(),
             };
@@ -570,6 +573,7 @@ mod relay_functionality_tests {
             max_concurrent_uni_streams: 100,
             stateless_retry: Default::default(),
             keep_alive_policy: Default::default(),
+            in_connection_migration_v1: true,
             additional_bind_addrs: Vec::new(),
             extra_bind_slots: Vec::new(),
         };

@@ -732,6 +732,66 @@ impl Connection {
             .supports_in_connection_migration_v1()
     }
 
+    /// Number of currently unleased spare remote CIDs available for speculative
+    /// direct-candidate probing (ADR-021 §3).
+    pub fn spare_remote_cid_count(&self) -> usize {
+        self.0
+            .state
+            .lock("spare_remote_cid_count")
+            .inner
+            .spare_remote_cid_count()
+    }
+
+    /// Number of currently active speculative direct-candidate probes.
+    pub fn active_probe_count(&self) -> usize {
+        self.0
+            .state
+            .lock("active_probe_count")
+            .inner
+            .active_probe_count()
+    }
+
+    /// Cancel all active speculative direct-candidate probes and retire their
+    /// unused remote CIDs (ADR-021 §4.1).
+    pub fn cancel_probing_paths(&self) {
+        let mut state = self.0.state.lock("cancel_probing_paths");
+        if state.inner.active_probe_count() > 0 {
+            state.inner.cancel_probing_paths();
+            state.wake();
+        }
+    }
+
+    /// Initiate a non-disruptive speculative direct-candidate probing round over
+    /// up to `min(MAX_CONCURRENT_PROBE_PATHS, spare_remote_cid_count())` direct
+    /// physical candidates while active streams stay on the current path
+    /// (ADR-021 §4).
+    pub fn probe_direct_candidates(
+        &self,
+        candidates: &[(SocketAddr, crate::SocketSlotId)],
+    ) -> usize {
+        let mut state = self.0.state.lock("probe_direct_candidates");
+        let now = state.runtime.now();
+        let queued = state.inner.probe_direct_candidates(now, candidates);
+        if queued > 0 {
+            state.wake();
+        }
+        queued
+    }
+
+    /// Subscribe to in-connection path migration events (`PathMigrated`, ADR-021 §4.4).
+    pub fn subscribe_path_migrations(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::PathMigrationInfo> {
+        self.0.shared.path_migrations.subscribe()
+    }
+
+    /// Subscribe to post-migration virtual MASQUE route drain-complete notifications
+    /// so `MultiplexedUdpSocket` can reclaim the old virtual route after the
+    /// `3 * max(pto, prev_pto)` grace window (ADR-021 §4.4).
+    pub fn subscribe_virtual_route_drains(&self) -> tokio::sync::broadcast::Receiver<SocketAddr> {
+        self.0.shared.virtual_route_drains.subscribe()
+    }
+
     /// Close the connection immediately.
     ///
     /// Pending operations will fail immediately with [`ConnectionError::LocallyClosed`]. No
@@ -1583,7 +1643,7 @@ pub(crate) struct ConnectionInner {
     pub(crate) shared: Shared,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Shared {
     /// Notified when new streams may be locally initiated due to an increase in stream ID flow
     /// control budget
@@ -1595,6 +1655,26 @@ pub(crate) struct Shared {
     datagram_dropped: Notify,
     observed_address_updated: Notify,
     closed: Notify,
+    path_migrations: tokio::sync::broadcast::Sender<crate::PathMigrationInfo>,
+    virtual_route_drains: tokio::sync::broadcast::Sender<SocketAddr>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        let (path_migrations, _) = tokio::sync::broadcast::channel(16);
+        let (virtual_route_drains, _) = tokio::sync::broadcast::channel(16);
+        Self {
+            stream_budget_available: Default::default(),
+            stream_incoming: Default::default(),
+            datagram_received: Notify::new(),
+            datagrams_unblocked: Notify::new(),
+            datagram_dropped: Notify::new(),
+            observed_address_updated: Notify::new(),
+            closed: Notify::new(),
+            path_migrations,
+            virtual_route_drains,
+        }
+    }
 }
 
 pub(crate) struct State {
@@ -1861,6 +1941,12 @@ impl State {
                     );
                     self.datagram_drop_events.push_back(drop);
                     shared.datagram_dropped.notify_waiters();
+                }
+                PathMigrated(info) => {
+                    let _ = shared.path_migrations.send(info);
+                }
+                VirtualRouteDrained { remote } => {
+                    let _ = shared.virtual_route_drains.send(remote);
                 }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {

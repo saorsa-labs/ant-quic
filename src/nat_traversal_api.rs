@@ -2130,6 +2130,14 @@ pub struct NatTraversalConfig {
     /// Default [`crate::KeepAlivePolicy::Fixed`] (the transport's flat 15 s).
     #[serde(default)]
     pub keep_alive_policy: crate::KeepAlivePolicy,
+
+    /// Advertise `InConnectionMigrationV1` (`0x50C6`) on QUIC handshakes (ADR-021 §4).
+    #[serde(default = "default_true")]
+    pub in_connection_migration_v1: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_max_message_size() -> usize {
@@ -2962,6 +2970,7 @@ impl Default for NatTraversalConfig {
             max_concurrent_uni_streams: 100,
             stateless_retry: crate::StatelessRetryPolicy::Disabled,
             keep_alive_policy: crate::KeepAlivePolicy::Fixed,
+            in_connection_migration_v1: true,
         }
     }
 }
@@ -6565,6 +6574,7 @@ impl NatTraversalEndpoint {
         // traversal retry cadence: keep the transport's default interval and
         // apply only the configured per-path policy (#374).
         transport_config.keep_alive_policy(config.keep_alive_policy);
+        transport_config.in_connection_migration_v1(config.in_connection_migration_v1);
         let nat_config = crate::transport_parameters::NatTraversalConfig::ServerSupport {
             concurrency_limit: VarInt::from_u32(config.max_concurrent_attempts as u32),
         };
@@ -8120,6 +8130,52 @@ impl NatTraversalEndpoint {
                 let _ = mux.remove_virtual_route(remote_addr);
             }
         }
+    }
+
+    /// Reclaim a synthetic virtual route once the connection's `3 * max(pto, prev_pto)`
+    /// post-migration drain grace completes (ADR-021 §4.4).
+    pub(crate) fn reclaim_drained_virtual_route(&self, synthetic_addr: SocketAddr) {
+        self.release_unused_virtual_route(synthetic_addr);
+    }
+
+    /// Rewrite live connection metadata in place after an in-connection path
+    /// migration (`InConnectionMigrationV1`) without changing `generation`,
+    /// emitting `PeerLifecycleEvent::Replaced`, or triggering ADR-017 retirement
+    /// (ADR-021 §4.4).
+    pub(crate) fn apply_in_connection_path_migration(
+        &self,
+        peer_id: PeerId,
+        stable_id: usize,
+        old_remote: SocketAddr,
+        new_remote: SocketAddr,
+        traversal_method: TraversalMethod,
+    ) -> bool {
+        let updated = {
+            let mut lifecycle = self.connection_lifecycle.write();
+            lifecycle
+                .get_mut(&peer_id)
+                .and_then(|entries| {
+                    entries
+                        .iter_mut()
+                        .filter(|entry| {
+                            entry.stable_id() == stable_id
+                                && matches!(entry.state, ConnectionLifecycleState::Live)
+                        })
+                        .max_by_key(|entry| entry.generation)
+                })
+                .map(|entry| {
+                    entry.traversal_method = traversal_method;
+                })
+                .is_some()
+        };
+
+        if !crate::socket_slot::is_synthetic_virtual_addr(new_remote) {
+            self.successful_candidates.insert(peer_id, new_remote);
+        }
+        if let Ok(mut peers) = self.relay_advertised_peers.lock() {
+            peers.remove(&old_remote);
+        }
+        updated
     }
 
     /// Resolve a potentially synthetic virtual ULA remote address back to its

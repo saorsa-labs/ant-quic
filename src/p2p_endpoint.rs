@@ -5793,6 +5793,74 @@ impl P2pEndpoint {
                 );
                 return;
             }
+            // ADR-021 §4.4 & §4.5: when both peers negotiated `InConnectionMigrationV1`
+            // (0x50C6) and spare remote CIDs are available on a virtual MASQUE path,
+            // probe direct candidates in-place without a second PQC handshake or
+            // generation rollover. Otherwise fall back to ADR-020 Decision 5.
+            if relayed.supports_in_connection_migration_v1()
+                && relayed.spare_remote_cid_count() > 0
+                && relayed.local_slot().is_virtual()
+            {
+                let mut migrations = relayed.subscribe_path_migrations();
+                let probe_targets: Vec<(SocketAddr, crate::SocketSlotId)> = candidates
+                    .iter()
+                    .take(crate::MAX_CONCURRENT_PROBE_PATHS)
+                    .map(|&addr| (addr, crate::SocketSlotId::PRIMARY))
+                    .collect();
+                let queued = relayed.probe_direct_candidates(&probe_targets);
+                if queued > 0 {
+                    self.migration_stats.record_probe();
+                    let wait_deadline = Instant::now() + probe_timeout;
+                    let migrated = loop {
+                        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break None;
+                        }
+                        tokio::select! {
+                            _ = self.shutdown.cancelled() => return,
+                            _ = relayed.closed() => return,
+                            res = timeout(remaining, migrations.recv()) => match res {
+                                Ok(Ok(info)) if !info.via_relay && !info.rolled_back => {
+                                    break Some(info);
+                                }
+                                Ok(Ok(_)) => continue,
+                                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                    if !relayed.local_slot().is_virtual() {
+                                        break Some(crate::PathMigrationInfo {
+                                            old_remote: relay_addr,
+                                            old_local_slot: crate::SocketSlotId::VIRTUAL,
+                                            new_remote: relayed.remote_address(),
+                                            new_local_slot: relayed.local_slot(),
+                                            via_relay: false,
+                                            rolled_back: false,
+                                        });
+                                    }
+                                    continue;
+                                }
+                                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
+                                Err(_) => break None,
+                            }
+                        }
+                    };
+                    if let Some(info) = migrated {
+                        self.handle_in_connection_path_migration(
+                            peer_id,
+                            relayed.stable_id(),
+                            info,
+                        )
+                        .await;
+                        let elapsed = started.elapsed();
+                        self.migration_stats.record_attempt(true, elapsed);
+                        info!(
+                            "Migrated peer {:?} in-connection from relay {} to direct {} on attempt {} ({:?}, 0 re-handshakes)",
+                            peer_id, relay_addr, info.new_remote, attempt, elapsed
+                        );
+                        return;
+                    }
+                    relayed.cancel_probing_paths();
+                    continue;
+                }
+            }
             for candidate in &candidates {
                 if self.shutdown.is_cancelled() || relayed.close_reason().is_some() {
                     return;
@@ -8686,6 +8754,109 @@ impl P2pEndpoint {
         }
     }
 
+    /// Rewrite upper-layer peer metadata in place after an in-connection path
+    /// migration (`InConnectionMigrationV1`) without replacing the connection
+    /// handle, bumping `TrackedConnection.generation`, emitting
+    /// `PeerLifecycleEvent::Replaced`, or triggering ADR-017 retirement
+    /// (ADR-021 §4.4).
+    pub(crate) async fn handle_in_connection_path_migration(
+        &self,
+        peer_id: PeerId,
+        stable_id: usize,
+        info: crate::PathMigrationInfo,
+    ) {
+        let new_method = if info.via_relay {
+            TraversalMethod::Relay
+        } else {
+            TraversalMethod::HolePunch
+        };
+        let display_remote = self.inner.resolve_remote_display_addr(info.new_remote);
+        let method_changed = {
+            let mut peers = self.connected_peers.write().await;
+            if let Some(peer) = peers.get_mut(&peer_id) {
+                let prev = peer.traversal_method;
+                peer.remote_addr = TransportAddr::Udp(display_remote);
+                peer.traversal_method = new_method;
+                prev != new_method
+            } else {
+                false
+            }
+        };
+
+        if !info.via_relay && !crate::socket_slot::is_synthetic_virtual_addr(info.new_remote) {
+            publish_direct_path_status(
+                self.direct_path_statuses.as_ref(),
+                &self.event_tx,
+                peer_id,
+                DirectPathStatus::Established {
+                    remote_addr: info.new_remote,
+                },
+            );
+            self.upsert_peer_hints(peer_id, vec![info.new_remote], None)
+                .await;
+        } else if info.rolled_back {
+            publish_direct_path_status(
+                self.direct_path_statuses.as_ref(),
+                &self.event_tx,
+                peer_id,
+                DirectPathStatus::Pending,
+            );
+        }
+
+        self.inner.apply_in_connection_path_migration(
+            peer_id,
+            stable_id,
+            info.old_remote,
+            info.new_remote,
+            new_method,
+        );
+
+        if method_changed && !info.rolled_back {
+            let mut stats = self.stats.write().await;
+            if info.via_relay {
+                stats.relayed_connections = stats.relayed_connections.saturating_add(1);
+            } else {
+                stats.holepunched_connections = stats.holepunched_connections.saturating_add(1);
+                stats.nat_traversal_successes = stats.nat_traversal_successes.saturating_add(1);
+            }
+        }
+    }
+
+    fn spawn_path_migration_watcher(
+        &self,
+        peer_id: PeerId,
+        connection: crate::high_level::Connection,
+    ) {
+        let endpoint = self.clone();
+        let stable_id = connection.stable_id();
+        let mut migrations = connection.subscribe_path_migrations();
+        let mut drains = connection.subscribe_virtual_route_drains();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = endpoint.shutdown.cancelled() => break,
+                    _ = connection.closed() => break,
+                    msg = migrations.recv() => match msg {
+                        Ok(info) => {
+                            endpoint
+                                .handle_in_connection_path_migration(peer_id, stable_id, info)
+                                .await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    drained = drains.recv() => match drained {
+                        Ok(remote) => {
+                            endpoint.inner.reclaim_drained_virtual_route(remote);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+    }
+
     async fn register_connected_peer(&self, peer_conn: PeerConnection) {
         store_connected_peer(
             self.connected_peers.as_ref(),
@@ -8696,13 +8867,18 @@ impl P2pEndpoint {
         .await;
 
         if let Some(snapshot) = self.live_connection_snapshot(&peer_conn.peer_id) {
+            let mut spawn_watcher = false;
             let lifecycle_events = {
                 let mut generations = self.peer_event_generations.write();
                 match generations.insert(peer_conn.peer_id, snapshot.generation) {
-                    None => vec![PeerLifecycleEvent::Established {
-                        generation: snapshot.generation,
-                    }],
+                    None => {
+                        spawn_watcher = true;
+                        vec![PeerLifecycleEvent::Established {
+                            generation: snapshot.generation,
+                        }]
+                    }
                     Some(previous_generation) if previous_generation != snapshot.generation => {
+                        spawn_watcher = true;
                         vec![
                             PeerLifecycleEvent::Replaced {
                                 old_generation: previous_generation,
@@ -8721,6 +8897,14 @@ impl P2pEndpoint {
                     Some(_) => Vec::new(),
                 }
             };
+
+            if spawn_watcher {
+                if let Ok(Some(live_conn)) = self.inner.get_connection(&peer_conn.peer_id) {
+                    if live_conn.stable_id() == snapshot.stable_id {
+                        self.spawn_path_migration_watcher(peer_conn.peer_id, live_conn);
+                    }
+                }
+            }
 
             for event in lifecycle_events {
                 self.emit_peer_lifecycle_event(peer_conn.peer_id, event);
@@ -18626,14 +18810,153 @@ mod tests {
             relay.shutdown().await;
         }
 
-        /// Success path: a NEW direct connection to the same PeerId becomes
-        /// the live connection, the peer entry turns Direct, application
-        /// traffic flows on it, and the relayed connection is retired.
+        /// ADR-021 Phase 4A-3: Wave-4 ↔ Wave-4 in-connection relay→direct
+        /// migration preserves the exact same QUIC `Connection` (`stable_id`) and
+        /// `TrackedConnection.generation`, emits zero `PeerLifecycleEvent::Replaced`
+        /// events, rewrites peer metadata in place, and keeps application traffic
+        /// flowing without a second PQC handshake.
+        #[tokio::test]
+        async fn migration_in_connection_wave4_preserves_connection_and_generation() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+            let b = node(v4_loopback(), None).await;
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let a = node(v4_loopback(), Some(fast_migration(3))).await;
+            let pumps = [accept_pump(&b), accept_pump(&relay)];
+            let mut lifecycle_rx = a.subscribe_peer_events(&b_id);
+
+            let (conn, _) = tokio::time::timeout(
+                Duration::from_secs(30),
+                a.connect_with_fallback(
+                    Some(b_addr),
+                    None,
+                    Some(relay_only(relay_addr)),
+                    Some(b_id),
+                ),
+            )
+            .await
+            .expect("relay connect bounded")
+            .expect("relay connect");
+            assert!(matches!(conn.traversal_method, TraversalMethod::Relay));
+            let relayed = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("relayed connection live");
+            let gen_before = a
+                .live_connection_snapshot(&b_id)
+                .expect("live snapshot")
+                .generation;
+
+            let stats = a.migration_stats();
+            eventually("in-connection migration succeeds", || {
+                stats.successful.load(Ordering::Relaxed) == 1
+            })
+            .await;
+            assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
+
+            let live = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("live");
+            assert_eq!(
+                live.stable_id(),
+                relayed.stable_id(),
+                "ADR-021 in-connection migration must reuse the exact same QUIC connection"
+            );
+            assert!(relayed.close_reason().is_none());
+            assert_eq!(
+                crate::shared::normalize_socket_addr(live.remote_address()),
+                b_addr
+            );
+            assert_eq!(live.local_slot(), crate::SocketSlotId::PRIMARY);
+
+            let snap_after = a.live_connection_snapshot(&b_id).expect("live snapshot");
+            assert_eq!(
+                snap_after.generation, gen_before,
+                "generation must remain unchanged across in-connection migration"
+            );
+            assert_eq!(snap_after.stable_id, relayed.stable_id());
+
+            let peer = a
+                .connected_peers
+                .read()
+                .await
+                .get(&b_id)
+                .cloned()
+                .expect("peer");
+            assert!(matches!(peer.traversal_method, TraversalMethod::HolePunch));
+            assert_eq!(peer.remote_addr, TransportAddr::Udp(b_addr));
+            assert_eq!(
+                a.direct_path_status(b_id),
+                Some(DirectPathStatus::Established {
+                    remote_addr: b_addr
+                })
+            );
+            let cached = a
+                .bootstrap_cache
+                .get_peer(&b_id)
+                .await
+                .expect("bootstrap_cache entry");
+            assert!(cached.addresses.contains(&b_addr));
+            assert!(
+                cached
+                    .addresses
+                    .iter()
+                    .all(|addr| !crate::socket_slot::is_synthetic_virtual_addr(*addr))
+            );
+            eventually("task entry removed", || a.active_relay_migrations() == 0).await;
+
+            // Verify zero PeerLifecycleEvent::Replaced events were emitted.
+            while let Ok(ev) = lifecycle_rx.try_recv() {
+                assert!(
+                    !matches!(ev, PeerLifecycleEvent::Replaced { .. }),
+                    "in-connection migration must not emit PeerLifecycleEvent::Replaced"
+                );
+            }
+
+            a.send(&b_id, b"after-in-connection-migration")
+                .await
+                .expect("send");
+            let (from, data) = tokio::time::timeout(WITHIN, b.recv())
+                .await
+                .expect("recv bounded")
+                .expect("recv");
+            assert_eq!(from, a.peer_id());
+            assert_eq!(data, b"after-in-connection-migration".to_vec());
+
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            relay.shutdown().await;
+        }
+
+        /// Mixed-version (`<= 0.30.x`) compatibility fallback (ADR-021 §4.5):
+        /// when the peer does not advertise `InConnectionMigrationV1 (0x50C6)`,
+        /// relay→direct migration falls back to ADR-020 Decision 5: a NEW direct
+        /// connection becomes live, peer entry turns Direct, traffic flows, and
+        /// the relayed connection is retired.
         #[tokio::test]
         async fn migration_switches_to_new_direct_connection_and_retires_relay() {
             let relay = node(v4_loopback(), None).await;
             let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
-            let b = node(v4_loopback(), None).await;
+            let b = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(v4_loopback())
+                    .port_mapping_enabled(false)
+                    .in_connection_migration_v1(false)
+                    .build()
+                    .expect("legacy peer config"),
+            )
+            .await
+            .expect("legacy peer binds");
+            *retirement_test_hooks::hooks(b.reader_hooks_key())
+                .timing
+                .lock() = Some(retirement_test_hooks::Timing::fast());
             let b_addr = localhost_addr(b.local_addr().expect("b addr"));
             let b_id = b.peer_id();
             let a = node(v4_loopback(), Some(fast_migration(3))).await;
