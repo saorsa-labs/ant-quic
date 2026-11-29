@@ -5510,17 +5510,25 @@ impl P2pEndpoint {
             }
         }
 
-        let direct_candidate_addrs = self
-            .augment_candidates_with_nat64(&direct_candidate_addrs)
+        let discovery_start = tokio::time::Instant::now();
+        let discovery_budget = stage_budget.min(crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT);
+        let (direct_candidate_addrs, nat64_reverse_map) = self
+            .augment_candidates_with_nat64(&direct_candidate_addrs, discovery_budget)
             .await;
-        let (he_config, fingerprint) = self.happy_eyeballs_config_for(&direct_candidate_addrs);
+        let remaining_budget = stage_budget.saturating_sub(discovery_start.elapsed());
+        let (he_config, fingerprint) = if nat64_reverse_map.is_empty() {
+            self.happy_eyeballs_config_for(&direct_candidate_addrs)
+        } else {
+            (HappyEyeballsConfig::default(), None)
+        };
         let endpoint = self.clone();
-        self.race_dual_stack_and_finalize(
+        self.race_dual_stack_and_finalize_with_nat64(
             &direct_candidate_addrs,
             &he_config,
             fingerprint,
-            stage_budget,
+            remaining_budget,
             peer_id,
+            &nat64_reverse_map,
             move |addr| {
                 let endpoint = endpoint.clone();
                 async move {
@@ -5541,7 +5549,14 @@ impl P2pEndpoint {
         &self.nat64_cache
     }
 
-    async fn augment_candidates_with_nat64(&self, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+    async fn augment_candidates_with_nat64(
+        &self,
+        candidates: &[SocketAddr],
+        discovery_budget: Duration,
+    ) -> (Vec<SocketAddr>, HashMap<SocketAddr, SocketAddr>) {
+        if !self.config.nat.nat64_synthesis || discovery_budget.is_zero() {
+            return (candidates.to_vec(), HashMap::new());
+        }
         let has_synthesizable_v4_only = !candidates.is_empty()
             && candidates.iter().all(SocketAddr::is_ipv4)
             && candidates.iter().any(|addr| match addr {
@@ -5549,17 +5564,35 @@ impl P2pEndpoint {
                 SocketAddr::V6(_) => false,
             });
         if !has_synthesizable_v4_only {
-            return candidates.to_vec();
+            return (candidates.to_vec(), HashMap::new());
         }
         let fingerprint = happy_eyeballs::NetworkFingerprint::current();
-        if !fingerprint.is_ipv6_only() {
-            return candidates.to_vec();
+        self.augment_candidates_with_nat64_for_fingerprint(
+            candidates,
+            fingerprint,
+            discovery_budget,
+        )
+        .await
+    }
+
+    async fn augment_candidates_with_nat64_for_fingerprint(
+        &self,
+        candidates: &[SocketAddr],
+        fingerprint: happy_eyeballs::NetworkFingerprint,
+        discovery_budget: Duration,
+    ) -> (Vec<SocketAddr>, HashMap<SocketAddr, SocketAddr>) {
+        if !self.config.nat.nat64_synthesis
+            || discovery_budget.is_zero()
+            || !fingerprint.is_ipv6_only()
+            || candidates.iter().any(SocketAddr::is_ipv6)
+        {
+            return (candidates.to_vec(), HashMap::new());
         }
         let prefix = self
             .nat64_cache
-            .resolve_for_fingerprint(fingerprint, crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT)
+            .resolve_for_fingerprint(fingerprint, discovery_budget)
             .await;
-        crate::nat64::synthesize_candidates(candidates, fingerprint, prefix)
+        crate::nat64::augment_candidates(candidates, fingerprint, prefix)
     }
 
     /// #374: the Happy Eyeballs configuration for a direct race over
@@ -5611,13 +5644,18 @@ impl P2pEndpoint {
     /// never replace the winner's entry or generation in the connection table,
     /// even when its handshake completed before the race noticed the winner.
     /// Losing connections are closed by [`PendingDirectConnection`]'s drop.
-    async fn race_dual_stack_and_finalize<F, Fut>(
+    /// Any synthesized NAT64 IPv6 winning address is reverse-mapped via
+    /// `nat64_reverse_map` back to its canonical IPv4 peer address before
+    /// registration.
+    #[allow(clippy::too_many_arguments)]
+    async fn race_dual_stack_and_finalize_with_nat64<F, Fut>(
         &self,
         candidates: &[SocketAddr],
         he_config: &HappyEyeballsConfig,
         fingerprint: Option<happy_eyeballs::NetworkFingerprint>,
         stage_budget: Duration,
         peer_id: Option<PeerId>,
+        nat64_reverse_map: &HashMap<SocketAddr, SocketAddr>,
         dial: F,
     ) -> Result<PeerConnection, EndpointError>
     where
@@ -5640,10 +5678,14 @@ impl P2pEndpoint {
         );
         match race {
             Ok(Ok((pending, winning_addr))) => {
+                let canonical_addr = nat64_reverse_map
+                    .get(&winning_addr)
+                    .copied()
+                    .unwrap_or(winning_addr);
                 info!(
                     "Dual-stack Happy Eyeballs connected to {} ({})",
-                    winning_addr,
-                    if winning_addr.is_ipv6() {
+                    canonical_addr,
+                    if canonical_addr.is_ipv6() {
                         "IPv6"
                     } else {
                         "IPv4"
@@ -5652,7 +5694,7 @@ impl P2pEndpoint {
                 let connection = pending.into_connection().ok_or_else(|| {
                     EndpointError::Connection("Happy Eyeballs winner had no connection".into())
                 })?;
-                self.finalize_direct_connection(connection, winning_addr, peer_id)
+                self.finalize_direct_connection(connection, canonical_addr, peer_id)
                     .await
             }
             Ok(Err(e)) => {
@@ -6801,10 +6843,21 @@ impl P2pEndpoint {
                         }
                     }
 
-                    let direct_addresses =
-                        self.augment_candidates_with_nat64(&direct_addresses).await;
-                    let (he_config, he_fingerprint) =
-                        self.happy_eyeballs_config_for(&direct_addresses);
+                    let now_before_nat64 = tokio::time::Instant::now();
+                    let overall_rem = overall_deadline.saturating_duration_since(now_before_nat64);
+                    let caller_rem =
+                        caller_deadline.map(|d| d.saturating_duration_since(now_before_nat64));
+                    let discovery_budget = overall_rem
+                        .min(caller_rem.unwrap_or(overall_rem))
+                        .min(crate::nat64::DEFAULT_DNS64_DISCOVERY_TIMEOUT);
+                    let (direct_addresses, nat64_reverse_map) = self
+                        .augment_candidates_with_nat64(&direct_addresses, discovery_budget)
+                        .await;
+                    let (he_config, he_fingerprint) = if nat64_reverse_map.is_empty() {
+                        self.happy_eyeballs_config_for(&direct_addresses)
+                    } else {
+                        (HappyEyeballsConfig::default(), None)
+                    };
                     // A dial that cannot hole-punch (address-only, synthetic
                     // id, or no coordinator) gains nothing from the short
                     // adaptive cutoff: it would only turn a slow handshake
@@ -6906,19 +6959,23 @@ impl P2pEndpoint {
 
                     match he_result {
                         Ok(Ok((connection, winning_addr))) => {
-                            let method = if winning_addr.is_ipv6() {
+                            let canonical_addr = nat64_reverse_map
+                                .get(&winning_addr)
+                                .copied()
+                                .unwrap_or(winning_addr);
+                            let method = if canonical_addr.is_ipv6() {
                                 ConnectionMethod::DirectIPv6
                             } else {
                                 ConnectionMethod::DirectIPv4
                             };
                             info!(
                                 "Happy Eyeballs: {} connection to {} succeeded",
-                                method, winning_addr
+                                method, canonical_addr
                             );
 
                             // Complete the connection setup (peer ID, handlers, stats)
                             let peer_conn = self
-                                .finalize_direct_connection(connection, winning_addr, peer_id)
+                                .finalize_direct_connection(connection, canonical_addr, peer_id)
                                 .await?;
                             return Ok((peer_conn, method));
                         }
@@ -19098,12 +19155,13 @@ mod tests {
             let dial_barrier = Arc::clone(&barrier);
             let dial_log = Arc::clone(&handshakes);
             let winner = a
-                .race_dual_stack_and_finalize(
+                .race_dual_stack_and_finalize_with_nat64(
                     &[v6, v4],
                     &he_config,
                     None,
                     Duration::from_secs(20),
                     Some(b_id),
+                    &HashMap::new(),
                     move |addr| {
                         let dialer = dialer.clone();
                         let barrier = Arc::clone(&dial_barrier);
@@ -27200,6 +27258,82 @@ mod tests {
 
                 a.shutdown().await;
             }
+        }
+
+        #[tokio::test]
+        async fn p2p_endpoint_nat64_augmentation_is_opt_in_and_reverse_maps_to_ipv4() {
+            let public_v4: SocketAddr = "93.184.216.34:5483".parse().unwrap();
+            let lan_v4: SocketAddr = "192.168.1.9:5483".parse().unwrap();
+            let v6_only =
+                happy_eyeballs::NetworkFingerprint::new(None, Some("2001:db9::1".parse().unwrap()));
+
+            let default_ep = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .expect("default endpoint");
+            default_ep.nat64_cache().record_ra_option(
+                v6_only,
+                crate::nat64::Pref64RaOption {
+                    prefix: crate::nat64::Nat64Prefix::WELL_KNOWN,
+                    lifetime: Duration::from_secs(600),
+                },
+                std::time::Instant::now(),
+            );
+            let (off_out, off_map) = default_ep
+                .augment_candidates_with_nat64_for_fingerprint(
+                    &[public_v4, lan_v4],
+                    v6_only,
+                    Duration::from_secs(1),
+                )
+                .await;
+            assert_eq!(off_out, vec![public_v4, lan_v4]);
+            assert!(off_map.is_empty());
+            default_ep.shutdown().await;
+
+            let opted_in_ep = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                    .nat64_synthesis(true)
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .expect("opt-in endpoint");
+            opted_in_ep.nat64_cache().record_ra_option(
+                v6_only,
+                crate::nat64::Pref64RaOption {
+                    prefix: crate::nat64::Nat64Prefix::WELL_KNOWN,
+                    lifetime: Duration::from_secs(600),
+                },
+                std::time::Instant::now(),
+            );
+
+            let (zero_out, zero_map) = opted_in_ep
+                .augment_candidates_with_nat64_for_fingerprint(
+                    &[public_v4],
+                    v6_only,
+                    Duration::ZERO,
+                )
+                .await;
+            assert_eq!(zero_out, vec![public_v4]);
+            assert!(zero_map.is_empty());
+
+            let (on_out, on_map) = opted_in_ep
+                .augment_candidates_with_nat64_for_fingerprint(
+                    &[public_v4, lan_v4],
+                    v6_only,
+                    Duration::from_secs(1),
+                )
+                .await;
+            let expected_v6: SocketAddr = "[64:ff9b::5db8:d822]:5483".parse().unwrap();
+            assert_eq!(on_out, vec![public_v4, lan_v4, expected_v6]);
+            assert_eq!(on_map.get(&expected_v6), Some(&public_v4));
+            assert_eq!(on_map.len(), 1);
+            opted_in_ep.shutdown().await;
         }
     }
 }
