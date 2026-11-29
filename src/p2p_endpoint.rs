@@ -4941,22 +4941,31 @@ impl P2pEndpoint {
         addrs: &[SocketAddr],
         hint_peer_id: Option<PeerId>,
     ) -> Result<PeerConnection, EndpointError> {
-        // Explicit address hints often include multiple viable local-network,
-        // overlay, and global candidates. Truncating to the first few can miss
-        // the only actually reachable path, for example when bridge/ULA addrs
-        // appear before a working Tailscale or secondary LAN address.
-        let mut last_err: Option<EndpointError> = None;
-        for addr in addrs {
-            match self
-                .connect_direct_addr_with_hint(*addr, hint_peer_id)
-                .await
-            {
-                Ok(conn) => return Ok(conn),
-                Err(err) => last_err = Some(err),
-            }
+        // Single candidate without NAT64: fast path avoids race overhead.
+        if addrs.len() <= 1 && !self.config.nat.nat64_synthesis {
+            return if let Some(addr) = addrs.first() {
+                self.connect_direct_addr_with_hint(*addr, hint_peer_id)
+                    .await
+            } else {
+                Err(EndpointError::NoAddress)
+            };
         }
 
-        Err(last_err.unwrap_or(EndpointError::NoAddress))
+        // Multiple candidates (or NAT64 may synthesize extras): use Happy
+        // Eyeballs v2/v3 racing via connect_dual_stack. Give the race the full
+        // establishment budget plus a bounded stagger allowance so a slow
+        // candidate behind leading blackholes still gets the full handshake
+        // budget while total wait stays bounded by one budget (not N budgets).
+        let handshake_timeout = self
+            .config
+            .timeouts
+            .nat_traversal
+            .connection_establishment_timeout;
+        let stagger_allowance =
+            Duration::from_millis((addrs.len().saturating_sub(1) as u64).min(8) * 250);
+        let budget = handshake_timeout.saturating_add(stagger_allowance);
+        self.connect_dual_stack_with_budget(addrs, hint_peer_id, Some(budget))
+            .await
     }
 
     async fn refresh_runtime_known_peer_connections(&self) {
@@ -5105,8 +5114,9 @@ impl P2pEndpoint {
         // race and the direct-stage extension of a dial that cannot punch. A
         // re-dial after a direct pre-pass that used this budget therefore
         // gets the adaptive budget, not a second full budget. It is not an
-        // end-to-end timeout: the pre-pass (one full handshake budget per
-        // candidate) and the other ladder stages keep their own bounds.
+        // end-to-end timeout: the pre-pass (full establishment budget plus a
+        // bounded stagger allowance for multi-candidate Happy Eyeballs races)
+        // and the other ladder stages keep their own bounds.
         let dial_deadline = tokio::time::Instant::now()
             + self
                 .config
@@ -5485,6 +5495,22 @@ impl P2pEndpoint {
         addresses: &[SocketAddr],
         peer_id: Option<PeerId>,
     ) -> Result<PeerConnection, EndpointError> {
+        self.connect_dual_stack_with_budget(addresses, peer_id, None)
+            .await
+    }
+
+    /// Happy Eyeballs v2/v3 racing with an optional explicit budget.
+    ///
+    /// When `stage_budget_override` is `Some`, it replaces the adaptive
+    /// timeout so that multi-candidate pre-passes give every candidate time
+    /// to start and complete a PQC handshake even when leading addresses are
+    /// blackholed.
+    pub(crate) async fn connect_dual_stack_with_budget(
+        &self,
+        addresses: &[SocketAddr],
+        peer_id: Option<PeerId>,
+        stage_budget_override: Option<Duration>,
+    ) -> Result<PeerConnection, EndpointError> {
         if self.shutdown.is_cancelled() {
             return Err(EndpointError::ShuttingDown);
         }
@@ -5507,9 +5533,10 @@ impl P2pEndpoint {
             .iter()
             .filter(|a| a.is_ipv6())
             .count();
-        let stage_budget = direct_strategy
+        let adaptive_budget = direct_strategy
             .ipv4_timeout
             .max(direct_strategy.ipv6_timeout);
+        let stage_budget = stage_budget_override.unwrap_or(adaptive_budget);
 
         info!(
             "Dual-stack Happy Eyeballs connect: {} IPv6, {} IPv4 addresses (PeerId: {:?}, budget: {:?}, rtt_hint: {:?})",
@@ -17697,6 +17724,43 @@ mod tests {
         .expect("endpoint should create");
         assert!(endpoint.relay_service_enabled());
         assert!(endpoint.inner.relay_server_present());
+        endpoint.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_dual_stack_p2p_endpoint_builds_dual_stack_relay_server() {
+        // Probe whether this host supports binding both IPv4 and IPv6 wildcard
+        // sockets; if not, skip gracefully.
+        let dual_available =
+            match crate::transport::UdpTransport::bind_dual_stack_for_endpoint(0).await {
+                Ok((_transport, dual_socket)) => {
+                    let (v4, v6) = dual_socket.local_addrs();
+                    v4.is_some() && v6.is_some()
+                }
+                Err(_) => false,
+            };
+        if !dual_available {
+            eprintln!("skipping dual-stack relay test: host cannot bind dual-stack UDP");
+            return;
+        }
+
+        // Verify that a wildcard IPv6 P2pEndpoint on a dual-stack host passes
+        // both bound families through to MasqueRelayServer::new_dual_stack.
+        let v6_any: SocketAddr = "[::]:0".parse().expect("valid v6 wildcard");
+        let endpoint = P2pEndpoint::new(
+            P2pConfig::builder()
+                .bind_addr(v6_any)
+                .port_mapping_enabled(false)
+                .build()
+                .expect("valid config"),
+        )
+        .await
+        .expect("dual-stack P2pEndpoint should create");
+
+        assert!(
+            endpoint.inner.relay_server_supports_dual_stack(),
+            "dual-stack P2pEndpoint must build a dual-stack MASQUE relay server"
+        );
         endpoint.shutdown().await;
     }
 

@@ -24,6 +24,7 @@ ADRs document significant architectural decisions made in the project. Each reco
 | [ADR-020](ADR-020-hybrid-relay-session-negotiation.md) | Hybrid Relay Session Negotiation and Verified Relay-to-Direct Migration | Accepted | 2026-11-19 |
 | [ADR-021](ADR-021-unified-multiplexed-udp-socket-and-in-connection-migration.md) | Unified MultiplexedUdpSocket, In-Connection Relay-to-Direct Migration, Single-Process Dual-Port, and Staged Multipath/NAT64 Follow-Ons | Accepted | 2026-11-25 |
 | [ADR-022](ADR-022-standby-masque-relay-failover.md) | Standby MASQUE Relay Failover (`PathStandbyRelayV1 = 0x50C7`) | Proposed | 2026-11-29 |
+| [ADR-023](ADR-023-eclipse-resistant-bootstrap-cache.md) | Eclipse-Resistant Bootstrap Cache Hardening | Proposed | 2026-11-29 |
 
 ## ADR Template
 

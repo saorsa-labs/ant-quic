@@ -3065,9 +3065,14 @@ impl NatTraversalEndpoint {
 
     /// Build the MASQUE relay server for this node, or `None` when relay
     /// serving is turned off by `enable_relay_service = false` (ADR-019).
+    ///
+    /// When `extra_bound_addrs` contains addresses from a different IP family
+    /// than `local_addr`, the server is created in dual-stack mode so it can
+    /// bridge IPv4↔IPv6 CONNECT-UDP traffic.
     fn build_relay_server(
         config: &NatTraversalConfig,
         local_addr: SocketAddr,
+        extra_bound_addrs: &[SocketAddr],
     ) -> Option<Arc<MasqueRelayServer>> {
         if !config.enable_relay_service {
             info!(
@@ -3082,20 +3087,39 @@ impl NatTraversalEndpoint {
             forward_mode: config.relay_forward_mode,
             ..MasqueRelayConfig::default()
         };
-        // Use the local address as the public address (will be updated when external address is discovered)
-        let server_arc = Self::create_symmetric_relay_server(local_addr, relay_config);
+
+        let server_arc =
+            Self::create_symmetric_relay_server(local_addr, extra_bound_addrs, relay_config);
+        let dual = server_arc.supports_dual_stack();
         info!(
-            "Created MASQUE relay server on {} (symmetric P2P node)",
-            local_addr
+            "Created MASQUE relay server on {} (symmetric P2P node, dual_stack={})",
+            local_addr, dual,
         );
         Some(server_arc)
     }
 
     fn create_symmetric_relay_server(
         local_addr: SocketAddr,
+        extra_bound_addrs: &[SocketAddr],
         relay_config: MasqueRelayConfig,
     ) -> Arc<MasqueRelayServer> {
-        let server = MasqueRelayServer::new(relay_config, local_addr);
+        let local_is_v4 = local_addr.is_ipv4();
+        let other_family = extra_bound_addrs
+            .iter()
+            .find(|a| a.is_ipv4() != local_is_v4)
+            .copied();
+
+        let server = match other_family {
+            Some(other) => {
+                let (v4, v6) = if local_is_v4 {
+                    (local_addr, other)
+                } else {
+                    (other, local_addr)
+                };
+                MasqueRelayServer::new_dual_stack(relay_config, v4, v6)
+            }
+            None => MasqueRelayServer::new(relay_config, local_addr),
+        };
         let server_arc = Arc::new(server);
         // Sessions expire after MasqueRelayConfig::session_timeout (5 min
         // default) of inactivity. Without this background reaper, expired
@@ -3287,9 +3311,18 @@ impl NatTraversalEndpoint {
             None
         };
 
+        // Combine all bound addresses so the relay server sees both the
+        // config-level dual-stack addresses and the socket-level extras.
+        let all_bound_addrs: Vec<SocketAddr> = config
+            .additional_bind_addrs
+            .iter()
+            .chain(extra_bound_addrs.iter())
+            .copied()
+            .collect();
+
         // Create the MASQUE relay server unless relay serving is turned off
         // (ADR-019). Using relays and coordination do not depend on it.
-        let relay_server = Self::build_relay_server(&config, local_addr);
+        let relay_server = Self::build_relay_server(&config, local_addr, &all_bound_addrs);
 
         // Clone the callback for background tasks before moving into endpoint
         let event_callback_for_poll = event_callback.clone();
@@ -3890,9 +3923,18 @@ impl NatTraversalEndpoint {
             None
         };
 
+        // Combine all bound addresses so the relay server sees both the
+        // config-level dual-stack addresses and the socket-level extras.
+        let all_bound_addrs: Vec<SocketAddr> = config
+            .additional_bind_addrs
+            .iter()
+            .chain(extra_bound_addrs.iter())
+            .copied()
+            .collect();
+
         // Create the MASQUE relay server unless relay serving is turned off
         // (ADR-019). Using relays and coordination do not depend on it.
-        let relay_server = Self::build_relay_server(&config, local_addr);
+        let relay_server = Self::build_relay_server(&config, local_addr, &all_bound_addrs);
 
         // Clone the callback for background tasks before moving into endpoint
         let event_callback_for_poll = event_callback.clone();
@@ -4559,6 +4601,15 @@ impl NatTraversalEndpoint {
     /// `false` when relay serving is turned off (ADR-019).
     pub(crate) fn relay_server_present(&self) -> bool {
         self.relay_server.is_some()
+    }
+
+    /// Whether the endpoint's MASQUE relay server was configured for
+    /// dual-stack (IPv4 + IPv6) bridging.
+    #[cfg(test)]
+    pub(crate) fn relay_server_supports_dual_stack(&self) -> bool {
+        self.relay_server
+            .as_ref()
+            .is_some_and(|server| server.supports_dual_stack())
     }
 
     /// #374: count of stateless QUIC Retry packets this endpoint's accept
@@ -15568,6 +15619,7 @@ mod tests {
         };
         let server = NatTraversalEndpoint::create_symmetric_relay_server(
             "127.0.0.1:0".parse().expect("valid addr"),
+            &[],
             relay_config,
         );
         let request = ConnectUdpRequest::bind_any();
@@ -15586,6 +15638,45 @@ mod tests {
             0,
             "production relay-server creation helper must wire the expiry reaper"
         );
+    }
+
+    #[tokio::test]
+    async fn create_symmetric_relay_server_dual_stack_from_extra_addrs() {
+        let relay_config = MasqueRelayConfig::default();
+        let v4: SocketAddr = "127.0.0.1:9000".parse().expect("valid");
+        let v6: SocketAddr = "[::1]:9000".parse().expect("valid");
+
+        let server =
+            NatTraversalEndpoint::create_symmetric_relay_server(v4, &[v6], relay_config.clone());
+        assert!(
+            server.supports_dual_stack(),
+            "extra IPv6 addr should produce dual-stack relay"
+        );
+
+        let server_single =
+            NatTraversalEndpoint::create_symmetric_relay_server(v4, &[], relay_config.clone());
+        assert!(
+            !server_single.supports_dual_stack(),
+            "no extra addrs should produce single-stack relay"
+        );
+
+        let server_same =
+            NatTraversalEndpoint::create_symmetric_relay_server(v4, &[v4], relay_config);
+        assert!(
+            !server_same.supports_dual_stack(),
+            "same-family extra addr should not enable dual-stack"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_symmetric_relay_server_dual_stack_can_bridge() {
+        let relay_config = MasqueRelayConfig::default();
+        let v4: SocketAddr = "127.0.0.1:9000".parse().expect("valid");
+        let v6: SocketAddr = "[::1]:9000".parse().expect("valid");
+
+        let server = NatTraversalEndpoint::create_symmetric_relay_server(v4, &[v6], relay_config);
+        assert!(server.can_bridge(v4, v6).await);
+        assert!(server.can_bridge(v6, v4).await);
     }
 
     #[test]

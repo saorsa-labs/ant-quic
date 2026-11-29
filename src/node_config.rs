@@ -146,6 +146,24 @@ pub struct NodeConfig {
     /// `cache_dir`, or `persist(false)` for an in-memory-only cache.
     /// Access the resulting shared cache via [`crate::Node::bootstrap_cache`].
     pub bootstrap_cache: Option<BootstrapCacheConfig>,
+
+    /// MASQUE relay data-plane forwarding mode (ADR-016).
+    /// When `None`, the ant-quic default applies (`Stream`).
+    pub relay_forward_mode: Option<crate::masque::RelayForwardMode>,
+
+    /// Enable relay-to-direct automatic migration (ADR-021 Phase 4A-3).
+    /// When `None`, the ant-quic default applies (`false`).
+    pub auto_migrate: Option<bool>,
+
+    /// Retain a validated standby relay path after migrating to direct
+    /// (ADR-021 Phase 4B, `PathStandbyRelayV1 = 0x50C7`).
+    /// When `None`, the ant-quic default applies (`false`).
+    pub standby_relay_failover: Option<bool>,
+
+    /// Enable RFC 6052 / RFC 7050 / RFC 8781 PREF64/NAT64 IPv4-to-IPv6
+    /// synthesis on IPv6-only networks (ADR-021 Phase 4C).
+    /// When `None`, the ant-quic default applies (`false`).
+    pub nat64_synthesis: Option<bool>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -155,6 +173,10 @@ impl std::fmt::Debug for NodeConfig {
             .field("known_peers", &self.known_peers)
             .field("keypair", &self.keypair.as_ref().map(|_| "[REDACTED]"))
             .field("transport_providers", &self.transport_providers.len())
+            .field("relay_forward_mode", &self.relay_forward_mode)
+            .field("auto_migrate", &self.auto_migrate)
+            .field("standby_relay_failover", &self.standby_relay_failover)
+            .field("nat64_synthesis", &self.nat64_synthesis)
             .finish()
     }
 }
@@ -210,6 +232,10 @@ pub struct NodeConfigBuilder {
     mdns_enabled: Option<bool>,
     mdns_namespace: Option<String>,
     bootstrap_cache: Option<BootstrapCacheConfig>,
+    relay_forward_mode: Option<crate::masque::RelayForwardMode>,
+    auto_migrate: Option<bool>,
+    standby_relay_failover: Option<bool>,
+    nat64_synthesis: Option<bool>,
 }
 
 impl NodeConfigBuilder {
@@ -446,6 +472,30 @@ impl NodeConfigBuilder {
         self
     }
 
+    /// Set the MASQUE relay data-plane forwarding mode (ADR-016).
+    pub fn relay_forward_mode(mut self, mode: crate::masque::RelayForwardMode) -> Self {
+        self.relay_forward_mode = Some(mode);
+        self
+    }
+
+    /// Enable or disable relay-to-direct automatic migration (ADR-021 Phase 4A-3).
+    pub fn auto_migrate(mut self, enabled: bool) -> Self {
+        self.auto_migrate = Some(enabled);
+        self
+    }
+
+    /// Enable or disable standby relay failover (ADR-021 Phase 4B).
+    pub fn standby_relay_failover(mut self, enabled: bool) -> Self {
+        self.standby_relay_failover = Some(enabled);
+        self
+    }
+
+    /// Enable or disable PREF64/NAT64 synthesis (ADR-021 Phase 4C).
+    pub fn nat64_synthesis(mut self, enabled: bool) -> Self {
+        self.nat64_synthesis = Some(enabled);
+        self
+    }
+
     /// Build the configuration
     pub fn build(self) -> NodeConfig {
         NodeConfig {
@@ -461,6 +511,10 @@ impl NodeConfigBuilder {
             mdns_enabled: self.mdns_enabled,
             mdns_namespace: self.mdns_namespace,
             bootstrap_cache: self.bootstrap_cache,
+            relay_forward_mode: self.relay_forward_mode,
+            auto_migrate: self.auto_migrate,
+            standby_relay_failover: self.standby_relay_failover,
+            nat64_synthesis: self.nat64_synthesis,
         }
     }
 }

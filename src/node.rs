@@ -195,6 +195,19 @@ fn node_config_to_p2p_config(config: NodeConfig) -> Result<P2pConfig, NodeError>
         p2p_config.bootstrap_cache = cache_config;
     }
 
+    if let Some(mode) = config.relay_forward_mode {
+        p2p_config.nat.relay_forward_mode = mode;
+    }
+    if let Some(enabled) = config.auto_migrate {
+        p2p_config.migration.auto_migrate = enabled;
+    }
+    if let Some(enabled) = config.standby_relay_failover {
+        p2p_config.nat.standby_relay_failover = enabled;
+    }
+    if let Some(enabled) = config.nat64_synthesis {
+        p2p_config.nat.nat64_synthesis = enabled;
+    }
+
     Ok(p2p_config)
 }
 
@@ -1382,6 +1395,36 @@ mod tests {
         let mdns = p2p_config.discovery.mdns.expect("mDNS config should exist");
         assert!(mdns.enabled);
         assert_eq!(mdns.namespace, None);
+    }
+
+    #[test]
+    fn test_wave34_knobs_none_preserves_defaults() {
+        let p2p = node_config_to_p2p_config(NodeConfig::default()).unwrap();
+        assert!(matches!(
+            p2p.nat.relay_forward_mode,
+            crate::masque::RelayForwardMode::Stream
+        ));
+        assert!(!p2p.migration.auto_migrate);
+        assert!(!p2p.nat.standby_relay_failover);
+        assert!(!p2p.nat.nat64_synthesis);
+    }
+
+    #[test]
+    fn test_wave34_knobs_propagate_to_p2p_config() {
+        let config = NodeConfig::builder()
+            .relay_forward_mode(crate::masque::RelayForwardMode::Hybrid)
+            .auto_migrate(true)
+            .standby_relay_failover(true)
+            .nat64_synthesis(true)
+            .build();
+        let p2p = node_config_to_p2p_config(config).unwrap();
+        assert!(matches!(
+            p2p.nat.relay_forward_mode,
+            crate::masque::RelayForwardMode::Hybrid
+        ));
+        assert!(p2p.migration.auto_migrate);
+        assert!(p2p.nat.standby_relay_failover);
+        assert!(p2p.nat.nat64_synthesis);
     }
 
     #[tokio::test]
