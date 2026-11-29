@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-11-28
+
+### Fixed
+
+- **Loopback sockets no longer open wildcard `[::]:0` GSO/GRO probe sockets.**
+  `PhysicalBindSlot::from_tokio` and the MASQUE hybrid relay forwarding loop now skip `quinn_udp::UdpSocketState::new` when bound to a loopback address (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`). On Linux, Android, and Windows, `quinn-udp` probes `UDP_SEGMENT`/`UDP_GRO` by binding ephemeral `[::]:0` sockets, which violated strict loopback socket boundaries (e.g., seccomp loopback isolation in downstream tests). Loopback slots use the plain Tokio `AsyncUdpSocket` wrapper (disabling GSO, GRO, ECN, `dst_ip`/PKTINFO, and MTU discovery on that slot; note that in a mixed-slot `MultiplexedUdpSocket`, adding a loopback slot also disables MTU discovery and GSO endpoint-wide). Wildcard (`[::]`) and non-loopback binds continue to use `quinn_udp::UdpSocketState` with full GSO/GRO/ECN/PKTINFO/MTU discovery support.
+
 ## [0.31.0] - 2026-11-28
 
 ### Added

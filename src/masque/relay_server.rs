@@ -1425,9 +1425,19 @@ impl MasqueRelayServer {
             }
         };
 
-        let udp_state = quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(&*socket))
-            .ok()
-            .map(Arc::new);
+        // Skip `quinn_udp::UdpSocketState::new` on loopback-bound relay sockets:
+        // on Linux/Android/Windows `quinn-udp` binds ephemeral `[::]:0` sockets
+        // to probe GSO/GRO, violating strict loopback socket boundaries.
+        let udp_state = if socket
+            .local_addr()
+            .is_ok_and(|addr| crate::high_level::runtime::multiplexed::is_loopback_ip(addr.ip()))
+        {
+            None
+        } else {
+            quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(&*socket))
+                .ok()
+                .map(Arc::new)
+        };
 
         tracing::info!(
             session_id,

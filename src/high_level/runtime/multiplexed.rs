@@ -184,11 +184,18 @@ impl PhysicalBindSlot {
     /// Wrap an already-bound `tokio::net::UdpSocket` as a single-family
     /// physical slot without round-tripping through `into_std()` / `from_std()`.
     ///
-    /// Uses `quinn_udp::UdpSocketState` for GSO/GRO/ECN when supported, and
-    /// gracefully falls back to a plain Tokio [`AsyncUdpSocket`] wrapper if
-    /// `UdpSocketState::new` returns an OS error (for example on Windows sockets
-    /// with `IPV6_V6ONLY=0` where `quinn-udp`'s `IPPROTO_IP` socket options
-    /// fail with `WSAEINVAL`).
+    /// Uses `quinn_udp::UdpSocketState` for GSO/GRO/ECN/PKTINFO/MTU discovery
+    /// on non-loopback sockets, and falls back to a plain Tokio
+    /// [`AsyncUdpSocket`] wrapper when bound to a loopback address (`127.0.0.0/8`,
+    /// `::1`, or `::ffff:127.0.0.0/104`) or when `UdpSocketState::new` returns
+    /// an OS error (for example on Windows sockets with `IPV6_V6ONLY=0` where
+    /// `quinn-udp`'s `IPPROTO_IP` socket options fail with `WSAEINVAL`).
+    ///
+    /// Note: on a fallback slot GSO, GRO, ECN, `dst_ip`/PKTINFO, and MTU
+    /// discovery are disabled; in a mixed-slot `MultiplexedUdpSocket`, adding a
+    /// loopback slot also disables MTU discovery and GSO endpoint-wide because
+    /// `may_fragment` and `max_transmit_segments` aggregate across all physical
+    /// slots.
     pub fn from_tokio(slot_id: SocketSlotId, socket: tokio::net::UdpSocket) -> io::Result<Self> {
         if !slot_id.is_physical() {
             return Err(io::Error::new(
@@ -197,6 +204,13 @@ impl PhysicalBindSlot {
             ));
         }
         let addr = socket.local_addr()?;
+        // Never call `quinn_udp::UdpSocketState::new` on a loopback-only
+        // socket: on Linux, Android, and Windows `quinn-udp` probes GSO/GRO
+        // support by binding ephemeral `[::]:0` sockets, violating strict
+        // loopback-only socket boundaries (such as seccomp loopback isolation).
+        if is_loopback_ip(addr.ip()) {
+            return Self::from_abstract(slot_id, super::tokio::wrap_tokio_udp_socket(socket));
+        }
         match UdpSocketState::new(UdpSockRef::from(&socket)) {
             Ok(state) => {
                 let sock = Arc::new(socket);
@@ -1938,4 +1952,131 @@ impl UdpSender for MultiplexedUdpSender {
 
 fn to_mapped_v6(v4: SocketAddrV4) -> SocketAddrV6 {
     SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)
+}
+
+/// Returns true if `ip` is an IPv4 loopback (`127.0.0.0/8`), IPv6 loopback
+/// (`::1`), or IPv4-mapped IPv6 loopback (`::ffff:127.0.0.0/104`) address.
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use std::io::IoSliceMut;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::task::Poll;
+
+    #[test]
+    fn is_loopback_ip_covers_v4_v6_and_v4_mapped() {
+        assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::new(127, 42, 0, 1))));
+        assert!(is_loopback_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_loopback_ip(IpAddr::V6(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+        )));
+        assert!(is_loopback_ip(IpAddr::V6(
+            Ipv4Addr::new(127, 0, 1, 1).to_ipv6_mapped()
+        )));
+
+        assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(!is_loopback_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(!is_loopback_ip(IpAddr::V6(
+            Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()
+        )));
+    }
+
+    #[tokio::test]
+    async fn loopback_bind_slot_skips_quinn_udp_wildcard_probe() {
+        let sock_v4 = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind v4 loopback");
+        let expected_v4 = sock_v4.local_addr().expect("v4 local_addr");
+        let slot_v4 =
+            PhysicalBindSlot::from_tokio(SocketSlotId::PRIMARY, sock_v4).expect("v4 loopback slot");
+        assert!(slot_v4.v4_state.is_none());
+        assert!(slot_v4.v6_state.is_none());
+        assert!(slot_v4.abstract_socket.is_some());
+        assert_eq!(slot_v4.local_addr_v4(), Some(expected_v4));
+        assert_eq!(slot_v4.local_addr_v6(), None);
+
+        if let Ok(sock_v6) = tokio::net::UdpSocket::bind("[::1]:0").await {
+            let expected_v6 = sock_v6.local_addr().expect("v6 local_addr");
+            let slot_v6 = PhysicalBindSlot::from_tokio(SocketSlotId::PRIMARY, sock_v6)
+                .expect("v6 loopback slot");
+            assert!(slot_v6.v4_state.is_none());
+            assert!(slot_v6.v6_state.is_none());
+            assert!(slot_v6.abstract_socket.is_some());
+            assert_eq!(slot_v6.local_addr_v4(), None);
+            assert_eq!(slot_v6.local_addr_v6(), Some(expected_v6));
+        }
+    }
+
+    async fn assert_loopback_round_trip(bind_addr: &str) {
+        let sock_a = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .expect("bind sock_a");
+        let addr_a = sock_a.local_addr().expect("addr_a");
+        let sock_b = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .expect("bind sock_b");
+        let addr_b = sock_b.local_addr().expect("addr_b");
+
+        let mux_a = MultiplexedUdpSocket::new(vec![
+            PhysicalBindSlot::from_tokio(SocketSlotId::PRIMARY, sock_a).expect("slot a"),
+        ])
+        .expect("mux_a");
+        let mux_b = MultiplexedUdpSocket::new(vec![
+            PhysicalBindSlot::from_tokio(SocketSlotId::PRIMARY, sock_b).expect("slot b"),
+        ])
+        .expect("mux_b");
+
+        let mut sender = mux_a.create_sender();
+        let payload = b"ant-quic-loopback-round-trip";
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        poll_fn(|cx| sender.as_mut().poll_send(&transmit, cx))
+            .await
+            .expect("send loopback datagram");
+
+        let mut recv_buf = [0u8; 128];
+        let mut meta = [RecvMeta::default()];
+        let count = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            poll_fn(|cx| {
+                let mut bufs = [IoSliceMut::new(&mut recv_buf)];
+                match mux_b.poll_recv(cx, &mut bufs, &mut meta) {
+                    Poll::Ready(res) => Poll::Ready(res),
+                    Poll::Pending => Poll::Pending,
+                }
+            }),
+        )
+        .await
+        .expect("recv timed out")
+        .expect("recv loopback datagram");
+
+        assert_eq!(count, 1);
+        assert_eq!(&recv_buf[..meta[0].len], payload);
+        assert_eq!(meta[0].addr, addr_a);
+    }
+
+    #[tokio::test]
+    async fn loopback_multiplexed_socket_round_trips_v4_and_v6() {
+        assert_loopback_round_trip("127.0.0.1:0").await;
+        if tokio::net::UdpSocket::bind("[::1]:0").await.is_ok() {
+            assert_loopback_round_trip("[::1]:0").await;
+        }
+    }
 }
