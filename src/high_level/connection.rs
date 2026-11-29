@@ -752,6 +752,19 @@ impl Connection {
             .standby_relay_remote()
     }
 
+    /// Evict the retained standby relay path if it matches `remote` (called
+    /// when `MultiplexedUdpSocket` evicts a standby virtual route under ADR-014
+    /// cap pressure so the connection retires its CID and never fails over to
+    /// an evicted route).
+    pub fn evict_standby_relay_route(&self, remote: SocketAddr) -> bool {
+        let mut state = self.0.state.lock("evict_standby_relay_route");
+        let evicted = state.inner.evict_standby_relay_route(remote);
+        if evicted {
+            state.wake();
+        }
+        evicted
+    }
+
     /// Number of currently unleased spare remote CIDs available for speculative
     /// direct-candidate probing (ADR-021 §3).
     pub fn spare_remote_cid_count(&self) -> usize {

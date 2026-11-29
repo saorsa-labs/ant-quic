@@ -8984,6 +8984,7 @@ impl P2pEndpoint {
         let mut migrations = connection.subscribe_path_migrations();
         let mut drains = connection.subscribe_virtual_route_drains();
         let mut standby_updates = connection.subscribe_virtual_route_standby();
+        let mut standby_evictions = endpoint.inner.subscribe_standby_route_evictions();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -9011,6 +9012,24 @@ impl P2pEndpoint {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    evicted = async {
+                        match standby_evictions.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match evicted {
+                        Ok(remote) => {
+                            let _ = connection.evict_standby_relay_route(remote);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(current) = connection.standby_relay_remote() {
+                                let _ = connection.evict_standby_relay_route(current);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            standby_evictions = None;
+                        }
                     }
                 }
             }

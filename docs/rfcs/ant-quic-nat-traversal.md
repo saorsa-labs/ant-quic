@@ -98,6 +98,7 @@ with `TRANSPORT_PARAMETER_ERROR`.
 | `ack_receive_v2` | `0x50C2` | Empty (`len == 0`) | `!(cached && !current)` | Internal |
 | `datagram_mux_v1` | `0x50C4` | Empty (`len == 0`) | Exact match (`cached == current`) | ADR-020 |
 | `in_connection_migration_v1` | `0x50C6` | Empty (`len == 0`) | `cached && !current` MUST fail closed (`PROTOCOL_VIOLATION`) | ADR-021 |
+| `path_standby_relay_v1` | `0x50C7` | Empty (`len == 0`) | `cached && !current` MUST fail closed (`PROTOCOL_VIOLATION`) | ADR-021 Phase 4B |
 
 ### 3.1 `nat_traversal` (`0x3d7e9f0bca12fea6`)
 
@@ -143,6 +144,22 @@ with `TRANSPORT_PARAMETER_ERROR`.
 - On 0-RTT resumption (RFC 9000 §7.4.1 / ADR-021), `cached.in_connection_migration_v1 && !current.in_connection_migration_v1`
   MUST fail closed with `TransportError::PROTOCOL_VIOLATION`, whereas enabling
   `0x50C6` across an upgrade (`!cached && current`) MUST preserve 0-RTT cleanly.
+
+### 3.6 `path_standby_relay_v1` (`0x50C7`)
+
+- Zero-length parameter (`len == 0`; non-empty or duplicate MUST be rejected as
+  malformed). Strictly opt-in (`TransportConfig::standby_relay_ttl(Some(ttl))` /
+  `P2pConfigBuilder::standby_relay_failover(true)`; default `false`).
+- Effective ONLY when mutually negotiated alongside `in_connection_migration_v1 (0x50C6)`
+  and active migration is permitted.
+- On 0-RTT resumption, `cached.path_standby_relay_v1 && !current.path_standby_relay_v1`
+  MUST fail closed with `TransportError::PROTOCOL_VIOLATION`, whereas enabling
+  `0x50C7` across an upgrade (`!cached && current`) preserves 0-RTT cleanly.
+- Each endpoint enforces its own local maximum standby retention TTL (default `120 s`,
+  un-negotiated) and local ADR-014 standby virtual-route cap
+  (`MAX_STANDBY_VIRTUAL_ROUTES = MAX_VIRTUAL_ROUTES / 4`). Because peers may hold
+  shorter TTLs or evict standby routes locally, failover MUST remain gated on
+  confirmed keepalive liveness (Section 8.1).
 
 ---
 
@@ -414,6 +431,55 @@ not advertised `disable_active_migration (0x0c)` (ADR-021):
    single-arbiter retirement. *(Active at Phase 4A-2: unified `MultiplexedUdpSocket`,
    validated `(remote_addr, local_slot)` path identity, slot-mismatch anti-hijack,
    synthetic ULA isolation, and dynamic per-path `virtual_path_mtu`.)*
+
+### 8.1 Standby MASQUE Relay Failover (`PathStandbyRelayV1 = 0x50C7`)
+
+When both peers negotiate `PathStandbyRelayV1 (0x50C7)` alongside
+`InConnectionMigrationV1 (0x50C6)` and configure a non-zero local
+`standby_relay_ttl`:
+
+1. **Standby retention after direct promotion:** Once the post-migration
+   `3 * max(pto, prev_pto)` grace window completes with a 1-RTT ACK on the
+   promoted direct path, a previously validated virtual MASQUE relay path MAY be
+   retained in standby up to the local `standby_relay_ttl` ceiling rather than
+   immediately emitting `VirtualRouteDrained`. The client keeps the standby
+   path's leased peer CID; the server retires its old client CID immediately and
+   retains only the validated virtual `PathData` (including `virtual_mtu_hint`).
+2. **Low-frequency keepalive & liveness gating:** The client sends periodic
+   1,200-byte `PATH_CHALLENGE` keepalives on the standby virtual path using the
+   standby CID (`min(standby_keepalive_interval, ttl / 2)`). The server answers
+   with `PATH_RESPONSE` without migrating `self.path`. On the client, off-path
+   packets arriving on the standby virtual route remain subject to Section 8's
+   post-AEAD pre-dedup probing-only gate and MUST NOT seed inbound direct probes.
+   After `MAX_MISSED_STANDBY_KEEPALIVES` (`2`) unanswered keepalives, the client
+   evicts the standby path, retires its CID, and emits `VirtualRouteDrained`.
+3. **CID rotation reconciliation (RFC 9000 §5.1.2):** When a peer `NEW_CONNECTION_ID`
+   frame advances `retire_prior_to` past the standby path's leased CID sequence,
+   the client MUST NOT transmit further keepalives on the retired CID; it MUST
+   either lease a fresh spare CID or evict the standby path immediately without
+   emitting a duplicate `RETIRE_CONNECTION_ID`.
+4. **Zero-handshake failover & server 0-RTT promotion:** When consecutive Data-space
+   PTOs on an active direct path reach `standby_failover_pto_threshold` (default `3`),
+   the client fails over in place to the standby relay path ONLY when:
+   (a) the standby CID is still leased and valid, (b) `now < expires_at`,
+   (c) no keepalive challenge is unanswered (`pending_challenge.is_none()` and
+   `missed_keepalives == 0`), and (d) the standby path was verified within
+   `max(2 * keepalive_interval, 5 s)`. On failover, the client restores the
+   standby path and CID, refreshes `virtual_mtu_hint`, clamps datagrams, resets
+   `pto_count`, sends an immediate 1-RTT probe, and retires the abandoned direct
+   CID. When the server receives an AEAD-valid, highest-numbered non-probing
+   1-RTT packet on its retained, unexpired synthetic virtual standby route, it
+   promotes that route back to `self.path` immediately without an extra
+   `PATH_CHALLENGE` round-trip (synthetic routes are process-internal and
+   unspoofable from physical sockets).
+5. **Local ADR-014 standby quota & eviction propagation:** `MultiplexedUdpSocket`
+   caps standby virtual routes at `MAX_STANDBY_VIRTUAL_ROUTES = MAX_VIRTUAL_ROUTES / 4`
+   (`1024`), evicts oldest idle standby routes before refusing active relayed
+   clients at `MAX_VIRTUAL_ROUTES`, and broadcasts evictions so owning
+   connections immediately evict their `StandbyRelayPath` and retire its CID.
+   *(Note: ADR-014 standby quota enforcement is local to each endpoint; VPS
+   relays bound idle sessions via existing relay idle/TTL limits and client
+   `standby_relay_ttl` ceilings.)*
 
 ---
 

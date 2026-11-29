@@ -35,7 +35,8 @@ They are pinned by tests in `src/transport_parameters.rs`,
 `tests/nat_traversal_frame_tests.rs` and `tests/frame_encoding_tests.rs`.
 - Transport params: `0x3d7e9f0bca12fea6` (NAT traversal), `0x3d7e9f0bca12fea8`
   (RFC-format frames), `0x9f81a176` (address discovery), `0x50C4`
-  (`DatagramMuxV1`), `0x50C6` (`InConnectionMigrationV1`)
+  (`DatagramMuxV1`), `0x50C6` (`InConnectionMigrationV1`), `0x50C7`
+  (`PathStandbyRelayV1`)
 - Frames: `ADD_ADDRESS` 0x3d7e90/91, `PUNCH_ME_NOW` 0x3d7e92/93,
   `REMOVE_ADDRESS` 0x3d7e94, `OBSERVED_ADDRESS` 0x9f81a6/a7 (IPv4/IPv6 pairs)
 

@@ -337,6 +337,10 @@ pub struct Connection {
     standby_relay_path: Option<StandbyRelayPath>,
 }
 
+/// Consecutive unanswered standby keepalive challenges before evicting the
+/// standby relay path (ADR-021 Phase 4B).
+const MAX_MISSED_STANDBY_KEEPALIVES: u8 = 2;
+
 /// Validated virtual MASQUE relay path retained in standby after a successful
 /// relay-to-direct migration (ADR-021 Phase 4B).
 struct StandbyRelayPath {
@@ -348,8 +352,14 @@ struct StandbyRelayPath {
     reset_token: Option<ResetToken>,
     /// Validated virtual relay `PathData` (preserving `virtual_mtu_hint` / `virtual_mtu_applied`).
     path: PathData,
-    /// Absolute idle eviction deadline (ADR-014 relay resource governance).
+    /// Maximum retention deadline after which the standby route is always evicted
+    /// (ADR-014 relay resource governance).
     expires_at: Instant,
+    /// Most recent instant at which reachability of this standby path was proven
+    /// (initial validated migration or verified `PATH_RESPONSE`).
+    last_verified_at: Instant,
+    /// Consecutive keepalive ticks sent without receiving a matching `PATH_RESPONSE`.
+    missed_keepalives: u8,
     /// Next scheduled low-frequency `PATH_CHALLENGE` keepalive instant (client only).
     next_keepalive_at: Option<Instant>,
     /// Active keepalive `PATH_CHALLENGE` token awaiting `PATH_RESPONSE`.
@@ -2054,6 +2064,44 @@ impl Connection {
         self.timers.set(Timer::StandbyRelay, next);
     }
 
+    fn standby_keepalive_interval(&self, ttl: Duration) -> Duration {
+        self.config
+            .standby_keepalive_interval
+            .min(ttl / 2)
+            .max(Duration::from_secs(1))
+    }
+
+    fn reconcile_standby_cid_after_new_cid(&mut self) {
+        if let Some(seq) = self.standby_relay_path.as_ref().and_then(|s| s.cid_seq) {
+            if !self.rem_cids.is_leased_valid(seq) {
+                if let Some((new_seq, new_cid, new_token)) = self.rem_cids.lease_spare() {
+                    if let Some(ref mut standby) = self.standby_relay_path {
+                        standby.cid = Some(new_cid);
+                        standby.cid_seq = Some(new_seq);
+                        standby.reset_token = new_token;
+                    }
+                } else {
+                    self.evict_standby_relay_path(false);
+                }
+            }
+        }
+    }
+
+    /// Evict the retained standby relay path if it matches `remote` (used when
+    /// `MultiplexedUdpSocket` evicts a standby virtual route under ADR-014 cap
+    /// pressure so the connection never fails over onto a removed route).
+    pub fn evict_standby_relay_route(&mut self, remote: SocketAddr) -> bool {
+        if self
+            .standby_relay_path
+            .as_ref()
+            .is_some_and(|s| s.path.remote == remote)
+        {
+            self.evict_standby_relay_path(true);
+            return true;
+        }
+        false
+    }
+
     fn activate_standby_relay_failover(&mut self, now: Instant) -> bool {
         if !matches!(self.state, State::Established)
             || self.in_connection_migration.is_some()
@@ -2062,10 +2110,20 @@ impl Connection {
         {
             return false;
         }
-        let eligible = self
-            .standby_relay_path
-            .as_ref()
-            .is_some_and(|s| s.cid.is_some() && now < s.expires_at);
+        let max_liveness_age = self
+            .config
+            .standby_relay_ttl
+            .map(|ttl| (self.standby_keepalive_interval(ttl) * 2).max(Duration::from_secs(5)))
+            .unwrap_or(Duration::from_secs(5));
+        let eligible = self.standby_relay_path.as_ref().is_some_and(|s| {
+            s.cid.is_some()
+                && s.cid_seq
+                    .is_some_and(|seq| self.rem_cids.is_leased_valid(seq))
+                && now < s.expires_at
+                && s.pending_challenge.is_none()
+                && s.missed_keepalives == 0
+                && instant_saturating_sub(now, s.last_verified_at) <= max_liveness_age
+        });
         if !eligible {
             return false;
         }
@@ -2083,6 +2141,9 @@ impl Connection {
         self.path.restart_in_flight();
         self.path.challenge = None;
         self.path.challenge_pending = false;
+        let peer_max_udp =
+            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
+        self.path.refresh_virtual_mtu(Some(peer_max_udp));
 
         if let (Some(cid_seq), Some(cid)) = (standby.cid_seq, standby.cid) {
             if let Some(abandoned_seq) =
@@ -2128,6 +2189,7 @@ impl Connection {
     }
 
     fn promote_server_standby_relay_path(&mut self, now: Instant) {
+        self.finalize_in_connection_migration_before_overwrite();
         let Some(mut standby) = self.standby_relay_path.take() else {
             return;
         };
@@ -2140,6 +2202,9 @@ impl Connection {
         standby.path.validated = true;
         standby.path.challenge = None;
         standby.path.challenge_pending = false;
+        let peer_max_udp =
+            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
+        standby.path.refresh_virtual_mtu(Some(peer_max_udp));
         self.path = standby.path;
         self.prev_path = None;
         self.timers.stop(Timer::PathValidation);
@@ -2514,13 +2579,16 @@ impl Connection {
             return None;
         }
         let (destination, local_slot, rem_cid, token) = {
-            let standby = self.standby_relay_path.as_mut()?;
+            let standby = self.standby_relay_path.as_ref()?;
             if !standby.challenge_transmit_pending || now >= standby.expires_at {
                 return None;
             }
             let cid = standby.cid?;
+            let seq = standby.cid_seq?;
+            if !self.rem_cids.is_leased_valid(seq) {
+                return None;
+            }
             let token = standby.pending_challenge?;
-            standby.challenge_transmit_pending = false;
             (standby.path.remote, standby.path.local_slot, cid, token)
         };
 
@@ -2537,6 +2605,9 @@ impl Connection {
             false,
             self,
         )?;
+        if let Some(ref mut standby) = self.standby_relay_path {
+            standby.challenge_transmit_pending = false;
+        }
         trace!(
             %destination,
             ?local_slot,
@@ -2902,6 +2973,8 @@ impl Connection {
                                     reset_token,
                                     path: prev_path,
                                     expires_at,
+                                    last_verified_at: now,
+                                    missed_keepalives: 0,
                                     next_keepalive_at,
                                     pending_challenge: None,
                                     challenge_transmit_pending: false,
@@ -3023,24 +3096,33 @@ impl Connection {
                     if expired {
                         self.evict_standby_relay_path(true);
                     } else if let Some(ttl) = self.config.standby_relay_ttl {
-                        let keepalive_interval = self
-                            .config
-                            .standby_keepalive_interval
-                            .min(ttl / 2)
-                            .max(Duration::from_secs(1));
+                        let keepalive_interval = self.standby_keepalive_interval(ttl);
+                        let mut evict_dead = false;
                         let token: u64 = self.rng.r#gen();
                         if let Some(ref mut standby) = self.standby_relay_path {
                             if standby.cid.is_some()
                                 && standby.next_keepalive_at.is_some_and(|t| now >= t)
                             {
-                                standby.pending_challenge = Some(token);
-                                standby.challenge_transmit_pending = true;
-                                let next_ka = now + keepalive_interval;
-                                standby.next_keepalive_at =
-                                    (next_ka < standby.expires_at).then_some(next_ka);
+                                if standby.pending_challenge.is_some() {
+                                    standby.missed_keepalives =
+                                        standby.missed_keepalives.saturating_add(1);
+                                }
+                                if standby.missed_keepalives >= MAX_MISSED_STANDBY_KEEPALIVES {
+                                    evict_dead = true;
+                                } else {
+                                    standby.pending_challenge = Some(token);
+                                    standby.challenge_transmit_pending = true;
+                                    let next_ka = now + keepalive_interval;
+                                    standby.next_keepalive_at =
+                                        (next_ka < standby.expires_at).then_some(next_ka);
+                                }
                             }
                         }
-                        self.arm_standby_relay_timer();
+                        if evict_dead {
+                            self.evict_standby_relay_path(true);
+                        } else {
+                            self.arm_standby_relay_timer();
+                        }
                     } else {
                         self.evict_standby_relay_path(true);
                     }
@@ -4887,7 +4969,13 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(token) => {
-                    if is_off_path && self.side.is_client() && !matches_prev_path {
+                    let matches_standby_path =
+                        self.standby_relay_path_matches(now, remote, local_slot);
+                    if is_off_path
+                        && self.side.is_client()
+                        && !matches_prev_path
+                        && !matches_standby_path
+                    {
                         let known_outbound_probe = self.probing_paths.iter().any(|p| {
                             !p.inbound_seeded
                                 && p.remote == remote
@@ -4952,6 +5040,8 @@ impl Connection {
                         if let Some(ref mut standby) = self.standby_relay_path {
                             standby.pending_challenge = None;
                             standby.challenge_transmit_pending = false;
+                            standby.last_verified_at = now;
+                            standby.missed_keepalives = 0;
                             trace!(
                                 remote = %standby.path.remote,
                                 local_slot = ?standby.path.local_slot,
@@ -5159,6 +5249,7 @@ impl Connection {
                         self.probing_paths
                             .retain(|p| rem_cids.is_leased_valid(p.rem_cid_seq));
                     }
+                    self.reconcile_standby_cid_after_new_cid();
 
                     if self.side.is_server() && self.rem_cids.active_seq() == 0 {
                         // We're a server still using the initial remote CID for the client, so
@@ -5529,6 +5620,8 @@ impl Connection {
                         reset_token: None,
                         path: old_path,
                         expires_at: now + ttl,
+                        last_verified_at: now,
+                        missed_keepalives: 0,
                         next_keepalive_at: None,
                         pending_challenge: None,
                         challenge_transmit_pending: false,

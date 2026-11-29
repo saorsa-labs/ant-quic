@@ -599,3 +599,144 @@ async fn wave4_multiplexed_standby_quota_evicts_standby_before_rejecting_active_
     assert_eq!(mux.standby_virtual_route_count(), 0);
     assert!(!mux.mark_virtual_route_standby(VIRTUAL_SERVER_ADDR, true));
 }
+
+#[test]
+fn wave4_path_standby_dead_keepalive_blocks_failover_and_evicts_after_two_misses() {
+    let now = crate::Instant::now();
+    let (mut client, mut server, t) = build_standby_pair(
+        now,
+        Some(Duration::from_secs(90)),
+        Some(Duration::from_secs(90)),
+        3,
+        Duration::from_secs(10),
+    );
+    let mut t = migrate_relay_to_direct(t, &mut client, &mut server);
+    assert_eq!(
+        client.conn().standby_relay_remote(),
+        Some(VIRTUAL_SERVER_ADDR)
+    );
+
+    // Advance past keepalive #1 while blackholing the virtual relay path:
+    // client sends PATH_CHALLENGE but never gets PATH_RESPONSE.
+    t += Duration::from_secs(11);
+    client.conn_mut().handle_timeout(t);
+    let _ = client.collect_transmits(t); // drop virtual PATH_CHALLENGE
+
+    // While keepalive #1 is unanswered, direct-path PTO loss must NOT blindly
+    // fail over onto the unverified standby relay path (B1).
+    let stream_id = client
+        .conn_mut()
+        .streams()
+        .open(crate::Dir::Bi)
+        .expect("open stream");
+    client
+        .conn_mut()
+        .send_stream(stream_id)
+        .write(b"keep-direct-when-standby-unverified")
+        .expect("write");
+    for _ in 0..12 {
+        let _ = client.collect_transmits(t); // drop direct too
+        t += Duration::from_millis(400);
+        client.conn_mut().handle_timeout(t);
+        client.drain_events();
+        if client.conn().standby_relay_remote().is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        client.conn().remote_address(),
+        DIRECT_SERVER_ADDR,
+        "client must NOT fail over onto a standby path with an unanswered keepalive"
+    );
+
+    // Advance through keepalive #2 (still blackholed) -> 2 missed keepalives evict standby.
+    for _ in 0..3 {
+        t += Duration::from_secs(11);
+        client.conn_mut().handle_timeout(t);
+        let _ = client.collect_transmits(t);
+        client.drain_events();
+        if client.conn().standby_relay_remote().is_none() {
+            break;
+        }
+    }
+    assert_eq!(client.conn().standby_relay_remote(), None);
+    assert!(
+        client.drained_virtual_routes.contains(&VIRTUAL_SERVER_ADDR),
+        "dead standby path must be evicted and emit VirtualRouteDrained"
+    );
+}
+
+#[test]
+fn wave4_path_standby_retire_prior_to_reconciles_cid_and_eviction_drains_cleanly() {
+    let now = crate::Instant::now();
+    let (mut client, mut server, t) = build_standby_pair(
+        now,
+        Some(Duration::from_secs(60)),
+        Some(Duration::from_secs(60)),
+        3,
+        Duration::from_secs(10),
+    );
+    let mut t = migrate_relay_to_direct(t, &mut client, &mut server);
+    let old_standby_seq = client
+        .conn()
+        .standby_relay_path
+        .as_ref()
+        .and_then(|s| s.cid_seq)
+        .expect("client standby CID seq");
+
+    // Simulate peer CID rotation (`NEW_CONNECTION_ID` with `retire_prior_to > old_standby_seq`)
+    // directly through `apply_new_connection_id` + reconciliation: standby must either
+    // re-lease a valid spare CID (never keeping the retired seq) or evict cleanly.
+    let new_cid = crate::ConnectionId::new(&[0xAB; 8]);
+    let frame = crate::frame::NewConnectionId {
+        sequence: old_standby_seq + 16,
+        retire_prior_to: old_standby_seq + 1,
+        id: new_cid,
+        reset_token: crate::ResetToken::from([0xCD; 16]),
+    };
+    let outcome = {
+        let conn = client.conn_mut();
+        super::apply_new_connection_id(
+            &mut conn.rem_cids,
+            &mut conn.spaces[crate::packet::SpaceId::Data].pending,
+            frame,
+        )
+        .expect("apply NEW_CONNECTION_ID")
+    };
+    assert!(matches!(outcome, super::NewCidOutcome::Stored { .. }));
+    assert!(
+        !client.conn().rem_cids.is_leased_valid(old_standby_seq),
+        "old standby seq must be invalidated by retire_prior_to"
+    );
+    client.conn_mut().reconcile_standby_cid_after_new_cid();
+    if let Some(standby) = client.conn().standby_relay_path.as_ref() {
+        let new_seq = standby.cid_seq.expect("re-leased seq");
+        assert_ne!(new_seq, old_standby_seq);
+        assert!(client.conn().rem_cids.is_leased_valid(new_seq));
+    }
+
+    // Explicit mux-quota eviction removes standby immediately and emits VirtualRouteDrained.
+    if client.conn().standby_relay_remote().is_some() {
+        assert!(
+            client
+                .conn_mut()
+                .evict_standby_relay_route(VIRTUAL_SERVER_ADDR)
+        );
+        client.drain_events();
+        assert_eq!(client.conn().standby_relay_remote(), None);
+        assert!(client.drained_virtual_routes.contains(&VIRTUAL_SERVER_ADDR));
+    }
+
+    // Close on server while server still holds standby must emit VirtualRouteDrained cleanly.
+    assert_eq!(
+        server.conn().standby_relay_remote(),
+        Some(VIRTUAL_CLIENT_ADDR)
+    );
+    t += Duration::from_millis(10);
+    server
+        .conn_mut()
+        .close(t, crate::VarInt::from_u32(0), bytes::Bytes::new());
+    server.drain_events();
+    assert_eq!(server.conn().standby_relay_remote(), None);
+    assert!(server.drained_virtual_routes.contains(&VIRTUAL_CLIENT_ADDR));
+}

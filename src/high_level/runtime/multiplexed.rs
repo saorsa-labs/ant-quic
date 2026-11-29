@@ -481,10 +481,14 @@ struct VirtualRouteTable {
     created_at: Instant,
     /// Minimum idle duration before a route is eligible for reclamation at cap.
     route_idle_timeout: Duration,
+    /// Broadcast channel notifying connections when an idle standby virtual
+    /// route is evicted under ADR-014 cap pressure (ADR-021 Phase 4B).
+    standby_evictions: tokio::sync::broadcast::Sender<SocketAddr>,
 }
 
 impl VirtualRouteTable {
     fn new() -> Self {
+        let (standby_evictions, _) = tokio::sync::broadcast::channel(64);
         Self {
             relays: HashMap::new(),
             relay_addr_to_slot: HashMap::new(),
@@ -495,6 +499,7 @@ impl VirtualRouteTable {
             by_target: HashMap::new(),
             created_at: Instant::now(),
             route_idle_timeout: DEFAULT_VIRTUAL_ROUTE_IDLE_TIMEOUT,
+            standby_evictions,
         }
     }
 
@@ -549,7 +554,13 @@ impl VirtualRouteTable {
             .filter(|(_, e)| e.standby)
             .min_by_key(|(_, e)| e.last_activity_ms.load(Ordering::Relaxed))
             .map(|(&synth, _)| synth);
-        oldest.is_some_and(|synth| self.remove_route(synth))
+        if let Some(synth) = oldest {
+            if self.remove_route(synth) {
+                let _ = self.standby_evictions.send(synth);
+                return true;
+            }
+        }
+        false
     }
 
     fn set_route_standby(&mut self, synthetic_addr: SocketAddr, standby: bool) -> bool {
@@ -1191,6 +1202,13 @@ impl MultiplexedUdpSocket {
     #[must_use]
     pub fn standby_virtual_route_count(&self) -> usize {
         self.virtual_routes.read().standby_route_count()
+    }
+
+    /// Subscribe to ADR-014 standby virtual route evictions so owning
+    /// connections can retire their standby CID and avoid failing over onto an
+    /// evicted route (ADR-021 Phase 4B).
+    pub fn subscribe_standby_evictions(&self) -> tokio::sync::broadcast::Receiver<SocketAddr> {
+        self.virtual_routes.read().standby_evictions.subscribe()
     }
 
     /// Override the virtual route idle timeout (for deterministic unit tests).

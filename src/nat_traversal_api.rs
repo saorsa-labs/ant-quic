@@ -8236,6 +8236,16 @@ impl NatTraversalEndpoint {
         }
     }
 
+    /// Subscribe to ADR-014 standby virtual route evictions on `MultiplexedUdpSocket`.
+    pub(crate) fn subscribe_standby_route_evictions(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<SocketAddr>> {
+        self.multiplexed_socket
+            .read()
+            .as_ref()
+            .map(|mux| mux.subscribe_standby_evictions())
+    }
+
     /// Rewrite live connection metadata in place after an in-connection path
     /// migration (`InConnectionMigrationV1`) without changing `generation`,
     /// emitting `PeerLifecycleEvent::Replaced`, or triggering ADR-017 retirement
