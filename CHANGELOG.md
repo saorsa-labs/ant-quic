@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-02
+
+### Added
+
+- **Multi-candidate fallback & multi-coordinator failover (#399).**
+  - Adds `P2pEndpoint::connect_with_fallback_candidates` to race up to 8 ranked direct candidates (global IPv6, global IPv4, LAN, loopback) with authenticated `PeerId` verification in the direct Happy Eyeballs race.
+  - Fails over hole-punch coordination across up to 4 coordinators, prioritizing verified `relay_paths` peers, resetting stale active sessions when switching coordinators, and only penalizing coordinator health on coordinator faults.
+- **Dual-stack MASQUE IPv4↔IPv6 relay bridging (#399).**
+  - Binds an opposite-family secondary UDP socket per dual-stack relay session and wires `RelaySessionSockets` across all three forwarding loops (plain datagram, stream, and hybrid with ECN).
+  - Normalizes `::ffff:` IPv4-mapped client and target addresses across `handle_connect_request`, `client_to_session`, and `recv_from_any`, and retries on Windows `ConnectionReset`.
+- **Extra physical bind slots on `NodeConfig` (#399).**
+  - Exposes `NodeConfig::extra_bind_slots` (`NodeConfigBuilder::extra_bind_slot` / `extra_bind_slots`) so callers can bind additional UDP ports (such as UDP/443 alongside UDP/5483).
+
+### Fixed
+
+- **Per-family symmetric NAT detection & NAT type classification (#399).**
+  - Groups `OBSERVED_ADDRESS` ports by `(local_slot, address_family)` (and by `observed_ip` for `LocalNetwork` NAT-emulation peers) so dual-stack and LAN+WAN nodes do not falsely classify as symmetric NAT.
+  - Classifies IPv4 and IPv6 `NatType` separately and reports the stricter active family so outbound-only connections do not misreport `FullCone` and native IPv6 does not mask NATed IPv4.
+- **Address scope classification (#399).**
+  - Classifies RFC 6598 CGNAT (`100.64.0.0/10`), RFC 2544 benchmarking (`198.18.0.0/15`), and deprecated IPv6 site-local (`fec0::/10`) as `LocalNetwork`, and rejects reserved/broadcast/this-network/discard prefixes.
+- **Proactive relay selection (#399).**
+  - Routes `setup_proactive_relay` through `default_relay_addrs(None)` with locally reachable family ordering and per-family caps rather than only static bootstrap peer addresses.
+- **IPv6 candidate filtering & ordering (#399).**
+  - Filters deprecated, tentative, and macOS anycast IPv6 addresses across Linux (`/proc/net/if_inet6`, also fixing prefix-length column parsing), macOS (`SIOCGIFAFLAG_IN6`), and Windows (`GetAdaptersAddresses`), retaining temporary globals ranked after stable globals and ahead of ULA/link-local.
+
+### Changed
+
+- **Source-compatibility notes for downstream crates (`saorsa-gossip`, `x0x`):**
+  - `NodeConfig` adds public field `extra_bind_slots: Vec<SocketAddr>` (default empty).
+
 ## [0.34.0] - 2026-11-29
 
 ### Added
