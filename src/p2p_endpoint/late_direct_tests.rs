@@ -119,8 +119,7 @@ impl Fixture {
         let deadline = tokio::time::Instant::now() + caller_budget;
         tokio::spawn(async move {
             node.connect_with_fallback_within(
-                Some(target),
-                None,
+                vec![target],
                 Some(strategy),
                 Some(peer),
                 Some(deadline),

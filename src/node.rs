@@ -207,6 +207,14 @@ fn node_config_to_p2p_config(config: NodeConfig) -> Result<P2pConfig, NodeError>
     if let Some(enabled) = config.nat64_synthesis {
         p2p_config.nat.nat64_synthesis = enabled;
     }
+    if config.extra_bind_slots.len() >= crate::MAX_PHYSICAL_SLOTS {
+        return Err(NodeError::Creation(format!(
+            "extra_bind_slots ({}) must be fewer than MAX_PHYSICAL_SLOTS ({})",
+            config.extra_bind_slots.len(),
+            crate::MAX_PHYSICAL_SLOTS
+        )));
+    }
+    p2p_config.extra_bind_slots = config.extra_bind_slots;
 
     Ok(p2p_config)
 }
@@ -1078,8 +1086,6 @@ impl Node {
         // Derive a best-effort NAT behavior hint from native connectivity
         // outcomes only. This is observational telemetry, not authoritative
         // NAT classification.
-        let nat_type = self.detect_nat_type(&stats);
-
         // Address knowledge and reachability are separate concepts.
         // A global address is not proof of direct reachability.
         let local_addr = self.local_addr();
@@ -1139,6 +1145,13 @@ impl Node {
         let can_receive_direct =
             stats.active_direct_incoming_connections > 0 || fresh_scope.is_some();
         let direct_reachability_scope = fresh_scope;
+        let nat_type = self.detect_nat_type(
+            &stats,
+            can_receive_direct,
+            direct_reachability_scope,
+            port_mapping.active,
+            &external_addrs,
+        );
 
         // Relay/coordinator activity is still best-effort, but we can surface
         // a conservative runtime snapshot from existing NAT/relay state instead
@@ -1269,23 +1282,178 @@ impl Node {
     ///
     /// This does not classify NAT mapping/filtering behavior in the RFC 4787 /
     /// RFC 5780 sense.
-    fn detect_nat_type(&self, stats: &crate::p2p_endpoint::EndpointStats) -> NatType {
-        // This remains a soft debug hint only. Do not treat it as direct
-        // reachability evidence.
-        if stats.direct_connections > 0 && stats.relayed_connections == 0 {
-            return NatType::FullCone;
-        }
-
-        if stats.direct_connections > 0 && stats.relayed_connections > 0 {
-            return NatType::PortRestricted;
-        }
-
-        if stats.relayed_connections > stats.direct_connections {
-            return NatType::Symmetric;
-        }
-
-        NatType::Unknown
+    fn detect_nat_type(
+        &self,
+        stats: &crate::p2p_endpoint::EndpointStats,
+        can_receive_direct: bool,
+        direct_reachability_scope: Option<crate::ReachabilityScope>,
+        port_mapping_active: bool,
+        external_addrs: &[SocketAddr],
+    ) -> NatType {
+        let symmetric = self.inner.symmetric_nat_families();
+        let local_addrs = self.local_interface_addrs();
+        let family = |ipv4: bool, symmetric: bool| {
+            let live = self.inner.observed_family_evidence(&local_addrs, ipv4);
+            let reported = crate::nat_traversal_api::observed_family_evidence(
+                external_addrs,
+                &local_addrs,
+                ipv4,
+            );
+            FamilyNatEvidence {
+                observed: live.observed || reported.observed,
+                observed_matches_local: live.matches_local || reported.matches_local,
+                symmetric,
+            }
+        };
+        classify_nat_type(NatEvidence {
+            ipv4: family(true, symmetric.ipv4),
+            ipv6: family(false, symmetric.ipv6),
+            direct_connections: stats.direct_connections,
+            relayed_connections: stats.relayed_connections,
+            can_receive_direct,
+            direct_reachability_scope,
+            port_mapping_active,
+        })
     }
+
+    /// Local addresses that an un-NATed path would be observed at: the bound
+    /// address plus the default-route source address of each family.
+    fn local_interface_addrs(&self) -> Vec<SocketAddr> {
+        let bound = self.local_addr();
+        // #305: a loopback-bound node must not probe the host's routes.
+        if let Some(addr) = bound.filter(|addr| {
+            crate::shared::normalize_socket_addr(*addr)
+                .ip()
+                .is_loopback()
+        }) {
+            return vec![addr];
+        }
+        let fingerprint = crate::happy_eyeballs::NetworkFingerprint::current();
+        let sources = [
+            fingerprint.ipv4_source().map(std::net::IpAddr::V4),
+            fingerprint.ipv6_source().map(std::net::IpAddr::V6),
+        ];
+        bound
+            .into_iter()
+            .chain(
+                sources
+                    .into_iter()
+                    .flatten()
+                    .map(|ip| SocketAddr::new(ip, 0)),
+            )
+            .collect()
+    }
+}
+
+/// Per-family inputs to [`classify_nat_type`].
+#[derive(Debug, Clone, Copy, Default)]
+struct FamilyNatEvidence {
+    /// A global peer observed us in this family.
+    observed: bool,
+    /// A global peer observed us at a local interface IP in this family.
+    observed_matches_local: bool,
+    /// Endpoint-dependent mapping seen in this family.
+    symmetric: bool,
+}
+
+impl FamilyNatEvidence {
+    fn has_evidence(self) -> bool {
+        self.observed || self.symmetric
+    }
+}
+
+/// Inputs to [`classify_nat_type`].
+#[derive(Debug, Clone, Copy, Default)]
+struct NatEvidence {
+    ipv4: FamilyNatEvidence,
+    ipv6: FamilyNatEvidence,
+    direct_connections: u64,
+    relayed_connections: u64,
+    can_receive_direct: bool,
+    direct_reachability_scope: Option<crate::ReachabilityScope>,
+    port_mapping_active: bool,
+}
+
+/// Order of [`NatType`] by how much it restricts connectivity.
+fn nat_restrictiveness(nat_type: NatType) -> u8 {
+    match nat_type {
+        NatType::Unknown => 0,
+        NatType::None => 1,
+        NatType::FullCone => 2,
+        NatType::AddressRestricted => 3,
+        NatType::PortRestricted => 4,
+        NatType::Symmetric => 5,
+    }
+}
+
+/// Each address family with evidence is classified on its own and the most
+/// restrictive result wins, so an un-NATed IPv6 path never hides a NATed
+/// IPv4 one. Without per-family evidence the shared counters decide alone.
+fn classify_nat_type(evidence: NatEvidence) -> NatType {
+    let families: Vec<FamilyNatEvidence> = [evidence.ipv4, evidence.ipv6]
+        .into_iter()
+        .filter(|family| family.has_evidence())
+        .collect();
+    if families.is_empty() {
+        return classify_family_nat_type(&evidence, FamilyNatEvidence::default());
+    }
+    families
+        .into_iter()
+        .map(|family| classify_family_nat_type(&evidence, family))
+        .fold(NatType::Unknown, |worst, nat_type| {
+            if nat_restrictiveness(nat_type) > nat_restrictiveness(worst) {
+                nat_type
+            } else {
+                worst
+            }
+        })
+}
+
+/// Outbound direct connections alone never yield `FullCone`: a
+/// port-restricted NAT allows those too. Only fresh global inbound
+/// reachability or an active port mapping proves unsolicited inbound works.
+fn classify_family_nat_type(evidence: &NatEvidence, family: FamilyNatEvidence) -> NatType {
+    let NatEvidence {
+        direct_connections,
+        relayed_connections,
+        can_receive_direct,
+        direct_reachability_scope,
+        port_mapping_active,
+        ..
+    } = *evidence;
+    let FamilyNatEvidence {
+        observed_matches_local,
+        symmetric,
+        ..
+    } = family;
+
+    if symmetric || relayed_connections > direct_connections {
+        return NatType::Symmetric;
+    }
+
+    let global_inbound =
+        can_receive_direct && direct_reachability_scope == Some(crate::ReachabilityScope::Global);
+    if global_inbound || port_mapping_active {
+        return if observed_matches_local && !port_mapping_active {
+            NatType::None
+        } else {
+            NatType::FullCone
+        };
+    }
+
+    if direct_connections > 0 && relayed_connections > 0 {
+        return NatType::PortRestricted;
+    }
+
+    if direct_connections > 0 {
+        return if observed_matches_local {
+            NatType::None
+        } else {
+            NatType::PortRestricted
+        };
+    }
+
+    NatType::Unknown
 }
 
 // Enable cloning through Arc
@@ -1425,6 +1593,204 @@ mod tests {
         assert!(p2p.migration.auto_migrate);
         assert!(p2p.nat.standby_relay_failover);
         assert!(p2p.nat.nat64_synthesis);
+    }
+
+    #[test]
+    fn test_extra_bind_slots_default_empty() {
+        let p2p = node_config_to_p2p_config(NodeConfig::default()).unwrap();
+        assert!(p2p.extra_bind_slots.is_empty());
+    }
+
+    #[test]
+    fn test_extra_bind_slots_propagate_to_p2p_config() {
+        let a: SocketAddr = "0.0.0.0:5483".parse().unwrap();
+        let b: SocketAddr = "[::]:5484".parse().unwrap();
+        let c: SocketAddr = "127.0.0.1:5485".parse().unwrap();
+        let config = NodeConfig::builder()
+            .extra_bind_slot(a)
+            .extra_bind_slots([b, c])
+            .build();
+        assert_eq!(config.extra_bind_slots, vec![a, b, c]);
+        let p2p = node_config_to_p2p_config(config).unwrap();
+        assert_eq!(p2p.extra_bind_slots, vec![a, b, c]);
+    }
+
+    #[test]
+    fn test_extra_bind_slots_over_limit_rejected() {
+        let slots = (0..crate::MAX_PHYSICAL_SLOTS)
+            .map(|i| SocketAddr::from(([127, 0, 0, 1], 6000 + i as u16)));
+        let config = NodeConfig::builder().extra_bind_slots(slots).build();
+        assert!(matches!(
+            node_config_to_p2p_config(config),
+            Err(NodeError::Creation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_extra_bind_slots_bind_with_node() {
+        let config = NodeConfig::builder()
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .extra_bind_slot("127.0.0.1:0".parse().unwrap())
+            .mdns_enabled(false)
+            .port_mapping_enabled(false)
+            .build();
+        let node = Node::with_config(config).await.unwrap();
+        assert!(node.local_addr().is_some());
+        node.shutdown().await;
+    }
+
+    fn evidence() -> NatEvidence {
+        NatEvidence::default()
+    }
+
+    fn native_family() -> FamilyNatEvidence {
+        FamilyNatEvidence {
+            observed: true,
+            observed_matches_local: true,
+            symmetric: false,
+        }
+    }
+
+    fn natted_family() -> FamilyNatEvidence {
+        FamilyNatEvidence {
+            observed: true,
+            ..FamilyNatEvidence::default()
+        }
+    }
+
+    fn symmetric_family() -> FamilyNatEvidence {
+        FamilyNatEvidence {
+            observed: true,
+            observed_matches_local: false,
+            symmetric: true,
+        }
+    }
+
+    #[test]
+    fn nat_type_symmetric_when_mapping_is_endpoint_dependent() {
+        let e = NatEvidence {
+            ipv4: symmetric_family(),
+            direct_connections: 3,
+            can_receive_direct: true,
+            direct_reachability_scope: Some(crate::ReachabilityScope::Global),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::Symmetric);
+    }
+
+    #[test]
+    fn nat_type_symmetric_when_relays_dominate() {
+        let e = NatEvidence {
+            direct_connections: 1,
+            relayed_connections: 2,
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::Symmetric);
+    }
+
+    #[test]
+    fn nat_type_full_cone_with_global_inbound() {
+        let e = NatEvidence {
+            direct_connections: 2,
+            can_receive_direct: true,
+            direct_reachability_scope: Some(crate::ReachabilityScope::Global),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::FullCone);
+    }
+
+    #[test]
+    fn nat_type_full_cone_with_port_mapping_even_if_observed_matches_local() {
+        let e = NatEvidence {
+            port_mapping_active: true,
+            ipv4: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::FullCone);
+    }
+
+    #[test]
+    fn nat_type_none_with_global_inbound_on_local_public_ip() {
+        let e = NatEvidence {
+            direct_connections: 1,
+            can_receive_direct: true,
+            direct_reachability_scope: Some(crate::ReachabilityScope::Global),
+            ipv4: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::None);
+    }
+
+    #[test]
+    fn nat_type_none_for_outbound_direct_on_local_public_ip() {
+        let e = NatEvidence {
+            direct_connections: 1,
+            ipv4: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::None);
+    }
+
+    #[test]
+    fn nat_type_outbound_direct_only_is_not_full_cone() {
+        let e = NatEvidence {
+            direct_connections: 4,
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::PortRestricted);
+
+        let lan_inbound = NatEvidence {
+            direct_connections: 4,
+            can_receive_direct: true,
+            direct_reachability_scope: Some(crate::ReachabilityScope::LocalNetwork),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(lan_inbound), NatType::PortRestricted);
+    }
+
+    #[test]
+    fn nat_type_port_restricted_for_mixed_outcomes() {
+        let e = NatEvidence {
+            direct_connections: 2,
+            relayed_connections: 1,
+            ipv4: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::PortRestricted);
+    }
+
+    #[test]
+    fn nat_type_native_ipv6_does_not_hide_natted_ipv4() {
+        let port_restricted = NatEvidence {
+            direct_connections: 3,
+            ipv4: natted_family(),
+            ipv6: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(port_restricted), NatType::PortRestricted);
+
+        let symmetric = NatEvidence {
+            direct_connections: 3,
+            ipv4: symmetric_family(),
+            ipv6: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(symmetric), NatType::Symmetric);
+    }
+
+    #[test]
+    fn nat_type_ipv6_only_native_host_is_none() {
+        let e = NatEvidence {
+            direct_connections: 2,
+            ipv6: native_family(),
+            ..evidence()
+        };
+        assert_eq!(classify_nat_type(e), NatType::None);
+    }
+
+    #[test]
+    fn nat_type_unknown_without_evidence() {
+        assert_eq!(classify_nat_type(evidence()), NatType::Unknown);
     }
 
     #[tokio::test]

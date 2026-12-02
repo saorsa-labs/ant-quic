@@ -37,7 +37,18 @@ use windows::Win32::{
 
 use tracing::{debug, error, info, warn};
 
-use crate::candidate_discovery::{NetworkInterface, NetworkInterfaceDiscovery};
+use crate::candidate_discovery::{
+    Ipv6AddrFlags, NetworkInterface, NetworkInterfaceDiscovery, ipv6_flags_from_windows,
+    prioritize_ipv6_candidates,
+};
+
+/// Map a `GetAdaptersAddresses` unicast entry's DAD/lifetime/suffix state to
+/// [`Ipv6AddrFlags`].
+fn ipv6_flags_from_unicast(
+    addr: &windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_UNICAST_ADDRESS_LH,
+) -> Ipv6AddrFlags {
+    ipv6_flags_from_windows(addr.DadState.0, addr.PreferredLifetime, addr.SuffixOrigin.0)
+}
 
 // Constants extracted for pattern matching
 const ERROR_BUFFER_OVERFLOW_VALUE: u32 = 111; // ERROR_BUFFER_OVERFLOW value
@@ -504,7 +515,7 @@ impl WindowsInterfaceDiscovery {
 
                         let ipv6_addr = Ipv6Addr::from(ipv6_bytes);
                         if !ipv6_addr.is_unspecified() && !ipv6_addr.is_loopback() {
-                            addresses.push(ipv6_addr);
+                            addresses.push((ipv6_addr, ipv6_flags_from_unicast(addr_info)));
                         }
                     }
 
@@ -516,7 +527,7 @@ impl WindowsInterfaceDiscovery {
             current_adapter = adapter.Next;
         }
 
-        Ok(addresses)
+        Ok(prioritize_ipv6_candidates(addresses))
     }
 
     /// Check if an interface should be included based on configuration
