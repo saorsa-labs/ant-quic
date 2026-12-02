@@ -163,7 +163,7 @@ pub struct NodeConfig {
 
     /// Enable RFC 6052 / RFC 7050 / RFC 8781 PREF64/NAT64 IPv4-to-IPv6
     /// synthesis on IPv6-only networks (ADR-021 Phase 4C).
-    /// When `None`, the ant-quic default applies (`false`).
+    /// When `None`, the ant-quic default applies (`true`).
     pub nat64_synthesis: Option<bool>,
 
     /// Opt-in additional physical UDP bind slots alongside the primary bind
@@ -498,6 +498,7 @@ impl NodeConfigBuilder {
     }
 
     /// Enable or disable PREF64/NAT64 synthesis (ADR-021 Phase 4C).
+    /// Default: `true`; pass `false` to opt out.
     pub fn nat64_synthesis(mut self, enabled: bool) -> Self {
         self.nat64_synthesis = Some(enabled);
         self
@@ -825,5 +826,14 @@ mod tests {
         // Verify actual addresses match
         assert_eq!(config.known_peers[0], udp_peer);
         assert_eq!(config.known_peers[1], ipv6_peer);
+    }
+
+    #[test]
+    fn test_nat64_synthesis_builder_defaults_to_none_and_opts_out() {
+        assert_eq!(NodeConfig::default().nat64_synthesis, None);
+        let off = NodeConfig::builder().nat64_synthesis(false).build();
+        assert_eq!(off.nat64_synthesis, Some(false));
+        let on = NodeConfig::builder().nat64_synthesis(true).build();
+        assert_eq!(on.nat64_synthesis, Some(true));
     }
 }

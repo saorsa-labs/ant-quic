@@ -49,12 +49,14 @@
 //! }
 //! ```
 
+mod dial_back;
 #[cfg(test)]
 mod direct_stage_budget_tests;
 #[cfg(test)]
 mod fallback_candidates_tests;
 #[cfg(all(test, feature = "network-discovery"))]
 mod late_direct_tests;
+mod nat64_dial;
 #[cfg(test)]
 mod relay_opt_out_tests;
 mod socket_binding;
@@ -106,8 +108,8 @@ use crate::nat_traversal_api::{
 };
 use crate::peer_directory::{PeerDirectorySnapshot, PeerDiscoverySource};
 use crate::port_mapping::{
-    PortMappingEvent, PortMappingSnapshot, is_globally_routable_advertise_address,
-    spawn_best_effort_port_mapping,
+    PortMappingEvent, PortMappingProtocolKind, PortMappingScope, PortMappingSnapshot,
+    is_globally_routable_advertise_address, spawn_best_effort_port_mapping,
 };
 use crate::reachability::{ReachabilityScope, TraversalMethod, socket_addr_scope};
 use crate::send_failure_log::{PeerNotFoundLog, SendFailureLog};
@@ -137,6 +139,9 @@ enum ReaderOwnerCheck {
 
 /// Event channel capacity
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Shutdown budget for deleting router port mappings.
+const PORT_MAPPING_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// ADR-019: relay candidates taken from the bootstrap cache per dial. Every
 /// one that has not refused us is offered to the ladder, best first.
@@ -1907,6 +1912,9 @@ pub struct P2pEndpoint {
 
     /// Best-effort router port-mapping state.
     port_mapping_state: Arc<ParkingRwLock<PortMappingSnapshot>>,
+
+    /// Port-mapping task; awaited on shutdown so router leases are released.
+    port_mapping_task: Arc<ParkingMutex<Option<tokio::task::JoinHandle<()>>>>,
 
     /// First-party mDNS runtime state.
     mdns_state: Arc<ParkingRwLock<MdnsSnapshot>>,
@@ -4603,6 +4611,7 @@ impl P2pEndpoint {
             constrained_peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             manual_known_peer_udp_addrs: Arc::new(RwLock::new(Vec::new())),
             port_mapping_state: Arc::new(ParkingRwLock::new(PortMappingSnapshot::default())),
+            port_mapping_task: Arc::new(ParkingMutex::new(None)),
             mdns_state: Arc::new(ParkingRwLock::new(MdnsSnapshot::default())),
             mdns_auto_connect_inflight: Arc::new(ParkingRwLock::new(HashSet::new())),
             direct_path_statuses,
@@ -4657,6 +4666,7 @@ impl P2pEndpoint {
         endpoint.spawn_reader_exit_handler();
         endpoint.spawn_port_mapping_task();
         endpoint.spawn_mdns_task();
+        endpoint.spawn_dial_back_task();
         endpoint.spawn_proactive_relay_manager();
         // #368: give the inner endpoint a reader-liveness probe (we own
         // reader_handles) and start the orphan-connection janitor.
@@ -4726,7 +4736,12 @@ impl P2pEndpoint {
             .get_all_observed_external_addresses()
             .unwrap_or_default();
 
-        if let Some(mapped_addr) = self.port_mapping_addr() {
+        let mapping = self.port_mapping_snapshot();
+        for mapped_addr in mapping
+            .external_addr
+            .into_iter()
+            .chain(mapping.ipv6_pinhole_addr)
+        {
             if !addrs.contains(&mapped_addr) {
                 addrs.push(mapped_addr);
             }
@@ -4750,6 +4765,16 @@ impl P2pEndpoint {
         self.port_mapping_snapshot().external_addr
     }
 
+    /// Returns the global IPv6 address opened by a PCP firewall pinhole, if any.
+    pub fn port_mapping_ipv6_pinhole_addr(&self) -> Option<SocketAddr> {
+        self.port_mapping_snapshot().ipv6_pinhole_addr
+    }
+
+    /// Returns the router protocol holding the current mapping, if any.
+    pub fn port_mapping_protocol(&self) -> Option<PortMappingProtocolKind> {
+        self.port_mapping_snapshot().protocol
+    }
+
     /// Returns the current first-party mDNS runtime snapshot.
     pub fn mdns_snapshot(&self) -> MdnsSnapshot {
         self.mdns_state.read().clone()
@@ -4762,12 +4787,41 @@ impl P2pEndpoint {
 
     /// Returns whether this endpoint serves relay sessions for peers.
     ///
-    /// Reports the effective runtime behaviour: `false` when relay serving
-    /// was turned off with `enable_relay_service = false` (ADR-019), in which
-    /// case no relay server exists and relay requests are refused with
-    /// `403 "relay service disabled"`.
+    /// Reports the live runtime state: `false` when relay serving is off
+    /// (`enable_relay_service = false` at startup, ADR-019, or
+    /// [`Self::set_relay_service_enabled`]), in which case relay requests are
+    /// refused with `403 "relay service disabled"`.
     pub fn relay_service_enabled(&self) -> bool {
-        self.inner.relay_server_present()
+        self.inner.relay_service_enabled()
+    }
+
+    /// Turn relay serving on or off at runtime without restarting the endpoint.
+    ///
+    /// Disabling refuses new relay requests immediately and drains active
+    /// relay sessions in the background.
+    pub fn set_relay_service_enabled(&self, enabled: bool) {
+        self.inner.set_relay_service_enabled(enabled);
+        if enabled {
+            self.reconcile_relay_with_router_mappings();
+        }
+    }
+
+    /// Apply `quota` to the relay service, then turn serving on or off.
+    pub fn set_relay_service_enabled_with_quota(
+        &self,
+        enabled: bool,
+        quota: crate::masque::RelayServiceQuota,
+    ) {
+        self.inner
+            .set_relay_service_enabled_with_quota(enabled, quota);
+        if enabled {
+            self.reconcile_relay_with_router_mappings();
+        }
+    }
+
+    /// Current relay service limits, or `None` if no relay server exists yet.
+    pub fn relay_service_quota(&self) -> Option<crate::masque::RelayServiceQuota> {
+        self.inner.relay_service_quota()
     }
 
     /// Returns whether this endpoint advertises coordinator capability.
@@ -4930,10 +4984,6 @@ impl P2pEndpoint {
         }
     }
 
-    async fn connect_direct_addr(&self, addr: SocketAddr) -> Result<PeerConnection, EndpointError> {
-        self.connect_direct_addr_with_hint(addr, None).await
-    }
-
     async fn connect_direct_addr_with_hint(
         &self,
         addr: SocketAddr,
@@ -5076,10 +5126,10 @@ impl P2pEndpoint {
         addrs: &[SocketAddr],
         hint_peer_id: Option<PeerId>,
     ) -> Result<PeerConnection, EndpointError> {
-        // Single candidate without NAT64: fast path avoids race overhead.
-        if addrs.len() <= 1 && !self.config.nat.nat64_synthesis {
+        // Single candidate: plain dial unless NAT64 synthesizes a second one.
+        if addrs.len() <= 1 {
             return if let Some(addr) = addrs.first() {
-                self.connect_direct_addr_with_hint(*addr, hint_peer_id)
+                self.connect_single_addr_with_nat64(*addr, hint_peer_id)
                     .await
             } else {
                 Err(EndpointError::NoAddress)
@@ -5105,7 +5155,7 @@ impl P2pEndpoint {
 
     async fn refresh_runtime_known_peer_connections(&self) {
         for addr in self.runtime_known_peer_udp_addrs() {
-            if let Err(e) = self.connect_direct_addr(addr).await {
+            if let Err(e) = self.connect_single_addr_with_nat64(addr, None).await {
                 tracing::warn!(
                     target: "ant_quic::silent_drop",
                     kind = "connect_direct_addr_drop",
@@ -5810,7 +5860,10 @@ impl P2pEndpoint {
         candidates: &[SocketAddr],
         discovery_budget: Duration,
     ) -> (Vec<SocketAddr>, HashMap<SocketAddr, SocketAddr>) {
-        if !self.config.nat.nat64_synthesis || discovery_budget.is_zero() {
+        if !self.config.nat.nat64_synthesis
+            || discovery_budget.is_zero()
+            || !self.nat64_local_bind_allows_ipv6()
+        {
             return (candidates.to_vec(), HashMap::new());
         }
         let has_synthesizable_v4_only = !candidates.is_empty()
@@ -7966,8 +8019,10 @@ impl P2pEndpoint {
     ) -> Result<(), EndpointError> {
         if !self.is_connected_to_addr(coordinator).await {
             debug!("Connecting to coordinator {} first", coordinator);
-            self.connect_direct_addr(coordinator).await?;
+            self.connect_single_addr_with_nat64(coordinator, None)
+                .await?;
         }
+        let coordinator = self.nat64_wire_addr_for(coordinator).await;
 
         self.inner
             .initiate_nat_traversal(peer_id, coordinator)
@@ -8353,9 +8408,10 @@ impl P2pEndpoint {
 
         // Step 1: Attach relay session to the unified MultiplexedUdpSocket and
         // allocate a synthetic virtual ULA route for `target` (ADR-021).
+        let relay_dial_addr = self.nat64_relay_dial_addr(relay_addr).await;
         let (public_addr, synthetic_target, unified_endpoint) = self
             .inner
-            .prepare_relayed_dial(relay_addr, target)
+            .prepare_relayed_dial(relay_dial_addr, target)
             .await
             .map_err(EndpointError::NatTraversal)?;
 
@@ -8827,6 +8883,14 @@ impl P2pEndpoint {
                 );
                 return false;
             }
+            return true;
+        }
+
+        // Dial-back probe request, served off the reader so a slow peer
+        // cannot stall it. Checked before the relay handler for the same
+        // reason as the app magic below.
+        if prefix.starts_with(crate::dial_back::DIAL_BACK_STREAM_MAGIC) {
+            Self::spawn_dial_back_responder(inner, connection, peer_id, send, recv, prefix);
             return true;
         }
 
@@ -12811,6 +12875,15 @@ impl P2pEndpoint {
         info!("Shutting down P2P endpoint");
         self.shutdown.cancel();
 
+        // The cancelled port-mapping task deletes its router leases before
+        // finishing; give it a bounded window to do so.
+        let port_mapping_task = self.port_mapping_task.lock().take();
+        if let Some(task) = port_mapping_task
+            && timeout(PORT_MAPPING_RELEASE_TIMEOUT, task).await.is_err()
+        {
+            debug!("shutdown: router port-mapping release still running; detaching it");
+        }
+
         // Stop cache maintenance and flush learned peers so they survive
         // restart without waiting for the next periodic save tick.
         self.bootstrap_cache_maintenance.abort();
@@ -12945,7 +13018,10 @@ impl P2pEndpoint {
                     // it on shutdown so it cannot keep the original socket.
                     let setup = tokio::select! {
                         _ = endpoint.shutdown.cancelled() => return,
-                        setup = endpoint.inner.setup_proactive_relay(bootstrap) => setup,
+                        setup = async {
+                            let relay_dial_addr = endpoint.nat64_relay_dial_addr(bootstrap).await;
+                            endpoint.inner.setup_proactive_relay(relay_dial_addr).await
+                        } => setup,
                     };
                     match setup {
                         Ok(relay_addr) => {
@@ -13003,26 +13079,68 @@ impl P2pEndpoint {
             );
             return;
         }
-        // IPv6-only bind: an IPv6 unspecified or specific IPv6 address means
-        // there's no IPv4 listener for UPnP IGD to map traffic to. We allow
-        // dual-stack binds (IPv4-mapped IPv6, or v4-unspecified `0.0.0.0`)
-        // because the OS still accepts the v4 traffic the mapping would
-        // direct to LAN_IPv4:PORT.
-        if local_addr.is_ipv6() {
-            info!(
-                local_addr = %local_addr,
-                "Skipping best-effort router port mapping for an IPv6-only endpoint (UPnP IGD is IPv4-only)"
-            );
-            return;
+        // UPnP IGD and NAT-PMP are IPv4-only: map IPv4 only when an IPv4
+        // socket exists. A global IPv6 socket can additionally get a PCP
+        // firewall pinhole.
+        let mut bound = self.inner.bound_socket_addrs();
+        if !bound.contains(&local_addr) {
+            bound.insert(0, local_addr);
         }
+        bound.retain(|addr| addr.port() != 0);
+        let ipv4_port = bound
+            .iter()
+            .map(|addr| normalize_socket_addr(*addr))
+            .find(|addr| addr.is_ipv4() && !addr.ip().is_loopback())
+            .map(|addr| addr.port());
+        let ipv6_port = bound
+            .iter()
+            .map(|addr| normalize_socket_addr(*addr))
+            .find(|addr| addr.is_ipv6() && !addr.ip().is_loopback())
+            .map(|addr| addr.port());
+        // One lifecycle serves both families with one internal port, so a
+        // pinhole is only requested when it targets the same port.
+        if let (Some(v4), Some(v6)) = (ipv4_port, ipv6_port)
+            && v4 != v6
+        {
+            info!(
+                ipv4_port = v4,
+                ipv6_port = v6,
+                "IPv4 and IPv6 sockets use different ports; mapping IPv4 only, no IPv6 pinhole"
+            );
+        }
+        let (internal_port, scope) = match (ipv4_port, ipv6_port) {
+            (Some(v4), v6) => (
+                v4,
+                PortMappingScope {
+                    ipv4: true,
+                    ipv6_pinhole: v6 == Some(v4),
+                },
+            ),
+            (None, Some(v6)) => (
+                v6,
+                PortMappingScope {
+                    ipv4: false,
+                    ipv6_pinhole: true,
+                },
+            ),
+            (None, None) => {
+                info!(
+                    local_addr = %local_addr,
+                    "Skipping best-effort router port mapping: no non-loopback socket"
+                );
+                return;
+            }
+        };
 
         let endpoint = self.clone();
-        spawn_best_effort_port_mapping(
+        let task = spawn_best_effort_port_mapping(
             self.config.nat.port_mapping,
-            local_addr.port(),
+            internal_port,
+            scope,
             self.shutdown.clone(),
             move |event| endpoint.apply_port_mapping_event(event),
         );
+        *self.port_mapping_task.lock() = Some(task);
     }
 
     fn mdns_auto_connect_enabled(&self) -> bool {
@@ -13287,12 +13405,30 @@ impl P2pEndpoint {
                 }
             }
             PortMappingEvent::Removed { external_addr } => {
-                self.apply_port_mapping_snapshot(PortMappingSnapshot::default());
+                // Only the IPv4 mapping went away; a live pinhole stays.
+                let pinhole = self.port_mapping_state.read().ipv6_pinhole_addr;
+                self.apply_port_mapping_snapshot(PortMappingSnapshot {
+                    ipv6_pinhole_addr: pinhole,
+                    protocol: pinhole.map(|_| PortMappingProtocolKind::Pcp),
+                    ..PortMappingSnapshot::default()
+                });
                 if let Err(e) = self
                     .event_tx
                     .send(P2pEvent::PortMappingRemoved { external_addr })
                 {
                     tracing::warn!(target: "ant_quic::silent_drop", kind = "event_tx_port_mapping_removed", error = %e, "silent drop");
+                }
+            }
+            PortMappingEvent::PinholeChanged { snapshot } => {
+                let previous = self.port_mapping_state.read().ipv6_pinhole_addr;
+                self.apply_port_mapping_snapshot(snapshot);
+                let current = self.port_mapping_state.read().ipv6_pinhole_addr;
+                if let Some(pinhole) = current.filter(|addr| Some(*addr) != previous)
+                    && let Err(e) = self.event_tx.send(P2pEvent::ExternalAddressDiscovered {
+                        addr: TransportAddr::Udp(pinhole),
+                    })
+                {
+                    tracing::warn!(target: "ant_quic::silent_drop", kind = "event_tx_external_addr", error = %e, "silent drop");
                 }
             }
         }
@@ -13321,19 +13457,42 @@ impl P2pEndpoint {
             }
             ok
         });
+        let pinhole = snapshot.ipv6_pinhole_addr.filter(|addr| {
+            let ok = is_globally_routable_advertise_address(*addr);
+            if !ok {
+                warn!(pinhole = %addr, "PCP pinhole address is not globally routable; not advertising it");
+            }
+            ok
+        });
         let effective = PortMappingSnapshot {
             active: snapshot.active,
             external_addr: advertisable,
+            ipv6_pinhole_addr: pinhole,
+            protocol: snapshot.protocol,
         };
-        let previous_addr = {
+        let (previous_addr, previous_pinhole) = {
             let mut current = self.port_mapping_state.write();
-            let previous = current.external_addr;
+            let previous = (current.external_addr, current.ipv6_pinhole_addr);
             *current = effective;
             previous
         };
 
-        self.inner
-            .reconcile_relay_server_public_addresses(effective.external_addr);
+        self.reconcile_relay_with_router_mappings();
+
+        if let Some(previous_pinhole) = previous_pinhole
+            && effective.ipv6_pinhole_addr != Some(previous_pinhole)
+        {
+            let _ = self.inner.remove_local_external_candidate(previous_pinhole);
+        }
+        if let Some(pinhole) = effective.ipv6_pinhole_addr
+            && let Err(error) = self.inner.add_local_external_candidate(pinhole)
+        {
+            warn!(
+                error = %error,
+                pinhole = %pinhole,
+                "Failed to add PCP pinhole address to the NAT candidate set"
+            );
+        }
 
         if let Some(previous_addr) = previous_addr
             && effective.external_addr != Some(previous_addr)
@@ -13359,6 +13518,17 @@ impl P2pEndpoint {
                 "Failed to add router-mapped address to the NAT candidate set"
             );
         }
+    }
+
+    /// Hand the relay server the router-mapped public addresses (IPv4
+    /// mapping and IPv6 pinhole) so it advertises them.
+    fn reconcile_relay_with_router_mappings(&self) {
+        let snapshot = *self.port_mapping_state.read();
+        self.inner
+            .reconcile_relay_server_public_addresses_with_pinhole(
+                snapshot.external_addr,
+                snapshot.ipv6_pinhole_addr,
+            );
     }
 
     /// #313 R2: a registration superseded `generation`. Under ADR-017 the
@@ -14755,6 +14925,7 @@ impl Clone for P2pEndpoint {
             constrained_peer_addrs: Arc::clone(&self.constrained_peer_addrs),
             manual_known_peer_udp_addrs: Arc::clone(&self.manual_known_peer_udp_addrs),
             port_mapping_state: Arc::clone(&self.port_mapping_state),
+            port_mapping_task: Arc::clone(&self.port_mapping_task),
             mdns_state: Arc::clone(&self.mdns_state),
             mdns_auto_connect_inflight: Arc::clone(&self.mdns_auto_connect_inflight),
             direct_path_statuses: Arc::clone(&self.direct_path_statuses),
@@ -17772,6 +17943,7 @@ mod tests {
             endpoint.apply_port_mapping_snapshot(PortMappingSnapshot {
                 active: true,
                 external_addr: Some(mapped_addr),
+                ..PortMappingSnapshot::default()
             });
 
             assert!(endpoint.port_mapping_active());
@@ -17784,6 +17956,73 @@ mod tests {
 
             endpoint.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_pcp_pinhole_propagates_and_survives_ipv4_mapping_removal() {
+        let config = P2pConfig::builder()
+            .port_mapping_enabled(false)
+            .build()
+            .expect("valid config");
+        let endpoint = P2pEndpoint::new(config).await.expect("endpoint");
+        let mut events = endpoint.subscribe();
+
+        let mapped_addr: SocketAddr = "65.21.157.229:41000".parse().expect("valid addr");
+        let pinhole: SocketAddr = "[2a01:4f9:c010:1::5]:41000".parse().expect("valid addr");
+        endpoint.apply_port_mapping_event(PortMappingEvent::Established {
+            snapshot: PortMappingSnapshot {
+                active: true,
+                external_addr: Some(mapped_addr),
+                ipv6_pinhole_addr: None,
+                protocol: Some(PortMappingProtocolKind::NatPmp),
+            },
+        });
+        endpoint.apply_port_mapping_event(PortMappingEvent::PinholeChanged {
+            snapshot: PortMappingSnapshot {
+                active: true,
+                external_addr: Some(mapped_addr),
+                ipv6_pinhole_addr: Some(pinhole),
+                protocol: Some(PortMappingProtocolKind::NatPmp),
+            },
+        });
+
+        assert_eq!(endpoint.port_mapping_ipv6_pinhole_addr(), Some(pinhole));
+        assert!(endpoint.all_external_addrs().contains(&pinhole));
+        let mut saw_pinhole_event = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, P2pEvent::ExternalAddressDiscovered { addr } if addr == TransportAddr::Udp(pinhole))
+            {
+                saw_pinhole_event = true;
+            }
+        }
+        assert!(
+            saw_pinhole_event,
+            "pinhole must surface as an external address"
+        );
+
+        endpoint.apply_port_mapping_event(PortMappingEvent::Removed {
+            external_addr: Some(mapped_addr),
+        });
+        assert!(!endpoint.port_mapping_active());
+        assert_eq!(endpoint.port_mapping_addr(), None);
+        assert_eq!(endpoint.port_mapping_ipv6_pinhole_addr(), Some(pinhole));
+        assert_eq!(
+            endpoint.port_mapping_protocol(),
+            Some(PortMappingProtocolKind::Pcp)
+        );
+
+        // A non-global pinhole (ULA) is never advertised.
+        endpoint.apply_port_mapping_event(PortMappingEvent::PinholeChanged {
+            snapshot: PortMappingSnapshot {
+                ipv6_pinhole_addr: Some("[fd00::5]:41000".parse().expect("valid addr")),
+                protocol: Some(PortMappingProtocolKind::Pcp),
+                ..PortMappingSnapshot::default()
+            },
+        });
+        assert_eq!(endpoint.port_mapping_ipv6_pinhole_addr(), None);
+        assert!(!endpoint.all_external_addrs().contains(&pinhole));
+
+        endpoint.shutdown().await;
     }
 
     #[tokio::test]
@@ -17801,6 +18040,7 @@ mod tests {
                 snapshot: PortMappingSnapshot {
                     active: true,
                     external_addr: Some(mapped_addr),
+                    ..PortMappingSnapshot::default()
                 },
             });
             endpoint.apply_port_mapping_event(PortMappingEvent::Failed {
@@ -17850,10 +18090,12 @@ mod tests {
             endpoint.apply_port_mapping_snapshot(PortMappingSnapshot {
                 active: true,
                 external_addr: Some(first_addr),
+                ..PortMappingSnapshot::default()
             });
             endpoint.apply_port_mapping_snapshot(PortMappingSnapshot {
                 active: true,
                 external_addr: Some(second_addr),
+                ..PortMappingSnapshot::default()
             });
 
             let collected = collect_broadcast_events(&mut events);
@@ -17958,6 +18200,7 @@ mod tests {
         listener.apply_port_mapping_snapshot(PortMappingSnapshot {
             active: true,
             external_addr: Some(mapped_addr),
+            ..PortMappingSnapshot::default()
         });
         assert_eq!(
             listener.inner.relay_server_public_address(),
@@ -18038,6 +18281,38 @@ mod tests {
 
     /// ADR-019 Validation 2 (replaces
     /// `test_relay_service_enabled_reports_effective_runtime_when_legacy_flag_is_disabled`):
+    /// Shutdown waits (bounded) for the port-mapping task, which deletes its
+    /// router leases once the shutdown token is cancelled.
+    #[tokio::test]
+    async fn shutdown_awaits_port_mapping_release() {
+        let endpoint = P2pEndpoint::new(
+            P2pConfig::builder()
+                .bind_addr(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+                .port_mapping_enabled(false)
+                .build()
+                .expect("valid config"),
+        )
+        .await
+        .expect("endpoint should create");
+
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = endpoint.shutdown.clone();
+        let released_flag = Arc::clone(&released);
+        *endpoint.port_mapping_task.lock() = Some(tokio::spawn(async move {
+            token.cancelled().await;
+            // Stand-in for the lifetime-0 delete round trip.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            released_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        endpoint.shutdown().await;
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "shutdown returned before router leases were released"
+        );
+        assert!(endpoint.port_mapping_task.lock().is_none());
+    }
+
     /// `enable_relay_service = false` is honoured. The endpoint reports
     /// `relay_service_enabled() == false` and builds no relay server.
     #[tokio::test]
@@ -18061,6 +18336,13 @@ mod tests {
             "a node with relay serving off must build no relay server"
         );
         assert_eq!(endpoint.inner.relay_server_runtime_metrics(), (0, 0));
+        // Disabling with a quota must not lazily create a server.
+        endpoint.set_relay_service_enabled_with_quota(
+            false,
+            crate::masque::RelayServiceQuota::community(),
+        );
+        assert!(!endpoint.inner.relay_server_present());
+        assert!(endpoint.relay_service_quota().is_none());
         endpoint.shutdown().await;
 
         // Default: serving on, relay server built.
@@ -27762,7 +28044,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn p2p_endpoint_nat64_augmentation_is_opt_in_and_reverse_maps_to_ipv4() {
+        async fn p2p_endpoint_nat64_augmentation_honours_opt_out_and_reverse_maps_to_ipv4() {
             let public_v4: SocketAddr = "93.184.216.34:5483".parse().unwrap();
             let lan_v4: SocketAddr = "192.168.1.9:5483".parse().unwrap();
             let v6_only =
@@ -27771,11 +28053,12 @@ mod tests {
             let default_ep = P2pEndpoint::new(
                 P2pConfig::builder()
                     .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                    .nat64_synthesis(false)
                     .build()
                     .unwrap(),
             )
             .await
-            .expect("default endpoint");
+            .expect("opted-out endpoint");
             default_ep.nat64_cache().record_ra_option(
                 v6_only,
                 crate::nat64::Pref64RaOption {

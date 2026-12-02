@@ -151,6 +151,9 @@ pub struct NodeStatus {
     /// The currently mapped public address, if router port mapping is active.
     pub port_mapping_addr: Option<SocketAddr>,
 
+    /// Global IPv6 address opened by a PCP firewall pinhole, if any.
+    pub port_mapping_ipv6_pinhole: Option<SocketAddr>,
+
     /// Whether first-party mDNS browsing is currently active.
     pub mdns_browsing: bool,
 
@@ -254,6 +257,7 @@ impl Default for NodeStatus {
             has_global_address: false,
             port_mapping_active: false,
             port_mapping_addr: None,
+            port_mapping_ipv6_pinhole: None,
             mdns_browsing: false,
             mdns_advertising: false,
             mdns_discovered_peers: 0,

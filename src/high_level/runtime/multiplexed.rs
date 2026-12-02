@@ -803,6 +803,7 @@ pub struct MultiplexedUdpSocket {
     virtual_routes: Arc<RwLock<VirtualRouteTable>>,
     virtual_recv: Arc<VirtualRecvQueue>,
     stats: Arc<MultiplexedSocketStats>,
+    dial_back: Arc<crate::dial_back::DialBackState>,
 }
 
 impl fmt::Debug for MultiplexedUdpSocket {
@@ -925,7 +926,13 @@ impl MultiplexedUdpSocket {
             virtual_routes: Arc::new(RwLock::new(VirtualRouteTable::new())),
             virtual_recv: Arc::new(VirtualRecvQueue::new(virtual_recv_capacity)),
             stats: Arc::new(MultiplexedSocketStats::default()),
+            dial_back: Arc::new(crate::dial_back::DialBackState::default()),
         })
+    }
+
+    /// Dial-back probe state whose registry is consulted on physical receives.
+    pub(crate) fn dial_back_state(&self) -> Arc<crate::dial_back::DialBackState> {
+        Arc::clone(&self.dial_back)
     }
 
     /// Convenience constructor for a single primary dual-stack slot.
@@ -1395,6 +1402,27 @@ impl MultiplexedUdpSocket {
         }
     }
 
+    /// Consume a dial-back probe for a live registration; physical slots only,
+    /// since a relayed copy would not prove direct inbound reachability.
+    fn intercept_dial_back_probe(
+        dial_back: &crate::dial_back::DialBackState,
+        buf: &[u8],
+        meta: &RecvMeta,
+        slot_id: SocketSlotId,
+    ) -> bool {
+        if meta.len != crate::dial_back::DIAL_BACK_PROBE_LEN {
+            return false;
+        }
+        let Some(payload) = buf.get(..meta.len) else {
+            return false;
+        };
+        let consumed = dial_back.probes.try_intercept(payload, meta.addr, slot_id);
+        if consumed {
+            debug!(addr = %meta.addr, ?slot_id, "consumed dial-back probe datagram");
+        }
+        consumed
+    }
+
     /// Poll a single physical socket family, dropping any datagram whose source
     /// IP matches the synthetic virtual ULA prefix (`fd00:53a0:5251::/48`) and
     /// tagging every kept datagram with its exact `slot_id`.
@@ -1406,6 +1434,7 @@ impl MultiplexedUdpSocket {
         socket_is_v4: bool,
         map_v4_to_v6: bool,
         stats: &MultiplexedSocketStats,
+        dial_back: &crate::dial_back::DialBackState,
         cx: &mut Context<'_>,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -1458,6 +1487,9 @@ impl MultiplexedUdpSocket {
                             if let Some(IpAddr::V4(v4)) = m.dst_ip {
                                 m.dst_ip = Some(IpAddr::V6(v4.to_ipv6_mapped()));
                             }
+                        }
+                        if Self::intercept_dial_back_probe(dial_back, &bufs[i], &m, slot_id) {
+                            continue;
                         }
                         if kept != i {
                             let len = m.len.min(bufs[kept].len()).min(bufs[i].len());
@@ -1564,6 +1596,7 @@ impl AsyncUdpSocket for MultiplexedUdpSocket {
                             !is_v6,
                             self.endpoint_is_v6,
                             &self.stats,
+                            &self.dial_back,
                             cx,
                             &mut bufs[..limit],
                             &mut meta[..limit],
@@ -1605,6 +1638,14 @@ impl AsyncUdpSocket for MultiplexedUdpSocket {
                                                 slot_id = ?slot.slot_id,
                                                 "dropped spoofed synthetic virtual ULA packet on abstract physical UDP socket"
                                             );
+                                            continue;
+                                        }
+                                        if Self::intercept_dial_back_probe(
+                                            &self.dial_back,
+                                            &bufs[i],
+                                            &m,
+                                            slot.slot_id,
+                                        ) {
                                             continue;
                                         }
                                         if kept != i {

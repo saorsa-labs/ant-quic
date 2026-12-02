@@ -178,7 +178,8 @@ pub struct RelaySession {
 /// bounded to at most one packet per racing task at window rollover.
 #[derive(Debug)]
 struct DirectionRateLimiter {
-    limit_bytes_per_sec: u64,
+    /// Atomic so the server-wide limiter can be retuned while sessions forward.
+    limit_bytes_per_sec: AtomicU64,
     bytes_in_window: AtomicU64,
     window_start_ms: AtomicU64,
 }
@@ -186,18 +187,19 @@ struct DirectionRateLimiter {
 impl DirectionRateLimiter {
     fn new(limit_bytes_per_sec: u64) -> Self {
         Self {
-            limit_bytes_per_sec,
+            limit_bytes_per_sec: AtomicU64::new(limit_bytes_per_sec),
             bytes_in_window: AtomicU64::new(0),
             window_start_ms: AtomicU64::new(0),
         }
     }
 
     fn check(&self, now_ms: u64, bytes: usize) -> bool {
-        if self.limit_bytes_per_sec == 0 {
+        let limit = self.limit_bytes_per_sec.load(Ordering::Relaxed);
+        if limit == 0 {
             return true;
         }
         let bytes_u64 = bytes as u64;
-        if bytes_u64 > self.limit_bytes_per_sec {
+        if bytes_u64 > limit {
             return false;
         }
 
@@ -217,7 +219,7 @@ impl DirectionRateLimiter {
             let Some(next) = current.checked_add(bytes_u64) else {
                 return false;
             };
-            if next > self.limit_bytes_per_sec {
+            if next > limit {
                 return false;
             }
             if self
@@ -226,6 +228,62 @@ impl DirectionRateLimiter {
                 .is_ok()
             {
                 return true;
+            }
+        }
+    }
+}
+
+/// Lock-free 1-second fixed-window byte limiter shared by every session on one
+/// relay server, so a node relaying for others cannot saturate its own uplink.
+///
+/// Both forwarding directions draw from the same budget. A limit of `0` means
+/// unlimited; the limit can be changed at runtime with [`Self::set_limit`].
+#[derive(Debug)]
+pub struct GlobalRelayRateLimiter {
+    epoch: Instant,
+    limiter: DirectionRateLimiter,
+}
+
+impl GlobalRelayRateLimiter {
+    /// Create a limiter allowing `limit_bytes_per_sec` bytes per second (`0` = unlimited).
+    pub fn new(limit_bytes_per_sec: u64) -> Self {
+        Self {
+            epoch: Instant::now(),
+            limiter: DirectionRateLimiter::new(limit_bytes_per_sec),
+        }
+    }
+
+    /// Current limit in bytes per second (`0` = unlimited).
+    pub fn limit(&self) -> u64 {
+        self.limiter.limit_bytes_per_sec.load(Ordering::Relaxed)
+    }
+
+    /// Change the limit; takes effect on the next check.
+    pub fn set_limit(&self, limit_bytes_per_sec: u64) {
+        self.limiter
+            .limit_bytes_per_sec
+            .store(limit_bytes_per_sec, Ordering::Relaxed);
+    }
+
+    /// Account `bytes` against the shared budget, returning `false` when it is exhausted.
+    pub fn check(&self, bytes: usize) -> bool {
+        let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.limiter.check(now_ms, bytes)
+    }
+
+    /// Return `bytes` taken by [`Self::check`] for a packet that was then
+    /// dropped. Always `false`, so it can end an admission expression.
+    fn refund(&self, bytes: usize) -> bool {
+        if self.limit() == 0 {
+            return false;
+        }
+        let window = &self.limiter.bytes_in_window;
+        let mut current = window.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(bytes as u64);
+            match window.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return false,
+                Err(actual) => current = actual,
             }
         }
     }
@@ -245,6 +303,8 @@ pub struct SessionForwardingHandle {
     outbound_limiter: Arc<DirectionRateLimiter>,
     /// Target → client bandwidth limiter.
     inbound_limiter: Arc<DirectionRateLimiter>,
+    /// Cancelled when the relay drains its sessions, ending live forwarding loops.
+    drain: tokio_util::sync::CancellationToken,
 }
 
 impl SessionForwardingHandle {
@@ -254,6 +314,7 @@ impl SessionForwardingHandle {
             last_activity_ms: Arc::new(AtomicU64::new(0)),
             outbound_limiter: Arc::new(DirectionRateLimiter::new(bandwidth_limit)),
             inbound_limiter: Arc::new(DirectionRateLimiter::new(bandwidth_limit)),
+            drain: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -284,9 +345,33 @@ impl SessionForwardingHandle {
         self.inbound_limiter.check(self.elapsed_ms(), bytes)
     }
 
+    /// Admit `bytes` client → target against `global` first, then this
+    /// session's budget. Neither budget is charged for a packet the other
+    /// refuses.
+    pub fn admit_outbound(&self, global: &GlobalRelayRateLimiter, bytes: usize) -> bool {
+        global.check(bytes) && (self.check_outbound_rate_limit(bytes) || global.refund(bytes))
+    }
+
+    /// Admit `bytes` target → client against `global` first, then this
+    /// session's budget. Neither budget is charged for a packet the other
+    /// refuses.
+    pub fn admit_inbound(&self, global: &GlobalRelayRateLimiter, bytes: usize) -> bool {
+        global.check(bytes) && (self.check_inbound_rate_limit(bytes) || global.refund(bytes))
+    }
+
     /// Backwards-compatible alias checking the client → target rate limit.
     pub fn check_rate_limit(&self, bytes: usize) -> bool {
         self.check_outbound_rate_limit(bytes)
+    }
+
+    /// Signal live forwarding loops for this session to stop.
+    pub fn cancel_forwarding(&self) {
+        self.drain.cancel();
+    }
+
+    /// Resolves once [`Self::cancel_forwarding`] has been called.
+    pub async fn forwarding_cancelled(&self) {
+        self.drain.cancelled().await;
     }
 }
 
@@ -355,6 +440,11 @@ impl RelaySession {
     /// Check if session has timed out (idle duration exceeds `session_timeout`).
     pub fn is_timed_out(&self) -> bool {
         self.forwarding.idle_duration() > self.config.session_timeout
+    }
+
+    /// Whether the session has been idle for longer than `timeout`.
+    pub fn is_idle_longer_than(&self, timeout: Duration) -> bool {
+        self.forwarding.idle_duration() > timeout
     }
 
     /// Check if session is active
@@ -903,5 +993,98 @@ mod tests {
             threads.into_iter().map(|t| t.join().unwrap()).sum()
         });
         assert_eq!(accepted, 10, "10 * 100B = 1000B budget within one window");
+    }
+
+    /// The global limiter is one budget for every session: sessions whose own
+    /// per-session budgets are still open are refused once it is spent.
+    #[test]
+    fn global_relay_rate_limiter_caps_bytes_across_sessions() {
+        let global = Arc::new(GlobalRelayRateLimiter::new(1000));
+        let sessions: Vec<SessionForwardingHandle> = (0..3)
+            .map(|id| {
+                let config = RelaySessionConfig {
+                    bandwidth_limit: 1000,
+                    ..Default::default()
+                };
+                RelaySession::new(id, config, test_addr(9000)).forwarding_handle()
+            })
+            .collect();
+
+        // Deterministic clock: each session forwards 400B in the same window.
+        let admitted: Vec<bool> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, session)| {
+                session.check_outbound_rate_limit(400) && global.limiter.check(i as u64, 400)
+            })
+            .collect();
+        assert_eq!(
+            admitted,
+            vec![true, true, false],
+            "800B fits, 1200B does not"
+        );
+        // Remaining 200B of global budget is still usable by any session.
+        assert!(global.limiter.check(5, 200));
+        assert!(!global.limiter.check(6, 1));
+        // The next window restores the whole budget.
+        assert!(global.limiter.check(1000, 1000));
+
+        // Concurrent sessions never exceed the shared budget in one window.
+        let fresh = Arc::new(GlobalRelayRateLimiter::new(1000));
+        let accepted: usize = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..6)
+                .map(|_| {
+                    let g = Arc::clone(&fresh);
+                    s.spawn(move || (0..50).filter(|_| g.limiter.check(0, 100)).count())
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(accepted, 10, "10 * 100B = 1000B shared budget");
+    }
+
+    /// A global-limiter rejection leaves the session's own budget untouched,
+    /// and a per-session rejection hands the global bytes back.
+    #[test]
+    fn global_rejection_does_not_drain_session_budget() {
+        let config = RelaySessionConfig {
+            bandwidth_limit: 1000,
+            ..Default::default()
+        };
+        let session = RelaySession::new(1, config, test_addr(9000)).forwarding_handle();
+        let global = GlobalRelayRateLimiter::new(100);
+
+        assert!(session.admit_outbound(&global, 100));
+        for _ in 0..20 {
+            assert!(!session.admit_outbound(&global, 100), "global budget spent");
+            assert!(!session.admit_inbound(&global, 100), "global budget spent");
+        }
+        global.set_limit(0);
+        assert!(
+            session.check_outbound_rate_limit(900),
+            "session still has 900B after global refusals"
+        );
+        assert!(session.check_inbound_rate_limit(1000));
+
+        let global = GlobalRelayRateLimiter::new(500);
+        assert!(
+            !session.admit_outbound(&global, 200),
+            "session budget spent"
+        );
+        assert!(global.check(500), "refused packet was refunded globally");
+    }
+
+    #[test]
+    fn global_relay_rate_limiter_limit_is_runtime_adjustable() {
+        let global = GlobalRelayRateLimiter::new(0);
+        assert_eq!(global.limit(), 0);
+        assert!(global.check(usize::MAX / 2), "0 means unlimited");
+
+        global.set_limit(100);
+        assert_eq!(global.limit(), 100);
+        assert!(!global.check(101), "single oversize payload is refused");
+
+        global.set_limit(0);
+        assert!(global.check(1_000_000));
     }
 }

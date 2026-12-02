@@ -186,6 +186,8 @@ pub mod node_status;
 mod coordinator_control;
 /// Circuit-breaker for NAT traversal coordinators.
 pub(crate) mod coordinator_health;
+mod dial_back;
+mod host_addrs;
 /// First-party mDNS discovery state and query types
 pub mod mdns;
 /// Unified events for P2P nodes
@@ -399,6 +401,7 @@ pub use node_event::{DisconnectReason as NodeDisconnectReason, NodeEvent};
 pub use ack_frame::ReceiveRejectReason;
 pub use connection_lifecycle::ConnectionCloseReason;
 pub use diagnostics::{GsoDiagnostics, GsoDiagnosticsSnapshot};
+pub use dial_back::DialBackReport;
 pub use p2p_endpoint::{
     AckDiagnosticsSnapshot, AckOutcomeCounters, AckPeerDiagnosticsSnapshot,
     AckStageDiagnosticsSnapshot, AckStageLatencySnapshot, ConnectionHealth, ConnectionMetrics,
@@ -418,6 +421,8 @@ pub use connection_strategy::{
     StrategyConfig,
 };
 
+/// Runtime relay-service limits and the server-wide byte limiter.
+pub use masque::{GlobalRelayRateLimiter, RelayServiceQuota};
 pub use relay::{
     AuthToken,
     // MASQUE types re-exported from relay module

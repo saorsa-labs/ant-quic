@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -51,8 +51,8 @@ use crate::masque::relay_socket::{
 };
 use crate::masque::{
     Capsule, CompressedDatagram, CompressionAck, CompressionClose, ConnectUdpRequest,
-    ConnectUdpResponse, Datagram, DatagramLaneClaim, RelayForwardMode, RelayLane, RelaySession,
-    RelaySessionConfig, RelaySessionState, UncompressedDatagram,
+    ConnectUdpResponse, Datagram, DatagramLaneClaim, GlobalRelayRateLimiter, RelayForwardMode,
+    RelayLane, RelaySession, RelaySessionConfig, RelaySessionState, UncompressedDatagram,
 };
 use crate::relay::error::{RelayError, RelayResult, SessionErrorKind};
 use crate::shared::normalize_socket_addr;
@@ -83,6 +83,75 @@ impl Default for MasqueRelayConfig {
             global_bandwidth_limit: 100 * 1024 * 1024, // 100 MB/s
             require_authentication: true,
             forward_mode: RelayForwardMode::default(),
+        }
+    }
+}
+
+/// Runtime-adjustable resource limits for a node's relay service.
+///
+/// Applied with [`MasqueRelayServer::apply_quota`]; changes take effect without
+/// restarting the endpoint. Per-session byte limits apply to sessions created
+/// after the change. A `0` byte budget keeps the server's configured default;
+/// it never means "unlimited".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayServiceQuota {
+    /// Maximum concurrent relay sessions. Clamped to at least 1; to refuse
+    /// all relay sessions, turn relay serving off instead.
+    pub max_sessions: usize,
+    /// Per-session, per-direction byte budget per second (`0` = the
+    /// `MasqueRelayConfig` session default).
+    pub max_session_bytes_per_sec: u64,
+    /// Byte budget per second shared by all sessions (`0` =
+    /// `MasqueRelayConfig::global_bandwidth_limit`).
+    pub max_global_bytes_per_sec: u64,
+    /// Idle time after which a session is reaped. `0` means the default
+    /// (300 s); other values are raised to at least
+    /// [`Self::MIN_SESSION_IDLE_TIMEOUT`].
+    pub session_idle_timeout: Duration,
+}
+
+impl Default for RelayServiceQuota {
+    fn default() -> Self {
+        Self {
+            max_sessions: 100,
+            max_session_bytes_per_sec: 0,
+            max_global_bytes_per_sec: 0,
+            session_idle_timeout: Self::DEFAULT_SESSION_IDLE_TIMEOUT,
+        }
+    }
+}
+
+impl RelayServiceQuota {
+    /// Shortest accepted idle timeout; anything lower would reap sessions
+    /// between ordinary keep-alives.
+    pub const MIN_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Idle timeout used when a quota leaves it at zero.
+    pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+    /// This quota with out-of-range values clamped as documented on the fields.
+    pub fn normalized(self) -> Self {
+        let session_idle_timeout = if self.session_idle_timeout.is_zero() {
+            Self::DEFAULT_SESSION_IDLE_TIMEOUT
+        } else {
+            self.session_idle_timeout
+                .max(Self::MIN_SESSION_IDLE_TIMEOUT)
+        };
+        Self {
+            max_sessions: self.max_sessions.max(1),
+            session_idle_timeout,
+            ..self
+        }
+    }
+
+    /// Conservative limits for nodes that relay on a best-effort basis
+    /// (e.g. home or desktop nodes promoted at runtime).
+    pub fn community() -> Self {
+        Self {
+            max_sessions: 16,
+            max_session_bytes_per_sec: 256 * 1024,
+            max_global_bytes_per_sec: 1_000_000,
+            session_idle_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -448,24 +517,23 @@ pub struct MasqueRelayServer {
     started_at: Instant,
     /// Bridged connection count (IPv4↔IPv6)
     bridged_connections: AtomicU64,
+    /// Live session cap; starts at `config.max_sessions`.
+    max_sessions: AtomicUsize,
+    /// Per-session byte budget for new sessions (`0` = `config.session_config`).
+    max_session_bytes_per_sec: AtomicU64,
+    /// Idle reap threshold in milliseconds; starts at `config.session_config.session_timeout`.
+    session_idle_timeout_ms: AtomicU64,
+    /// Byte budget shared by every session on this server.
+    global_rate_limiter: Arc<GlobalRelayRateLimiter>,
+    /// Cleared when relay serving is turned off so a CONNECT-UDP racing the
+    /// drain cannot leave a session behind.
+    accepting: AtomicBool,
 }
 
 impl MasqueRelayServer {
     /// Create a new MASQUE relay server with a single IP version
     pub fn new(config: MasqueRelayConfig, public_address: SocketAddr) -> Self {
-        Self {
-            config,
-            default_public_address: public_address,
-            default_secondary_address: None,
-            public_address: ParkingRwLock::new(public_address),
-            secondary_address: ParkingRwLock::new(None),
-            sessions: RwLock::new(HashMap::new()),
-            client_to_session: RwLock::new(HashMap::new()),
-            next_session_id: AtomicU64::new(1),
-            stats: Arc::new(MasqueRelayStats::new()),
-            started_at: Instant::now(),
-            bridged_connections: AtomicU64::new(0),
-        }
+        Self::with_addresses(config, public_address, None)
     }
 
     /// Create a new dual-stack MASQUE relay server
@@ -501,19 +569,105 @@ impl MasqueRelayServer {
             (ipv6_address, ipv4_address)
         };
 
+        Self::with_addresses(config, primary, Some(secondary))
+    }
+
+    fn with_addresses(
+        config: MasqueRelayConfig,
+        primary: SocketAddr,
+        secondary: Option<SocketAddr>,
+    ) -> Self {
+        let idle_ms =
+            u64::try_from(config.session_config.session_timeout.as_millis()).unwrap_or(u64::MAX);
         Self {
-            config,
             default_public_address: primary,
-            default_secondary_address: Some(secondary),
+            default_secondary_address: secondary,
             public_address: ParkingRwLock::new(primary),
-            secondary_address: ParkingRwLock::new(Some(secondary)),
+            secondary_address: ParkingRwLock::new(secondary),
             sessions: RwLock::new(HashMap::new()),
             client_to_session: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             stats: Arc::new(MasqueRelayStats::new()),
             started_at: Instant::now(),
             bridged_connections: AtomicU64::new(0),
+            max_sessions: AtomicUsize::new(config.max_sessions),
+            max_session_bytes_per_sec: AtomicU64::new(0),
+            session_idle_timeout_ms: AtomicU64::new(idle_ms),
+            global_rate_limiter: Arc::new(GlobalRelayRateLimiter::new(
+                config.global_bandwidth_limit,
+            )),
+            accepting: AtomicBool::new(true),
+            config,
         }
+    }
+
+    /// Update session, bandwidth and idle limits at runtime, after
+    /// [`RelayServiceQuota::normalized`].
+    pub fn apply_quota(&self, quota: RelayServiceQuota) {
+        let quota = quota.normalized();
+        let global_limit = if quota.max_global_bytes_per_sec == 0 {
+            self.config.global_bandwidth_limit
+        } else {
+            quota.max_global_bytes_per_sec
+        };
+        self.max_sessions
+            .store(quota.max_sessions, Ordering::Relaxed);
+        self.max_session_bytes_per_sec
+            .store(quota.max_session_bytes_per_sec, Ordering::Relaxed);
+        self.session_idle_timeout_ms.store(
+            u64::try_from(quota.session_idle_timeout.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.global_rate_limiter.set_limit(global_limit);
+    }
+
+    /// The limits currently in force.
+    pub fn quota(&self) -> RelayServiceQuota {
+        RelayServiceQuota {
+            max_sessions: self.max_sessions.load(Ordering::Relaxed),
+            max_session_bytes_per_sec: self.max_session_bytes_per_sec.load(Ordering::Relaxed),
+            max_global_bytes_per_sec: self.global_rate_limiter.limit(),
+            session_idle_timeout: self.session_idle_timeout(),
+        }
+    }
+
+    fn session_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.session_idle_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Allow or refuse new CONNECT-UDP sessions. Existing sessions are
+    /// unaffected; pair `false` with [`Self::drain_all_sessions`].
+    pub fn set_accepting(&self, accepting: bool) {
+        self.accepting.store(accepting, Ordering::Release);
+    }
+
+    /// Whether new CONNECT-UDP sessions are accepted.
+    pub fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::Acquire)
+    }
+
+    /// Stop every live forwarding loop and remove all sessions, e.g. when
+    /// relay serving is turned off at runtime. Returns how many were closed.
+    pub async fn drain_all_sessions(&self) -> usize {
+        let handles: Vec<_> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .iter()
+                .map(|(id, s)| (*id, s.forwarding_handle()))
+                .collect()
+        };
+        let mut closed = 0;
+        for (session_id, handle) in handles {
+            handle.cancel_forwarding();
+            // NotFound means the forwarding loop already closed it.
+            if self.close_session(session_id).await.is_ok() {
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            tracing::info!(closed, "Drained MASQUE relay sessions");
+        }
+        closed
     }
 
     /// Check if this server supports dual-stack (IPv4 and IPv6)
@@ -705,9 +859,15 @@ impl MasqueRelayServer {
         client_addr: SocketAddr,
     ) -> RelayResult<ConnectUdpResponse> {
         let client_addr = normalize_socket_addr(client_addr);
+        if !self.accepting.load(Ordering::Acquire) {
+            return Ok(ConnectUdpResponse::error(
+                403,
+                "relay service disabled".to_string(),
+            ));
+        }
         // Check session limit
         let current_sessions = self.stats.current_active_sessions();
-        if current_sessions >= self.config.max_sessions as u64 {
+        if current_sessions >= self.max_sessions.load(Ordering::Relaxed) as u64 {
             return Ok(ConnectUdpResponse::error(
                 503,
                 "Server at capacity".to_string(),
@@ -804,11 +964,12 @@ impl MasqueRelayServer {
 
         // Create new session with the bound socket
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
-        let mut session = RelaySession::new(
-            session_id,
-            self.config.session_config.clone(),
-            advertised_address,
-        );
+        let mut session_config = self.config.session_config.clone();
+        let session_bytes_per_sec = self.max_session_bytes_per_sec.load(Ordering::Relaxed);
+        if session_bytes_per_sec > 0 {
+            session_config.bandwidth_limit = session_bytes_per_sec;
+        }
+        let mut session = RelaySession::new(session_id, session_config, advertised_address);
         session.set_client_address(client_addr);
         session.set_udp_socket(udp_socket);
         if let Some(secondary) = secondary_socket {
@@ -819,17 +980,24 @@ impl MasqueRelayServer {
         }
         session.activate()?;
 
-        // Store session
+        // The accepting check shares the sessions lock with the insert so a
+        // concurrent drain either sees this session or this request sees the
+        // disable.
         {
             let mut sessions = self.sessions.write().await;
-            sessions.insert(session_id, session);
-        }
-        {
+            if !self.accepting.load(Ordering::Acquire) {
+                drop(sessions);
+                session.close();
+                return Ok(ConnectUdpResponse::error(
+                    403,
+                    "relay service disabled".to_string(),
+                ));
+            }
             let mut client_map = self.client_to_session.write().await;
+            sessions.insert(session_id, session);
             client_map.insert(client_addr, session_id);
+            self.stats.record_session_created();
         }
-
-        self.stats.record_session_created();
         if requires_bridging {
             self.record_bridged_connection();
         }
@@ -1024,6 +1192,8 @@ impl MasqueRelayServer {
         let server2 = Arc::clone(self);
         let server3 = Arc::clone(self);
         let conn2 = connection.clone();
+        let global_limiter = Arc::clone(&self.global_rate_limiter);
+        let drain = forwarding.clone();
         let forwarding_out = forwarding.clone();
         let forwarding_in = forwarding;
 
@@ -1039,7 +1209,8 @@ impl MasqueRelayServer {
                 loop {
                     match sockets.recv_from_any(&mut buf, &mut buf2).await {
                         Ok((len, source, slot)) => {
-                            if !forwarding_out.check_inbound_rate_limit(len) {
+                            if !forwarding_out.admit_inbound(&global_limiter, len)
+                            {
                                 server.stats.record_rate_limit();
                                 continue;
                             }
@@ -1116,7 +1287,8 @@ impl MasqueRelayServer {
                                 Ok(datagram) => {
                                     let target = datagram.target;
                                     let payload = &datagram.payload;
-                                    if !forwarding_in.check_outbound_rate_limit(payload.len()) {
+                                    if !forwarding_in.admit_outbound(&global_limiter, payload.len())
+                                    {
                                         server2.stats.record_rate_limit();
                                         continue;
                                     }
@@ -1152,9 +1324,7 @@ impl MasqueRelayServer {
                                             client_addr, datagram, payload_clone,
                                         ).await {
                                             DatagramResult::Forward(outbound) => {
-                                                if !forwarding_in.check_outbound_rate_limit(
-                                                    outbound.payload.len(),
-                                                ) {
+                                                if !forwarding_in.admit_outbound(&global_limiter, outbound.payload.len()) {
                                                     server2.stats.record_rate_limit();
                                                     continue;
                                                 }
@@ -1222,6 +1392,8 @@ impl MasqueRelayServer {
                     );
                 }
             } => {},
+
+            _ = drain.forwarding_cancelled() => {},
         }
 
         tracing::info!(session_id, "Relay forwarding loop ended");
@@ -1279,6 +1451,8 @@ impl MasqueRelayServer {
 
         let stats = self.stats();
         let stats2 = self.stats();
+        let global_limiter = Arc::clone(&self.global_rate_limiter);
+        let drain = forwarding.clone();
 
         // `true` while a length/data write pair is mid-flight in the write
         // direction below. If `select!` cancels that direction while this is
@@ -1300,7 +1474,8 @@ impl MasqueRelayServer {
                 loop {
                     match sockets.recv_from_any(&mut buf, &mut buf2).await {
                         Ok((len, source, slot)) => {
-                            if !forwarding_out.check_inbound_rate_limit(len) {
+                            if !forwarding_out.admit_inbound(&global_limiter, len)
+                            {
                                 stats.record_rate_limit();
                                 continue;
                             }
@@ -1391,7 +1566,8 @@ impl MasqueRelayServer {
                     let mut cursor = Bytes::from(frame_buf);
                     match UncompressedDatagram::decode(&mut cursor) {
                         Ok(datagram) => {
-                            if !forwarding_in.check_outbound_rate_limit(datagram.payload.len()) {
+                            if !forwarding_in.admit_outbound(&global_limiter, datagram.payload.len())
+                            {
                                 stats2.record_rate_limit();
                                 continue;
                             }
@@ -1429,6 +1605,9 @@ impl MasqueRelayServer {
                 // stream error instead of misparsing a truncated frame.
                 read_clean && !mid_frame.load(Ordering::Relaxed)
             },
+
+            // Drained: finish cleanly unless a frame was cut mid-write.
+            _ = drain.forwarding_cancelled() => !mid_frame.load(Ordering::Relaxed),
         };
 
         if send_stream_intact {
@@ -1724,6 +1903,8 @@ impl MasqueRelayServer {
         let lane_stream = Arc::clone(&lane);
         let uncompressed_ctx_out = Arc::clone(&uncompressed_ctx);
         let uncompressed_ctx_stream = Arc::clone(&uncompressed_ctx);
+        let global_limiter = Arc::clone(&self.global_rate_limiter);
+        let drain = forwarding.clone();
         let forwarding_out = forwarding.clone();
         let forwarding_stream = forwarding.clone();
         let forwarding_dgram = forwarding;
@@ -1737,7 +1918,8 @@ impl MasqueRelayServer {
                     match sockets.udp_recv_with_ecn_any(&mut buf, &mut buf2).await {
                         Ok(packets) => {
                             for (payload, source, ecn) in packets {
-                                if !forwarding_out.check_inbound_rate_limit(payload.len()) {
+                                if !forwarding_out.admit_inbound(&global_limiter, payload.len())
+                                {
                                     stats_out.record_rate_limit();
                                     continue;
                                 }
@@ -2056,7 +2238,8 @@ impl MasqueRelayServer {
 
                     let mut cursor = Bytes::from(frame_buf);
                     if let Ok(datagram) = UncompressedDatagram::decode(&mut cursor) {
-                        if !forwarding_stream.check_outbound_rate_limit(datagram.payload.len()) {
+                        if !forwarding_stream.admit_outbound(&global_limiter, datagram.payload.len())
+                        {
                             stats_stream_in.record_rate_limit();
                             continue;
                         }
@@ -2108,7 +2291,8 @@ impl MasqueRelayServer {
                     if let Some((target, ecn)) = comp_target {
                         let mut cursor = data;
                         if let Ok(comp) = CompressedDatagram::decode(&mut cursor) {
-                            if !forwarding_dgram.check_outbound_rate_limit(comp.payload.len()) {
+                            if !forwarding_dgram.admit_outbound(&global_limiter, comp.payload.len())
+                            {
                                 stats_dgram_in.record_rate_limit();
                                 continue;
                             }
@@ -2132,7 +2316,8 @@ impl MasqueRelayServer {
 
                     let mut cursor = data;
                     if let Ok(datagram) = UncompressedDatagram::decode(&mut cursor) {
-                        if !forwarding_dgram.check_outbound_rate_limit(datagram.payload.len()) {
+                        if !forwarding_dgram.admit_outbound(&global_limiter, datagram.payload.len())
+                        {
                             stats_dgram_in.record_rate_limit();
                             continue;
                         }
@@ -2148,6 +2333,8 @@ impl MasqueRelayServer {
                     }
                 }
             } => !mid_frame.load(Ordering::Relaxed),
+
+            _ = drain.forwarding_cancelled() => !mid_frame.load(Ordering::Relaxed),
         };
 
         if send_stream_intact {
@@ -2208,11 +2395,12 @@ impl MasqueRelayServer {
     ///
     /// Should be called periodically to remove timed-out sessions.
     pub async fn cleanup_expired_sessions(&self) -> usize {
+        let idle_timeout = self.session_idle_timeout();
         let expired_ids: Vec<u64> = {
             let sessions = self.sessions.read().await;
             sessions
                 .iter()
-                .filter(|(_, s)| s.is_timed_out())
+                .filter(|(_, s)| s.is_idle_longer_than(idle_timeout))
                 .map(|(id, _)| *id)
                 .collect()
         };
@@ -4722,6 +4910,273 @@ mod tests {
 
         drop((c_send, c_recv, client_conn));
         let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+    }
+
+    #[tokio::test]
+    async fn apply_quota_updates_limits_and_drain_closes_all_sessions() {
+        let server = MasqueRelayServer::new(MasqueRelayConfig::default(), test_addr(9000));
+        assert_eq!(server.quota().max_sessions, 1000);
+
+        let quota = RelayServiceQuota {
+            max_sessions: 2,
+            ..RelayServiceQuota::community()
+        };
+        server.apply_quota(quota);
+        assert_eq!(server.quota(), quota);
+
+        let request = ConnectUdpRequest::bind_any();
+        for id in 1..=2 {
+            let response = server
+                .handle_connect_request(&request, client_addr(id))
+                .await
+                .unwrap();
+            assert!(response.is_success());
+        }
+        let refused = server
+            .handle_connect_request(&request, client_addr(3))
+            .await
+            .unwrap();
+        assert_eq!(refused.status, 503, "runtime max_sessions is enforced");
+
+        {
+            let sessions = server.sessions.read().await;
+            assert!(
+                sessions
+                    .values()
+                    .all(|s| s.config().bandwidth_limit == 256 * 1024),
+                "new sessions take the quota's per-session budget"
+            );
+        }
+
+        assert_eq!(server.drain_all_sessions().await, 2);
+        assert_eq!(server.session_count().await, 0);
+        assert_eq!(server.stats().current_active_sessions(), 0);
+        assert!(
+            server
+                .get_session_for_client(client_addr(1))
+                .await
+                .is_none()
+        );
+
+        // Idle timeout from the quota drives the reaper. Sub-floor values
+        // are clamped, so shorten it directly to keep the test fast.
+        server.apply_quota(RelayServiceQuota {
+            session_idle_timeout: Duration::from_millis(10),
+            ..quota
+        });
+        assert_eq!(
+            server.quota().session_idle_timeout,
+            RelayServiceQuota::MIN_SESSION_IDLE_TIMEOUT
+        );
+        server.session_idle_timeout_ms.store(10, Ordering::Relaxed);
+        server
+            .handle_connect_request(&request, client_addr(4))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(server.cleanup_expired_sessions().await, 1);
+    }
+
+    #[test]
+    fn quota_is_normalized_and_zero_keeps_configured_defaults() {
+        let server = MasqueRelayServer::new(MasqueRelayConfig::default(), test_addr(9000));
+        let configured_global = MasqueRelayConfig::default().global_bandwidth_limit;
+        assert_eq!(server.quota().max_global_bytes_per_sec, configured_global);
+
+        server.apply_quota(RelayServiceQuota::default());
+        let applied = server.quota();
+        assert_eq!(
+            applied.max_global_bytes_per_sec, configured_global,
+            "a zero global budget must not wipe the configured limit"
+        );
+        assert_eq!(
+            applied.session_idle_timeout,
+            RelayServiceQuota::DEFAULT_SESSION_IDLE_TIMEOUT
+        );
+
+        server.apply_quota(RelayServiceQuota {
+            max_sessions: 0,
+            max_global_bytes_per_sec: 0,
+            session_idle_timeout: Duration::ZERO,
+            ..RelayServiceQuota::community()
+        });
+        let applied = server.quota();
+        assert_eq!(applied.max_sessions, 1);
+        assert_eq!(applied.max_global_bytes_per_sec, configured_global);
+        assert_eq!(
+            applied.session_idle_timeout,
+            RelayServiceQuota::DEFAULT_SESSION_IDLE_TIMEOUT
+        );
+
+        server.apply_quota(RelayServiceQuota {
+            session_idle_timeout: Duration::from_millis(1),
+            ..RelayServiceQuota::community()
+        });
+        assert_eq!(
+            server.quota().session_idle_timeout,
+            RelayServiceQuota::MIN_SESSION_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            server.quota(),
+            RelayServiceQuota {
+                session_idle_timeout: RelayServiceQuota::MIN_SESSION_IDLE_TIMEOUT,
+                ..RelayServiceQuota::community()
+            }
+        );
+    }
+
+    /// CONNECT-UDP requests racing a disable-then-drain never leave a live
+    /// session behind, and nothing is accepted once disabled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_racing_disable_and_drain_leaves_no_session() {
+        for round in 0..20u8 {
+            let server = Arc::new(MasqueRelayServer::new(
+                MasqueRelayConfig::default(),
+                test_addr(9000),
+            ));
+            let requests: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let server = Arc::clone(&server);
+                    tokio::spawn(async move {
+                        server
+                            .handle_connect_request(
+                                &ConnectUdpRequest::bind_any(),
+                                client_addr(round.wrapping_mul(8).wrapping_add(i)),
+                            )
+                            .await
+                    })
+                })
+                .collect();
+            tokio::task::yield_now().await;
+            server.set_accepting(false);
+            server.drain_all_sessions().await;
+            for request in requests {
+                let response = request.await.unwrap().unwrap();
+                assert!(
+                    response.is_success() || response.status == 403,
+                    "unexpected status {}",
+                    response.status
+                );
+            }
+            // A request that won the race was drained above; one that lost
+            // was refused without inserting. No second drain is needed.
+            assert_eq!(server.session_count().await, 0, "round {round}");
+            assert_eq!(server.stats().current_active_sessions(), 0);
+
+            let refused = server
+                .handle_connect_request(&ConnectUdpRequest::bind_any(), client_addr(255))
+                .await
+                .unwrap();
+            assert_eq!(refused.status, 403);
+            assert_eq!(server.session_count().await, 0);
+        }
+    }
+
+    /// Draining stops a live forwarding loop and ends the client's stream.
+    #[tokio::test]
+    async fn drain_all_sessions_ends_live_stream_forwarding() {
+        let server = Arc::new(MasqueRelayServer::new(
+            MasqueRelayConfig::default(),
+            "127.0.0.1:9000".parse().unwrap(),
+        ));
+        let (session_id, _) = live_session_with_socket(&server).await;
+        let (client_conn, relay_conn) = relay_loopback_pair().await;
+        let server_clone = Arc::clone(&server);
+        let forwarding = tokio::spawn(async move {
+            let (send, recv) = relay_conn.accept_bi().await.unwrap();
+            server_clone
+                .run_stream_forwarding_loop(session_id, send, recv)
+                .await;
+        });
+        let (mut c_send, mut c_recv) = client_conn.open_bi().await.unwrap();
+        let probe = UncompressedDatagram::new(
+            VarInt::from_u32(0),
+            "127.0.0.1:9".parse().unwrap(),
+            Bytes::from_static(b"x"),
+        )
+        .encode();
+        write_frame(&mut c_send, &probe).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(server.drain_all_sessions().await, 1);
+        tokio::time::timeout(Duration::from_secs(5), forwarding)
+            .await
+            .expect("forwarding loop ends after drain")
+            .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), c_recv.read_to_end(1024)).await;
+        assert!(end.is_ok(), "client stream ends after drain");
+        assert_eq!(server.session_count().await, 0);
+    }
+
+    /// The global byte budget is shared: target->client traffic on two live
+    /// sessions, each within its own per-session budget, is capped in total.
+    #[tokio::test]
+    async fn live_relay_global_rate_limit_spans_sessions() {
+        let server = Arc::new(MasqueRelayServer::new(
+            MasqueRelayConfig::default(),
+            "127.0.0.1:9000".parse().unwrap(),
+        ));
+        server.apply_quota(RelayServiceQuota {
+            max_global_bytes_per_sec: 300,
+            ..RelayServiceQuota::default()
+        });
+
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for seed in [21u8, 22] {
+            let (session_id, relay_udp) = live_session_with_socket_for(&server, seed).await;
+            let (client_conn, relay_conn) = relay_loopback_pair().await;
+            let server_clone = Arc::clone(&server);
+            tasks.push(tokio::spawn(async move {
+                let (send, recv) = relay_conn.accept_bi().await.unwrap();
+                server_clone
+                    .run_stream_forwarding_loop(session_id, send, recv)
+                    .await;
+            }));
+            let (mut c_send, c_recv) = client_conn.open_bi().await.unwrap();
+            let probe = UncompressedDatagram::new(
+                VarInt::from_u32(0),
+                target.local_addr().unwrap(),
+                Bytes::from_static(b"p"),
+            )
+            .encode();
+            write_frame(&mut c_send, &probe).await;
+            clients.push((client_conn, c_send, c_recv, relay_udp));
+        }
+        // Let both loops start (the 1B probes draw a little budget).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = server.stats().rate_limit_rejections.load(Ordering::Relaxed);
+
+        // 2 sessions x 5 x 100B = 1000B; at most 300B per window passes.
+        for _ in 0..5 {
+            for (_, _, _, relay_udp) in &clients {
+                target.send_to(&[0x5A; 100], *relay_udp).await.unwrap();
+            }
+        }
+
+        let mut delivered = 0;
+        for (_, _, c_recv, _) in &mut clients {
+            while tokio::time::timeout(Duration::from_millis(300), read_relay_frame(c_recv))
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        let rejected = server.stats().rate_limit_rejections.load(Ordering::Relaxed) - before;
+        // A window rollover mid-burst can admit at most one more window's worth.
+        assert!(
+            delivered <= 6,
+            "delivered {delivered} x 100B past a 300B/s cap"
+        );
+        assert!(rejected >= 4, "only {rejected} rejections recorded");
+        assert_eq!(delivered + rejected as usize, 10);
+
+        drop(clients);
+        for task in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
     }
 
     // ---------------------------------------------------------------------

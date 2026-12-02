@@ -363,7 +363,7 @@ use crate::{
     masque::integration::{RelayManager, RelayManagerConfig},
     // Symmetric P2P: Every node provides relay services
     masque::refusal_cache::RelayRefusalCache,
-    masque::relay_server::{MasqueRelayConfig, MasqueRelayServer},
+    masque::relay_server::{MasqueRelayConfig, MasqueRelayServer, RelayServiceQuota},
     // Multi-transport support
     nat_traversal::CapabilityFlags,
     transport::{TransportAddr, TransportCapabilities, TransportType},
@@ -1708,6 +1708,16 @@ impl Drop for PollWaitGuard {
     }
 }
 
+/// Relay server slot shared between the endpoint and its background tasks.
+type SharedRelayServer = Arc<ParkingRwLock<Option<Arc<MasqueRelayServer>>>>;
+
+/// Router-assigned (IPv4 mapping, IPv6 pinhole) relay addresses. They win
+/// over observed addresses of the same family on every reconciliation.
+type RouterMappedAddrs = Arc<ParkingRwLock<(Option<SocketAddr>, Option<SocketAddr>)>>;
+
+/// Upper bound on draining relay sessions after relay serving is turned off.
+const RELAY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// High-level NAT traversal endpoint for Autonomi P2P networks
 pub struct NatTraversalEndpoint {
     /// Underlying QUIC endpoint
@@ -1826,10 +1836,18 @@ pub struct NatTraversalEndpoint {
     /// the original socket or register a late-completing handshake after the
     /// lifecycle sweep.
     accept_worker_handles: Arc<ParkingMutex<Vec<tokio::task::JoinHandle<()>>>>,
-    /// MASQUE relay server. `None` when relay serving is turned off by
-    /// `enable_relay_service = false` (ADR-019); relay requests are then
+    /// Live relay-serving switch (ADR-019). While `false`, relay requests are
     /// answered `403 "relay service disabled"`.
-    relay_server: Option<Arc<MasqueRelayServer>>,
+    relay_service_enabled: Arc<AtomicBool>,
+    /// MASQUE relay server, created lazily when serving is first enabled.
+    /// Shared with the discovery task so a late server still gets its public
+    /// addresses reconciled.
+    relay_server: SharedRelayServer,
+    /// Router-mapped relay addresses, shared with the discovery task.
+    relay_router_mapped: RouterMappedAddrs,
+    /// Primary bind address, other bound addresses and forward mode, kept so
+    /// a lazily created server is dual-stack when the endpoint is.
+    relay_bind_context: (SocketAddr, Vec<SocketAddr>, crate::masque::RelayForwardMode),
     /// ADR-019: count of relay requests refused because serving is off.
     relay_requests_refused_disabled: Arc<AtomicU64>,
     /// ADR-019 (Validation 5): coordination requests this node forwarded as
@@ -3080,10 +3098,22 @@ impl NatTraversalEndpoint {
             );
             return None;
         }
+        Some(Self::new_relay_server(
+            local_addr,
+            extra_bound_addrs,
+            config.relay_forward_mode,
+        ))
+    }
+
+    fn new_relay_server(
+        local_addr: SocketAddr,
+        extra_bound_addrs: &[SocketAddr],
+        forward_mode: crate::masque::RelayForwardMode,
+    ) -> Arc<MasqueRelayServer> {
         let relay_config = MasqueRelayConfig {
             max_sessions: 100, // Reasonable limit for resource budget
             require_authentication: true,
-            forward_mode: config.relay_forward_mode,
+            forward_mode,
             ..MasqueRelayConfig::default()
         };
 
@@ -3094,7 +3124,7 @@ impl NatTraversalEndpoint {
             "Created MASQUE relay server on {} (symmetric P2P node, dual_stack={})",
             local_addr, dual,
         );
-        Some(server_arc)
+        server_arc
     }
 
     fn create_symmetric_relay_server(
@@ -3322,6 +3352,7 @@ impl NatTraversalEndpoint {
         // Create the MASQUE relay server unless relay serving is turned off
         // (ADR-019). Using relays and coordination do not depend on it.
         let relay_server = Self::build_relay_server(&config, local_addr, &all_bound_addrs);
+        let relay_bind_context = (local_addr, all_bound_addrs, config.relay_forward_mode);
 
         // Clone the callback for background tasks before moving into endpoint
         let event_callback_for_poll = event_callback.clone();
@@ -3378,7 +3409,10 @@ impl NatTraversalEndpoint {
             multiplexed_socket: ParkingRwLock::new(multiplexed_socket),
             inbound_retry: crate::inbound_retry::InboundRetryGate::new(config.stateless_retry),
             accept_worker_handles: Arc::new(ParkingMutex::new(Vec::new())),
-            relay_server,
+            relay_service_enabled: Arc::new(AtomicBool::new(relay_server.is_some())),
+            relay_server: Arc::new(ParkingRwLock::new(relay_server)),
+            relay_router_mapped: Arc::new(ParkingRwLock::new((None, None))),
+            relay_bind_context,
             relay_requests_refused_disabled: Arc::new(AtomicU64::new(0)),
             coordination_requests_forwarded: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -3624,6 +3658,7 @@ impl NatTraversalEndpoint {
         let event_tx_clone = event_tx;
         let connections_clone = endpoint.connections.clone();
         let relay_server_for_poll = endpoint.relay_server.clone();
+        let relay_router_mapped_for_poll = endpoint.relay_router_mapped.clone();
         let traversal_event_notify_for_poll = endpoint.traversal_event_notify.clone();
 
         let local_peer_id_for_poll = endpoint.local_peer_id;
@@ -3638,6 +3673,7 @@ impl NatTraversalEndpoint {
                 event_tx_clone,
                 connections_clone,
                 relay_server_for_poll,
+                relay_router_mapped_for_poll,
                 event_callback_for_poll,
                 traversal_event_notify_for_poll,
                 local_peer_id_for_poll,
@@ -3934,6 +3970,7 @@ impl NatTraversalEndpoint {
         // Create the MASQUE relay server unless relay serving is turned off
         // (ADR-019). Using relays and coordination do not depend on it.
         let relay_server = Self::build_relay_server(&config, local_addr, &all_bound_addrs);
+        let relay_bind_context = (local_addr, all_bound_addrs, config.relay_forward_mode);
 
         // Clone the callback for background tasks before moving into endpoint
         let event_callback_for_poll = event_callback.clone();
@@ -3990,7 +4027,10 @@ impl NatTraversalEndpoint {
             multiplexed_socket: ParkingRwLock::new(multiplexed_socket),
             inbound_retry: crate::inbound_retry::InboundRetryGate::new(config.stateless_retry),
             accept_worker_handles: Arc::new(ParkingMutex::new(Vec::new())),
-            relay_server,
+            relay_service_enabled: Arc::new(AtomicBool::new(relay_server.is_some())),
+            relay_server: Arc::new(ParkingRwLock::new(relay_server)),
+            relay_router_mapped: Arc::new(ParkingRwLock::new((None, None))),
+            relay_bind_context,
             relay_requests_refused_disabled: Arc::new(AtomicU64::new(0)),
             coordination_requests_forwarded: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -4236,6 +4276,7 @@ impl NatTraversalEndpoint {
         let event_tx_clone = event_tx;
         let connections_clone = endpoint.connections.clone();
         let relay_server_for_poll = endpoint.relay_server.clone();
+        let relay_router_mapped_for_poll = endpoint.relay_router_mapped.clone();
         let traversal_event_notify_for_poll = endpoint.traversal_event_notify.clone();
 
         let local_peer_id_for_poll = endpoint.local_peer_id;
@@ -4250,6 +4291,7 @@ impl NatTraversalEndpoint {
                 event_tx_clone,
                 connections_clone,
                 relay_server_for_poll,
+                relay_router_mapped_for_poll,
                 event_callback_for_poll,
                 traversal_event_notify_for_poll,
                 local_peer_id_for_poll,
@@ -4495,20 +4537,41 @@ impl NatTraversalEndpoint {
         )
     }
 
-    pub(crate) fn reconcile_relay_server_public_addresses(&self, mapped_addr: Option<SocketAddr>) {
-        let mapped_addr = mapped_addr
-            .map(normalize_socket_addr)
-            .filter(|addr| !addr.ip().is_unspecified());
-        let ipv4 = match mapped_addr {
-            Some(addr) if addr.is_ipv4() => Some(addr),
-            _ => self.best_observed_external_address_for_family(true),
-        };
-        let ipv6 = match mapped_addr {
-            Some(addr) if addr.is_ipv6() => Some(addr),
-            _ => self.best_observed_external_address_for_family(false),
-        };
+    /// Every address the endpoint's UDP sockets were bound to at construction.
+    pub(crate) fn bound_socket_addrs(&self) -> Vec<SocketAddr> {
+        let (primary, extra, _) = &self.relay_bind_context;
+        let mut addrs = Vec::with_capacity(1 + extra.len());
+        for addr in std::iter::once(primary).chain(extra.iter()) {
+            if !addrs.contains(addr) {
+                addrs.push(*addr);
+            }
+        }
+        addrs
+    }
 
-        if let Some(server) = self.relay_server.as_ref() {
+    /// Record the router-assigned addresses (IPv4 mapping, IPv6 pinhole),
+    /// then reconcile the relay server's public addresses with them.
+    pub(crate) fn reconcile_relay_server_public_addresses_with_pinhole(
+        &self,
+        mapped_v4: Option<SocketAddr>,
+        mapped_v6: Option<SocketAddr>,
+    ) {
+        let usable = |addr: Option<SocketAddr>, ipv4: bool| {
+            addr.map(normalize_socket_addr)
+                .filter(|addr| addr.is_ipv4() == ipv4 && !addr.ip().is_unspecified())
+        };
+        *self.relay_router_mapped.write() = (usable(mapped_v4, true), usable(mapped_v6, false));
+        self.reconcile_relay_server_public_addresses();
+    }
+
+    /// A family with a router-mapped address advertises it; otherwise the
+    /// best observed address of that family.
+    pub(crate) fn reconcile_relay_server_public_addresses(&self) {
+        let (mapped_v4, mapped_v6) = *self.relay_router_mapped.read();
+        let ipv4 = mapped_v4.or_else(|| self.best_observed_external_address_for_family(true));
+        let ipv6 = mapped_v6.or_else(|| self.best_observed_external_address_for_family(false));
+
+        if let Some(server) = self.relay_server.read().clone() {
             server.reconcile_public_addresses(ipv4, ipv6);
         }
     }
@@ -4575,8 +4638,17 @@ impl NatTraversalEndpoint {
     #[cfg(test)]
     pub(crate) fn relay_server_public_address(&self) -> Option<SocketAddr> {
         self.relay_server
+            .read()
             .as_ref()
             .map(|server| server.public_address())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_server_secondary_address(&self) -> Option<SocketAddr> {
+        self.relay_server
+            .read()
+            .as_ref()
+            .and_then(|server| server.secondary_address())
     }
 
     #[cfg(test)]
@@ -4614,8 +4686,9 @@ impl NatTraversalEndpoint {
 
     /// Whether a relay server is configured on this endpoint (the default).
     /// `false` when relay serving is turned off (ADR-019).
+    #[cfg(test)]
     pub(crate) fn relay_server_present(&self) -> bool {
-        self.relay_server.is_some()
+        self.relay_server.read().is_some()
     }
 
     /// Whether the endpoint's MASQUE relay server was configured for
@@ -4623,6 +4696,7 @@ impl NatTraversalEndpoint {
     #[cfg(test)]
     pub(crate) fn relay_server_supports_dual_stack(&self) -> bool {
         self.relay_server
+            .read()
             .as_ref()
             .is_some_and(|server| server.supports_dual_stack())
     }
@@ -4638,6 +4712,97 @@ impl NatTraversalEndpoint {
     /// `403 "relay service disabled"` because relay serving is off.
     pub fn relay_requests_refused_disabled(&self) -> u64 {
         self.relay_requests_refused_disabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether this node currently serves MASQUE relay requests (ADR-019).
+    pub fn relay_service_enabled(&self) -> bool {
+        self.relay_service_enabled.load(Ordering::Acquire)
+    }
+
+    /// Turn relay serving on or off at runtime.
+    ///
+    /// Enabling creates the relay server on first use and reconciles its
+    /// public addresses. Disabling refuses new requests immediately and
+    /// drains live sessions in a bounded background task.
+    pub fn set_relay_service_enabled(&self, enabled: bool) {
+        if enabled {
+            let Some(server) = self.ensure_relay_server() else {
+                return;
+            };
+            server.set_accepting(true);
+            self.relay_service_enabled.store(true, Ordering::Release);
+            info!("Relay serving enabled at runtime");
+            return;
+        }
+        if !self.relay_service_enabled.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        info!("Relay serving disabled at runtime; draining relay sessions");
+        let Some(server) = self.relay_server.read().clone() else {
+            return;
+        };
+        // Refuse CONNECT-UDP already past the enabled check before draining.
+        server.set_accepting(false);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    if tokio::time::timeout(RELAY_DRAIN_TIMEOUT, server.drain_all_sessions())
+                        .await
+                        .is_err()
+                    {
+                        warn!(
+                            "Relay session drain did not finish within {:?}",
+                            RELAY_DRAIN_TIMEOUT
+                        );
+                    }
+                });
+            }
+            Err(_) => warn!("No async runtime; relay sessions left to the idle reaper"),
+        }
+    }
+
+    /// Apply `quota` to the relay server, then turn relay serving on or off
+    /// as [`Self::set_relay_service_enabled`] does. Disabling never creates a
+    /// server; the quota then only reaches one that already exists.
+    pub fn set_relay_service_enabled_with_quota(&self, enabled: bool, quota: RelayServiceQuota) {
+        let server = if enabled {
+            self.ensure_relay_server()
+        } else {
+            self.relay_server.read().clone()
+        };
+        if let Some(server) = server {
+            server.apply_quota(quota);
+        }
+        self.set_relay_service_enabled(enabled);
+    }
+
+    /// Limits of the relay server, or `None` if none has been created.
+    pub fn relay_service_quota(&self) -> Option<RelayServiceQuota> {
+        self.relay_server
+            .read()
+            .as_ref()
+            .map(|server| server.quota())
+    }
+
+    /// `None` only when no server exists and there is no Tokio runtime to
+    /// host its cleanup task.
+    fn ensure_relay_server(&self) -> Option<Arc<MasqueRelayServer>> {
+        let server = {
+            let mut slot = self.relay_server.write();
+            if let Some(server) = slot.as_ref() {
+                return Some(Arc::clone(server));
+            }
+            if tokio::runtime::Handle::try_current().is_err() {
+                warn!("Cannot create relay server outside a Tokio runtime");
+                return None;
+            }
+            let (local_addr, extra_bound_addrs, forward_mode) = &self.relay_bind_context;
+            let server = Self::new_relay_server(*local_addr, extra_bound_addrs, *forward_mode);
+            *slot = Some(Arc::clone(&server));
+            server
+        };
+        self.reconcile_relay_server_public_addresses();
+        Some(server)
     }
 
     /// How long the serving-off refusal path waits for a complete request
@@ -4719,7 +4884,12 @@ impl NatTraversalEndpoint {
         recv_stream: InnerRecvStream,
         prefix: Vec<u8>,
     ) -> bool {
-        let Some(server) = self.relay_server.clone() else {
+        let server = if self.relay_service_enabled.load(Ordering::Acquire) {
+            self.relay_server.read().clone()
+        } else {
+            None
+        };
+        let Some(server) = server else {
             Self::refuse_relay_bidi_stream_with_prefix(
                 &self.relay_requests_refused_disabled,
                 self.relay_refusal_timeout(),
@@ -7724,7 +7894,8 @@ impl NatTraversalEndpoint {
         shutdown_notify: Arc<tokio::sync::Notify>,
         event_tx: PollEventQueue,
         connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
-        relay_server: Option<Arc<MasqueRelayServer>>,
+        relay_server: SharedRelayServer,
+        router_mapped: RouterMappedAddrs,
         event_callback: Option<Arc<dyn Fn(NatTraversalEvent) + Send + Sync>>,
         traversal_event_notify: Arc<tokio::sync::Notify>,
         local_peer_id: PeerId,
@@ -7746,13 +7917,16 @@ impl NatTraversalEndpoint {
                     let Some(report) = maybe_report else {
                         break;
                     };
+                    let relay_server_now = relay_server.read().clone();
+                    let router_mapped_now = *router_mapped.read();
                     Self::process_observed_address_report(
                         discovery_manager.as_ref(),
                         &discovery_state_notify,
                         &mut observed_address_reports,
                         &event_tx,
                         connections.as_ref(),
-                        relay_server.as_ref(),
+                        relay_server_now.as_ref(),
+                        router_mapped_now,
                         event_callback.as_ref(),
                         &traversal_event_notify,
                         local_peer_id,
@@ -7779,13 +7953,16 @@ impl NatTraversalEndpoint {
                         bootstrap_node,
                     } => {
                         debug!("{}", event);
+                        let relay_server_now = relay_server.read().clone();
+                        let router_mapped_now = *router_mapped.read();
                         Self::process_observed_address_report(
                             discovery_manager.as_ref(),
                             &discovery_state_notify,
                             &mut observed_address_reports,
                             &event_tx,
                             connections.as_ref(),
-                            relay_server.as_ref(),
+                            relay_server_now.as_ref(),
+                            router_mapped_now,
                             event_callback.as_ref(),
                             &traversal_event_notify,
                             local_peer_id,
@@ -7806,9 +7983,11 @@ impl NatTraversalEndpoint {
                 }
             }
 
+            let relay_server_now = relay_server.read().clone();
             Self::reconcile_relay_server_public_addresses_from_connections(
                 connections.as_ref(),
-                relay_server.as_ref(),
+                relay_server_now.as_ref(),
+                *router_mapped.read(),
             );
         }
 
@@ -7873,6 +8052,7 @@ impl NatTraversalEndpoint {
     fn reconcile_relay_server_public_addresses_from_connections(
         connections: &dashmap::DashMap<PeerId, InnerConnection>,
         relay_server: Option<&Arc<MasqueRelayServer>>,
+        (mapped_v4, mapped_v6): (Option<SocketAddr>, Option<SocketAddr>),
     ) {
         let Some(server) = relay_server else {
             return;
@@ -7885,7 +8065,7 @@ impl NatTraversalEndpoint {
             }
         }
         let (ipv4, ipv6) = Self::select_relay_server_public_addresses(candidates.as_slice());
-        server.reconcile_public_addresses(ipv4, ipv6);
+        server.reconcile_public_addresses(mapped_v4.or(ipv4), mapped_v6.or(ipv6));
     }
 
     async fn process_observed_address_report(
@@ -7895,6 +8075,7 @@ impl NatTraversalEndpoint {
         event_tx: &PollEventQueue,
         connections: &dashmap::DashMap<PeerId, InnerConnection>,
         relay_server: Option<&Arc<MasqueRelayServer>>,
+        router_mapped: (Option<SocketAddr>, Option<SocketAddr>),
         event_callback: Option<&Arc<dyn Fn(NatTraversalEvent) + Send + Sync>>,
         traversal_event_notify: &Arc<tokio::sync::Notify>,
         local_peer_id: PeerId,
@@ -7937,7 +8118,11 @@ impl NatTraversalEndpoint {
         // local half, independent of whether we advertise it right now.
         seed_traversal_candidates_shared(connections, &discovery_manager, &local_peer_id);
 
-        Self::reconcile_relay_server_public_addresses_from_connections(connections, relay_server);
+        Self::reconcile_relay_server_public_addresses_from_connections(
+            connections,
+            relay_server,
+            router_mapped,
+        );
     }
 
     fn spawn_observed_address_watch_task_parts(
@@ -8302,6 +8487,14 @@ impl NatTraversalEndpoint {
     /// Receive a peer address update originating from an ADD_ADDRESS frame.
     pub async fn recv_peer_address_update(&self) -> Option<(SocketAddr, SocketAddr)> {
         self.peer_address_update_rx.lock().await.recv().await
+    }
+
+    /// Dial-back probe state of the unified socket, when one is attached.
+    pub(crate) fn dial_back_state(&self) -> Option<Arc<crate::dial_back::DialBackState>> {
+        self.multiplexed_socket
+            .read()
+            .as_ref()
+            .map(|mux| mux.dial_back_state())
     }
 
     /// Return whether this endpoint owns a unified `MultiplexedUdpSocket`.
@@ -8804,7 +8997,7 @@ impl NatTraversalEndpoint {
 
     /// Best-effort runtime metrics for the embedded relay server.
     pub(crate) fn relay_server_runtime_metrics(&self) -> (usize, u64) {
-        let Some(server) = self.relay_server.as_ref() else {
+        let Some(server) = self.relay_server.read().clone() else {
             return (0, 0);
         };
 
@@ -8817,7 +9010,7 @@ impl NatTraversalEndpoint {
 
     #[cfg(test)]
     pub(crate) fn record_test_relay_server_activity(&self, active_sessions: u64, bytes: u64) {
-        if let Some(server) = self.relay_server.as_ref() {
+        if let Some(server) = self.relay_server.read().as_ref() {
             let stats = server.stats();
             for _ in 0..active_sessions {
                 stats.record_session_created();
@@ -11990,6 +12183,7 @@ impl NatTraversalEndpoint {
     #[cfg(all(test, feature = "network-discovery"))]
     pub(crate) fn relay_server_key_for_test(&self) -> Option<usize> {
         self.relay_server
+            .read()
             .as_ref()
             .map(|server| Arc::as_ptr(server) as usize)
     }
@@ -15766,9 +15960,59 @@ mod tests {
             .expect("Endpoint creation should succeed");
 
         let refreshed_addr: SocketAddr = "198.51.100.44:49000".parse().expect("valid addr");
-        endpoint.reconcile_relay_server_public_addresses(Some(refreshed_addr));
+        endpoint.reconcile_relay_server_public_addresses_with_pinhole(Some(refreshed_addr), None);
 
         assert_eq!(endpoint.relay_server_public_address(), Some(refreshed_addr));
+    }
+
+    #[tokio::test]
+    async fn test_router_mapped_relay_addresses_survive_observed_reconciliation() {
+        let config = NatTraversalConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        };
+        let endpoint = NatTraversalEndpoint::new(config, None, None)
+            .await
+            .expect("Endpoint creation should succeed");
+
+        let mapped_v4: SocketAddr = "198.51.100.44:49000".parse().unwrap();
+        let pinhole_v6: SocketAddr = "[2001:db8:1::44]:49001".parse().unwrap();
+        endpoint.reconcile_relay_server_public_addresses_with_pinhole(
+            Some(mapped_v4),
+            Some(pinhole_v6),
+        );
+        assert_eq!(endpoint.relay_server_public_address(), Some(mapped_v4));
+        assert_eq!(endpoint.relay_server_secondary_address(), Some(pinhole_v6));
+
+        // Observed-only addresses of both families must not displace them,
+        // neither on the endpoint path nor on the discovery-task path.
+        endpoint.set_test_observed_external_addrs(vec![
+            "203.0.113.9:40000".parse().unwrap(),
+            "[2001:db8:2::9]:40001".parse().unwrap(),
+        ]);
+        endpoint.reconcile_relay_server_public_addresses();
+        let server = endpoint.relay_server.read().clone();
+        NatTraversalEndpoint::reconcile_relay_server_public_addresses_from_connections(
+            endpoint.connections.as_ref(),
+            server.as_ref(),
+            *endpoint.relay_router_mapped.read(),
+        );
+        assert_eq!(endpoint.relay_server_public_address(), Some(mapped_v4));
+        assert_eq!(endpoint.relay_server_secondary_address(), Some(pinhole_v6));
+
+        // A mapping on one family leaves the other to observed addresses.
+        endpoint.reconcile_relay_server_public_addresses_with_pinhole(None, Some(pinhole_v6));
+        assert_eq!(
+            endpoint.relay_server_public_address(),
+            Some("203.0.113.9:40000".parse().unwrap())
+        );
+        assert_eq!(endpoint.relay_server_secondary_address(), Some(pinhole_v6));
+        NatTraversalEndpoint::reconcile_relay_server_public_addresses_from_connections(
+            endpoint.connections.as_ref(),
+            server.as_ref(),
+            *endpoint.relay_router_mapped.read(),
+        );
+        assert_eq!(endpoint.relay_server_secondary_address(), Some(pinhole_v6));
     }
 
     #[tokio::test]
@@ -17960,6 +18204,7 @@ mod tests {
             &event_tx,
             &connections,
             None,
+            (None, None),
             None,
             &traversal_event_notify,
             local_peer_id,
@@ -17999,6 +18244,7 @@ mod tests {
             &event_tx,
             &connections,
             None,
+            (None, None),
             None,
             &traversal_event_notify,
             local_peer_id,

@@ -545,6 +545,11 @@ impl Node {
         self.inner.external_addr()
     }
 
+    /// Ask connected peers to dial back and confirm direct inbound reachability.
+    pub async fn probe_direct_reachability(&self) -> crate::DialBackReport {
+        self.inner.probe_direct_reachability().await
+    }
+
     /// Return the latest best-effort direct-path status for a peer, when known.
     pub fn direct_path_status(&self, peer_id: PeerId) -> Option<crate::DirectPathStatus> {
         self.inner.direct_path_status(peer_id)
@@ -1198,6 +1203,7 @@ impl Node {
             has_global_address,
             port_mapping_active: port_mapping.active,
             port_mapping_addr: port_mapping.external_addr,
+            port_mapping_ipv6_pinhole: port_mapping.ipv6_pinhole_addr,
             mdns_browsing: mdns.browsing,
             mdns_advertising: mdns.advertising,
             mdns_discovered_peers: mdns.discovered_peers.len(),
@@ -1250,6 +1256,34 @@ impl Node {
     /// Most applications should use `subscribe()` for NodeEvents.
     pub fn subscribe_raw(&self) -> broadcast::Receiver<P2pEvent> {
         self.inner.subscribe()
+    }
+
+    // === Relay service ===
+
+    /// Whether this node currently serves relay sessions for peers.
+    pub fn relay_service_enabled(&self) -> bool {
+        self.inner.relay_service_enabled()
+    }
+
+    /// Turn relay serving on or off at runtime (see
+    /// [`P2pEndpoint::set_relay_service_enabled`]).
+    pub fn set_relay_service_enabled(&self, enabled: bool) {
+        self.inner.set_relay_service_enabled(enabled);
+    }
+
+    /// Apply `quota` to the relay service, then turn serving on or off.
+    pub fn set_relay_service_enabled_with_quota(
+        &self,
+        enabled: bool,
+        quota: crate::RelayServiceQuota,
+    ) {
+        self.inner
+            .set_relay_service_enabled_with_quota(enabled, quota);
+    }
+
+    /// Current relay service limits, or `None` if no relay server exists yet.
+    pub fn relay_service_quota(&self) -> Option<crate::RelayServiceQuota> {
+        self.inner.relay_service_quota()
     }
 
     // === Shutdown ===
@@ -1574,7 +1608,7 @@ mod tests {
         ));
         assert!(!p2p.migration.auto_migrate);
         assert!(!p2p.nat.standby_relay_failover);
-        assert!(!p2p.nat.nat64_synthesis);
+        assert!(p2p.nat.nat64_synthesis);
     }
 
     #[test]
@@ -1593,6 +1627,13 @@ mod tests {
         assert!(p2p.migration.auto_migrate);
         assert!(p2p.nat.standby_relay_failover);
         assert!(p2p.nat.nat64_synthesis);
+    }
+
+    #[test]
+    fn test_nat64_synthesis_opt_out_propagates_to_p2p_config() {
+        let config = NodeConfig::builder().nat64_synthesis(false).build();
+        let p2p = node_config_to_p2p_config(config).unwrap();
+        assert!(!p2p.nat.nat64_synthesis);
     }
 
     #[test]
