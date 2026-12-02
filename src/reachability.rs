@@ -12,7 +12,7 @@
 //! other peers can reach it directly. Direct reachability is only learned from
 //! successful peer-observed direct connections.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -92,28 +92,45 @@ impl std::fmt::Display for TraversalMethod {
 /// address: a dual-stack socket reports IPv4 peers in that form (#269).
 pub fn socket_addr_scope(addr: SocketAddr) -> Option<ReachabilityScope> {
     match crate::shared::normalize_socket_addr(addr).ip() {
-        IpAddr::V4(ipv4) => {
-            if ipv4.is_unspecified() || ipv4.is_multicast() {
-                None
-            } else if ipv4.is_loopback() {
-                Some(ReachabilityScope::Loopback)
-            } else if ipv4.is_private() || ipv4.is_link_local() {
-                Some(ReachabilityScope::LocalNetwork)
-            } else {
-                Some(ReachabilityScope::Global)
-            }
-        }
-        IpAddr::V6(ipv6) => {
-            if ipv6.is_unspecified() || ipv6.is_multicast() {
-                None
-            } else if ipv6.is_loopback() {
-                Some(ReachabilityScope::Loopback)
-            } else if ipv6.is_unique_local() || ipv6.is_unicast_link_local() {
-                Some(ReachabilityScope::LocalNetwork)
-            } else {
-                Some(ReachabilityScope::Global)
-            }
-        }
+        IpAddr::V4(ipv4) => ipv4_scope(ipv4),
+        IpAddr::V6(ipv6) => ipv6_scope(ipv6),
+    }
+}
+
+// RFC 5737 / RFC 3849 documentation ranges stay `Global` on purpose: tests
+// throughout the crate use them as stand-ins for public addresses.
+fn ipv4_scope(ipv4: Ipv4Addr) -> Option<ReachabilityScope> {
+    let octets = ipv4.octets();
+    let shared_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let benchmarking = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+    if ipv4.is_unspecified()
+        || ipv4.is_multicast()
+        || ipv4.is_broadcast()
+        || octets[0] == 0
+        || octets[0] >= 240
+    {
+        None
+    } else if ipv4.is_loopback() {
+        Some(ReachabilityScope::Loopback)
+    } else if ipv4.is_private() || ipv4.is_link_local() || shared_cgnat || benchmarking {
+        Some(ReachabilityScope::LocalNetwork)
+    } else {
+        Some(ReachabilityScope::Global)
+    }
+}
+
+fn ipv6_scope(ipv6: Ipv6Addr) -> Option<ReachabilityScope> {
+    let segments = ipv6.segments();
+    let discard_only = segments[..4] == [0x0100, 0, 0, 0];
+    let deprecated_site_local = (segments[0] & 0xffc0) == 0xfec0;
+    if ipv6.is_unspecified() || ipv6.is_multicast() || discard_only {
+        None
+    } else if ipv6.is_loopback() {
+        Some(ReachabilityScope::Loopback)
+    } else if ipv6.is_unique_local() || ipv6.is_unicast_link_local() || deprecated_site_local {
+        Some(ReachabilityScope::LocalNetwork)
+    } else {
+        Some(ReachabilityScope::Global)
     }
 }
 
@@ -434,5 +451,100 @@ mod tests {
         let a = TraversalMethod::Direct;
         let b = a;
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn scope_ipv4_cgnat_is_local_network() {
+        for ip in [
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 127, 255, 254),
+        ] {
+            assert_eq!(
+                socket_addr_scope(SocketAddr::new(IpAddr::V4(ip), 9000)),
+                Some(ReachabilityScope::LocalNetwork),
+                "{ip}"
+            );
+        }
+        let mapped = Ipv4Addr::new(100, 64, 1, 1).to_ipv6_mapped();
+        assert_eq!(
+            socket_addr_scope(SocketAddr::new(IpAddr::V6(mapped), 9000)),
+            Some(ReachabilityScope::LocalNetwork)
+        );
+    }
+
+    #[test]
+    fn scope_ipv4_cgnat_boundaries_are_global() {
+        for ip in [
+            Ipv4Addr::new(100, 63, 255, 255),
+            Ipv4Addr::new(100, 128, 0, 1),
+        ] {
+            assert_eq!(
+                socket_addr_scope(SocketAddr::new(IpAddr::V4(ip), 9000)),
+                Some(ReachabilityScope::Global),
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_ipv4_benchmarking_is_local_network() {
+        for ip in [
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(198, 19, 255, 254),
+        ] {
+            assert_eq!(
+                socket_addr_scope(SocketAddr::new(IpAddr::V4(ip), 9000)),
+                Some(ReachabilityScope::LocalNetwork),
+                "{ip}"
+            );
+        }
+        assert_eq!(
+            socket_addr_scope(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1)),
+                9000
+            )),
+            Some(ReachabilityScope::Global)
+        );
+    }
+
+    #[test]
+    fn scope_ipv4_reserved_broadcast_and_this_network_are_none() {
+        for ip in [
+            Ipv4Addr::new(240, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(0, 1, 2, 3),
+        ] {
+            assert_eq!(
+                socket_addr_scope(SocketAddr::new(IpAddr::V4(ip), 9000)),
+                None,
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_ipv6_site_local_is_local_network() {
+        let ip: Ipv6Addr = "fec0::1".parse().expect("valid ipv6");
+        assert_eq!(
+            socket_addr_scope(SocketAddr::new(IpAddr::V6(ip), 9000)),
+            Some(ReachabilityScope::LocalNetwork)
+        );
+    }
+
+    #[test]
+    fn scope_ipv6_discard_prefix_is_none() {
+        let ip: Ipv6Addr = "100::1".parse().expect("valid ipv6");
+        assert_eq!(
+            socket_addr_scope(SocketAddr::new(IpAddr::V6(ip), 9000)),
+            None
+        );
+    }
+
+    #[test]
+    fn scope_documentation_ranges_stay_global() {
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 9000);
+        let v6: SocketAddr = "[2001:db8::1]:9000".parse().expect("valid addr");
+        assert_eq!(socket_addr_scope(v4), Some(ReachabilityScope::Global));
+        assert_eq!(socket_addr_scope(v6), Some(ReachabilityScope::Global));
     }
 }

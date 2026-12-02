@@ -167,6 +167,8 @@ pub struct RelaySession {
     is_bridging: bool,
     /// Bound UDP socket for this session (relay data plane)
     udp_socket: Option<Arc<UdpSocket>>,
+    /// Opposite-family UDP socket used to bridge IPv4 <-> IPv6 targets
+    secondary_udp_socket: Option<Arc<UdpSocket>>,
 }
 
 /// Lock-free per-direction 1-second fixed-window byte limiter.
@@ -306,6 +308,7 @@ impl RelaySession {
             stats: Arc::new(RelaySessionStats::new()),
             is_bridging: false,
             udp_socket: None,
+            secondary_udp_socket: None,
         }
     }
 
@@ -372,6 +375,21 @@ impl RelaySession {
     /// Get the bound UDP socket if available
     pub fn udp_socket(&self) -> Option<&Arc<UdpSocket>> {
         self.udp_socket.as_ref()
+    }
+
+    /// Set the opposite-family UDP socket used for IPv4/IPv6 bridging
+    pub fn set_secondary_udp_socket(&mut self, socket: Arc<UdpSocket>) {
+        self.secondary_udp_socket = Some(socket);
+    }
+
+    /// Get the opposite-family bridging UDP socket if available
+    pub fn secondary_udp_socket(&self) -> Option<&Arc<UdpSocket>> {
+        self.secondary_udp_socket.as_ref()
+    }
+
+    /// Get both data-plane sockets as `(primary, secondary)`
+    pub fn udp_sockets(&self) -> (Option<Arc<UdpSocket>>, Option<Arc<UdpSocket>>) {
+        (self.udp_socket.clone(), self.secondary_udp_socket.clone())
     }
 
     /// Update the public address (e.g., after binding a UDP socket)

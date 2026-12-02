@@ -19,7 +19,69 @@ use std::{
 use nix::libc;
 use tracing::{debug, error, info, warn};
 
-use crate::candidate_discovery::{NetworkInterface, NetworkInterfaceDiscovery};
+use crate::candidate_discovery::{
+    NetworkInterface, NetworkInterfaceDiscovery, ipv6_flags_from_linux_ifa_flags,
+    prioritize_ipv6_candidates,
+};
+
+/// Parse `/proc/net/if_inet6` for one interface, dropping deprecated/tentative
+/// addresses and ordering the rest by [`prioritize_ipv6_candidates`].
+///
+/// Columns: address, ifindex, prefix length, scope, flags, name (numbers in
+/// hex). The kernel prints the low 8 bits of `ifa_flags`, which is enough for
+/// every flag [`ipv6_flags_from_linux_ifa_flags`] inspects.
+fn parse_if_inet6(content: &str, interface_name: &str) -> Vec<(Ipv6Addr, u8)> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let [
+            addr_hex,
+            _ifindex,
+            prefix_hex,
+            _scope,
+            flags_hex,
+            if_name,
+            ..,
+        ] = parts[..]
+        else {
+            continue;
+        };
+        if if_name != interface_name {
+            continue;
+        }
+        let Ok(prefix_len) = u8::from_str_radix(prefix_hex, 16) else {
+            continue;
+        };
+        if addr_hex.len() != 32 {
+            continue;
+        }
+        let Ok(bits) = u128::from_str_radix(addr_hex, 16) else {
+            continue;
+        };
+        let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+        entries.push((
+            Ipv6Addr::from(bits),
+            prefix_len,
+            ipv6_flags_from_linux_ifa_flags(flags),
+        ));
+    }
+
+    let ordered = prioritize_ipv6_candidates(
+        entries
+            .iter()
+            .map(|(addr, _, flags)| (*addr, *flags))
+            .collect(),
+    );
+    ordered
+        .into_iter()
+        .filter_map(|addr| {
+            entries
+                .iter()
+                .find(|(a, _, _)| *a == addr)
+                .map(|(_, prefix, _)| (addr, *prefix))
+        })
+        .collect()
+}
 
 /// Linux-specific network interface discovery using netlink
 pub struct LinuxInterfaceDiscovery {
@@ -853,49 +915,10 @@ impl LinuxInterfaceDiscovery {
         &self,
         interface_name: &str,
     ) -> Result<Vec<(Ipv6Addr, u8)>, LinuxNetworkError> {
-        let mut addresses = Vec::new();
-
-        // Read /proc/net/if_inet6 for IPv6 addresses
-        let if_inet6_content = match std::fs::read_to_string("/proc/net/if_inet6") {
-            Ok(content) => content,
-            Err(_) => return Ok(addresses), // IPv6 not available
-        };
-
-        for line in if_inet6_content.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 6 {
-                let addr_str = parts[0];
-                let prefix_len_str = parts[1];
-                let if_name = parts[5];
-
-                if if_name == interface_name {
-                    if let Ok(prefix_len) = u8::from_str_radix(prefix_len_str, 16) {
-                        // Parse IPv6 address from hex string
-                        if addr_str.len() == 32 {
-                            // Convert hex string to bytes
-                            let mut ipv6_bytes = [0u8; 16];
-                            let mut valid = true;
-                            for i in 0..16 {
-                                if let Ok(byte) =
-                                    u8::from_str_radix(&addr_str[i * 2..i * 2 + 2], 16)
-                                {
-                                    ipv6_bytes[i] = byte;
-                                } else {
-                                    valid = false;
-                                    break;
-                                }
-                            }
-                            if valid {
-                                let ipv6_addr = Ipv6Addr::from(ipv6_bytes);
-                                addresses.push((ipv6_addr, prefix_len));
-                            }
-                        }
-                    }
-                }
-            }
+        match std::fs::read_to_string("/proc/net/if_inet6") {
+            Ok(content) => Ok(parse_if_inet6(&content, interface_name)),
+            Err(_) => Ok(Vec::new()), // IPv6 not available
         }
-
-        Ok(addresses)
     }
 
     /// Check if an interface should be included based on configuration
@@ -1182,5 +1205,34 @@ mod tests {
         // Expired cache
         discovery.last_scan_time = Some(Instant::now() - std::time::Duration::from_secs(60));
         assert!(!discovery.is_cache_valid());
+    }
+
+    #[test]
+    fn parse_if_inet6_filters_and_orders_by_flags() {
+        let content = "\
+20010db8000000010000000000abcdef 02 40 00 01     eth0
+20010db8000000010000000000000001 02 40 00 80     eth0
+20010db8000000020000000000abcdef 02 40 00 01     eth0
+20010db8000000030000000000000001 02 40 00 20     eth0
+20010db8000000040000000000000001 02 40 00 40     eth0
+20010db8000000050000000000000001 02 40 00 08     eth0
+fe800000000000000000000000000001 02 40 20 80     eth0
+20010db8000000090000000000000001 03 40 00 80    wlan0
+00000000000000000000000000000001 01 80 10 80        lo
+";
+        let parsed = parse_if_inet6(content, "eth0");
+        let expected: Vec<(Ipv6Addr, u8)> = vec![
+            ("2001:db8:0:1::1".parse().expect("ip"), 64),
+            ("2001:db8:0:1::ab:cdef".parse().expect("ip"), 64),
+            ("2001:db8:0:2::ab:cdef".parse().expect("ip"), 64),
+            ("fe80::1".parse().expect("ip"), 64),
+        ];
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn parse_if_inet6_skips_malformed_lines() {
+        let content = "garbage\nzz010db8000000010000000000000001 02 40 00 80 eth0\n";
+        assert!(parse_if_inet6(content, "eth0").is_empty());
     }
 }

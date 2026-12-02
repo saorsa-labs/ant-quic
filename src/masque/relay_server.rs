@@ -34,6 +34,7 @@
 use bytes::Bytes;
 use parking_lot::RwLock as ParkingRwLock;
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -178,6 +179,241 @@ pub enum DatagramResult {
     Error(RelayError),
 }
 
+/// Which session socket a datagram was received on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecvSlot {
+    Primary,
+    Secondary,
+}
+
+/// Data-plane sockets of one relay session: the primary socket plus an
+/// optional opposite-family socket that bridges IPv4 <-> IPv6 targets.
+struct RelaySessionSockets {
+    primary: Arc<UdpSocket>,
+    secondary: Option<Arc<UdpSocket>>,
+    primary_is_ipv4: Option<bool>,
+    secondary_is_ipv4: Option<bool>,
+    primary_state: Option<quinn_udp::UdpSocketState>,
+    secondary_state: Option<quinn_udp::UdpSocketState>,
+}
+
+impl RelaySessionSockets {
+    fn new(primary: Arc<UdpSocket>, secondary: Option<Arc<UdpSocket>>) -> Self {
+        let family = |socket: &UdpSocket| socket.local_addr().ok().map(|addr| addr.is_ipv4());
+        Self {
+            primary_is_ipv4: family(&primary),
+            secondary_is_ipv4: secondary.as_deref().and_then(family),
+            primary,
+            secondary,
+            primary_state: None,
+            secondary_state: None,
+        }
+    }
+
+    /// Attach `quinn_udp` state to each socket so ECN codepoints survive the relay.
+    fn with_ecn_state(mut self) -> Self {
+        self.primary_state = Self::ecn_state(&self.primary);
+        self.secondary_state = self.secondary.as_deref().and_then(Self::ecn_state);
+        self
+    }
+
+    fn ecn_state(socket: &UdpSocket) -> Option<quinn_udp::UdpSocketState> {
+        // Skip `quinn_udp::UdpSocketState::new` on loopback-bound relay sockets:
+        // on Linux/Android/Windows `quinn-udp` binds ephemeral `[::]:0` sockets
+        // to probe GSO/GRO, violating strict loopback socket boundaries.
+        if socket
+            .local_addr()
+            .is_ok_and(|addr| crate::high_level::runtime::multiplexed::is_loopback_ip(addr.ip()))
+        {
+            return None;
+        }
+        quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(socket)).ok()
+    }
+
+    /// Pick the socket whose family matches `target`, and the address to send to.
+    fn socket_for_target(&self, target: SocketAddr) -> (&Arc<UdpSocket>, SocketAddr) {
+        let target = normalize_socket_addr(target);
+        let want_ipv4 = target.is_ipv4();
+        if self.primary_is_ipv4 != Some(want_ipv4)
+            && self.secondary_is_ipv4 == Some(want_ipv4)
+            && let Some(secondary) = &self.secondary
+        {
+            return (secondary, target);
+        }
+        match target {
+            // A dual-stack (V6ONLY=0) IPv6 socket reaches IPv4 peers only via
+            // their `::ffff:a.b.c.d` mapped form.
+            SocketAddr::V4(v4) if self.primary_is_ipv4 == Some(false) => (
+                &self.primary,
+                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
+            ),
+            _ => (&self.primary, target),
+        }
+    }
+
+    fn state_for(&self, socket: &Arc<UdpSocket>) -> Option<&quinn_udp::UdpSocketState> {
+        if Arc::ptr_eq(socket, &self.primary) {
+            self.primary_state.as_ref()
+        } else {
+            self.secondary_state.as_ref()
+        }
+    }
+
+    /// A receive buffer for the secondary socket, empty when there is none.
+    fn secondary_buf(&self) -> Vec<u8> {
+        vec![0u8; if self.secondary.is_some() { 65536 } else { 0 }]
+    }
+
+    fn secondary_local_addr(&self) -> Option<SocketAddr> {
+        self.secondary
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok())
+    }
+
+    async fn send_to_target(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let (socket, addr) = self.socket_for_target(target);
+        socket.send_to(payload, addr).await
+    }
+
+    async fn send_to_target_with_ecn(
+        &self,
+        payload: &[u8],
+        target: SocketAddr,
+        ecn: Option<quinn_udp::EcnCodepoint>,
+    ) -> io::Result<()> {
+        let (socket, addr) = self.socket_for_target(target);
+        MasqueRelayServer::udp_send_with_ecn(socket, self.state_for(socket), payload, addr, ecn)
+            .await
+    }
+
+    /// Receive from whichever socket is readable first. The returned slot
+    /// says which buffer holds the data.
+    async fn recv_from_any(
+        &self,
+        primary_buf: &mut [u8],
+        secondary_buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, RecvSlot)> {
+        loop {
+            let res = match &self.secondary {
+                None => self
+                    .primary
+                    .recv_from(primary_buf)
+                    .await
+                    .map(|(len, source)| (len, source, RecvSlot::Primary)),
+                Some(secondary) => tokio::select! {
+                    res = self.primary.recv_from(primary_buf) => {
+                        res.map(|(len, source)| (len, source, RecvSlot::Primary))
+                    }
+                    res = secondary.recv_from(secondary_buf) => {
+                        res.map(|(len, source)| (len, source, RecvSlot::Secondary))
+                    }
+                },
+            };
+            match res {
+                Ok((len, source, slot)) => return Ok((len, normalize_socket_addr(source), slot)),
+                Err(e) if is_transient_udp_recv_error(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn udp_recv_with_ecn_any(
+        &self,
+        primary_buf: &mut [u8],
+        secondary_buf: &mut [u8],
+    ) -> io::Result<Vec<(Bytes, SocketAddr, Option<quinn_udp::EcnCodepoint>)>> {
+        let primary = MasqueRelayServer::udp_recv_with_ecn(
+            &self.primary,
+            self.primary_state.as_ref(),
+            primary_buf,
+        );
+        let Some(secondary) = &self.secondary else {
+            return primary.await;
+        };
+        tokio::select! {
+            res = primary => res,
+            res = MasqueRelayServer::udp_recv_with_ecn(
+                secondary,
+                self.secondary_state.as_ref(),
+                secondary_buf,
+            ) => res,
+        }
+    }
+}
+
+/// Windows reports an ICMP port-unreachable from an earlier send as
+/// `WSAECONNRESET` on the next UDP receive. It says nothing about the
+/// socket, so the forwarding loop keeps receiving.
+fn is_transient_udp_recv_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ConnectionReset
+}
+
+/// A failed secondary-family bind refuses a session that needs bridging
+/// (501) and leaves any other session single-stack.
+fn secondary_socket_outcome(
+    bound: io::Result<UdpSocket>,
+    requires_bridging: bool,
+    client_addr: SocketAddr,
+) -> Result<Option<Arc<UdpSocket>>, ConnectUdpResponse> {
+    match bound {
+        Ok(socket) => Ok(Some(Arc::new(socket))),
+        Err(e) if requires_bridging => Err(ConnectUdpResponse::error(
+            501,
+            format!("IPv4/IPv6 bridging socket unavailable: {e}"),
+        )),
+        Err(e) => {
+            tracing::debug!(
+                client = %client_addr,
+                error = %e,
+                "Relay secondary-family socket bind failed; continuing single-stack"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Bind the session's opposite-family socket used for IPv4 <-> IPv6 bridging.
+async fn bind_secondary_relay_socket(
+    primary_is_ipv4: bool,
+    public_address: SocketAddr,
+    secondary_address: Option<SocketAddr>,
+) -> io::Result<UdpSocket> {
+    let want_ipv4 = !primary_is_ipv4;
+    let secondary_ip = std::iter::once(public_address)
+        .chain(secondary_address)
+        .map(|addr| addr.ip())
+        .find(|ip| ip.is_ipv4() == want_ipv4)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no relay address for the opposite IP family",
+            )
+        })?;
+    if secondary_ip.is_loopback() {
+        UdpSocket::bind(SocketAddr::new(secondary_ip, 0)).await
+    } else if want_ipv4 {
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await
+    } else {
+        bind_ipv6_only_unspecified().await
+    }
+}
+
+/// `[::]:0` with `IPV6_V6ONLY=1`, so IPv4 traffic stays on the primary socket.
+#[cfg(feature = "network-discovery")]
+async fn bind_ipv6_only_unspecified() -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+#[cfg(not(feature = "network-discovery"))]
+async fn bind_ipv6_only_unspecified() -> io::Result<UdpSocket> {
+    UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).await
+}
+
 /// MASQUE Relay Server
 ///
 /// Manages multiple relay sessions and coordinates datagram forwarding
@@ -297,8 +533,8 @@ impl MasqueRelayServer {
     /// - Both addresses are the same IP version (no bridging needed)
     /// - The server supports dual-stack (can bridge between versions)
     pub async fn can_bridge(&self, source: SocketAddr, target: SocketAddr) -> bool {
-        let source_v4 = source.is_ipv4();
-        let target_v4 = target.is_ipv4();
+        let source_v4 = normalize_socket_addr(source).is_ipv4();
+        let target_v4 = normalize_socket_addr(target).is_ipv4();
 
         // Same IP version - always possible
         if source_v4 == target_v4 {
@@ -468,6 +704,7 @@ impl MasqueRelayServer {
         request: &ConnectUdpRequest,
         client_addr: SocketAddr,
     ) -> RelayResult<ConnectUdpResponse> {
+        let client_addr = normalize_socket_addr(client_addr);
         // Check session limit
         let current_sessions = self.stats.current_active_sessions();
         if current_sessions >= self.config.max_sessions as u64 {
@@ -489,13 +726,9 @@ impl MasqueRelayServer {
         }
 
         // Check if bridging is required and possible
-        let requires_bridging = if let Some(target) = request.target_address() {
-            let client_v4 = client_addr.is_ipv4();
-            let target_v4 = target.is_ipv4();
-            client_v4 != target_v4
-        } else {
-            false
-        };
+        let requires_bridging = request
+            .target_address()
+            .is_some_and(|target| client_addr.is_ipv4() != normalize_socket_addr(target).is_ipv4());
 
         if requires_bridging && !self.supports_dual_stack() {
             return Ok(ConnectUdpResponse::error(
@@ -554,6 +787,18 @@ impl MasqueRelayServer {
             })?
             .port();
 
+        let secondary_socket = if self.supports_dual_stack() {
+            let bound =
+                bind_secondary_relay_socket(bind_addr.is_ipv4(), public_address, secondary_address)
+                    .await;
+            match secondary_socket_outcome(bound, requires_bridging, client_addr) {
+                Ok(socket) => socket,
+                Err(response) => return Ok(response),
+            }
+        } else {
+            None
+        };
+
         let advertised_address = SocketAddr::new(public_ip, bound_port);
         let udp_socket = Arc::new(udp_socket);
 
@@ -566,6 +811,9 @@ impl MasqueRelayServer {
         );
         session.set_client_address(client_addr);
         session.set_udp_socket(udp_socket);
+        if let Some(secondary) = secondary_socket {
+            session.set_secondary_udp_socket(secondary);
+        }
         if requires_bridging {
             session.set_bridging(true);
         }
@@ -601,6 +849,7 @@ impl MasqueRelayServer {
 
     /// Get session for a specific client address
     pub async fn get_session_for_client(&self, client_addr: SocketAddr) -> Option<SessionInfo> {
+        let client_addr = normalize_socket_addr(client_addr);
         let session_id = {
             let client_map = self.client_to_session.read().await;
             client_map.get(&client_addr).copied()?
@@ -621,6 +870,7 @@ impl MasqueRelayServer {
         client_addr: SocketAddr,
         capsule: Capsule,
     ) -> RelayResult<Option<Capsule>> {
+        let client_addr = normalize_socket_addr(client_addr);
         let session_id = {
             let client_map = self.client_to_session.read().await;
             client_map
@@ -652,6 +902,7 @@ impl MasqueRelayServer {
         datagram: Datagram,
         payload: Bytes,
     ) -> DatagramResult {
+        let client_addr = normalize_socket_addr(client_addr);
         let session_id = {
             let client_map = self.client_to_session.read().await;
             match client_map.get(&client_addr) {
@@ -743,10 +994,10 @@ impl MasqueRelayServer {
         connection: QuicConnection,
     ) {
         // Get the UDP socket and lock-free forwarding handle for this session
-        let (udp_socket, forwarding) = {
+        let (udp_sockets, forwarding) = {
             let sessions = self.sessions.read().await;
             match sessions.get(&session_id) {
-                Some(s) => (s.udp_socket().cloned(), s.forwarding_handle()),
+                Some(s) => (s.udp_sockets(), s.forwarding_handle()),
                 None => {
                     tracing::warn!(session_id, "Cannot start forwarding: session not found");
                     return;
@@ -754,9 +1005,9 @@ impl MasqueRelayServer {
             }
         };
 
-        let socket = match udp_socket {
-            Some(s) => s,
-            None => {
+        let sockets = match udp_sockets {
+            (Some(primary), secondary) => RelaySessionSockets::new(primary, secondary),
+            (None, _) => {
                 tracing::warn!(session_id, "Cannot start forwarding: no UDP socket bound");
                 return;
             }
@@ -764,14 +1015,14 @@ impl MasqueRelayServer {
 
         tracing::info!(
             session_id,
-            bound_addr = %socket.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            bound_addr = %sockets.primary.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            secondary_addr = ?sockets.secondary_local_addr(),
             "Starting relay forwarding loop"
         );
 
         let server = Arc::clone(self);
         let server2 = Arc::clone(self);
         let server3 = Arc::clone(self);
-        let socket2 = Arc::clone(&socket);
         let conn2 = connection.clone();
         let forwarding_out = forwarding.clone();
         let forwarding_in = forwarding;
@@ -784,15 +1035,20 @@ impl MasqueRelayServer {
             // Direction 1: UDP → QUIC (target responses → relay → client)
             _ = async {
                 let mut buf = vec![0u8; 65536];
+                let mut buf2 = sockets.secondary_buf();
                 loop {
-                    match socket.recv_from(&mut buf).await {
-                        Ok((len, source)) => {
+                    match sockets.recv_from_any(&mut buf, &mut buf2).await {
+                        Ok((len, source, slot)) => {
                             if !forwarding_out.check_inbound_rate_limit(len) {
                                 server.stats.record_rate_limit();
                                 continue;
                             }
                             forwarding_out.touch_activity();
-                            let payload = Bytes::copy_from_slice(&buf[..len]);
+                            let data = match slot {
+                                RecvSlot::Primary => &buf[..len],
+                                RecvSlot::Secondary => &buf2[..len],
+                            };
+                            let payload = Bytes::copy_from_slice(data);
                             tracing::trace!(
                                 session_id,
                                 source = %source,
@@ -876,7 +1132,7 @@ impl MasqueRelayServer {
                                     server2.stats.record_bytes(payload.len() as u64);
                                     server2.stats.record_datagram();
 
-                                    if let Err(e) = socket2.send_to(payload, target).await {
+                                    if let Err(e) = sockets.send_to_target(payload, target).await {
                                         tracing::warn!(
                                             session_id,
                                             target = %target,
@@ -905,7 +1161,7 @@ impl MasqueRelayServer {
                                                 forwarding_in.touch_activity();
                                                 server2.stats.record_bytes(outbound.payload.len() as u64);
                                                 server2.stats.record_datagram();
-                                                if let Err(e) = socket2.send_to(
+                                                if let Err(e) = sockets.send_to_target(
                                                     &outbound.payload, outbound.target,
                                                 ).await {
                                                     tracing::warn!(
@@ -992,10 +1248,10 @@ impl MasqueRelayServer {
         // session and then could not serve it, so the client must see an error and
         // re-establish. A graceful finish here would look to the client like a relay
         // session that opened and closed normally, having forwarded nothing.
-        let (udp_socket, forwarding) = {
+        let (udp_sockets, forwarding) = {
             let sessions = self.sessions.read().await;
             match sessions.get(&session_id) {
-                Some(s) => (s.udp_socket().cloned(), s.forwarding_handle()),
+                Some(s) => (s.udp_sockets(), s.forwarding_handle()),
                 None => {
                     tracing::warn!(
                         session_id,
@@ -1006,9 +1262,9 @@ impl MasqueRelayServer {
             }
         };
 
-        let socket = match udp_socket {
-            Some(s) => s,
-            None => {
+        let sockets = match udp_sockets {
+            (Some(primary), secondary) => RelaySessionSockets::new(primary, secondary),
+            (None, _) => {
                 tracing::warn!(session_id, "Cannot start stream forwarding: no UDP socket");
                 return;
             }
@@ -1016,11 +1272,11 @@ impl MasqueRelayServer {
 
         tracing::info!(
             session_id,
-            bound_addr = %socket.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            bound_addr = %sockets.primary.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            secondary_addr = ?sockets.secondary_local_addr(),
             "Starting stream-based relay forwarding loop"
         );
 
-        let socket2 = Arc::clone(&socket);
         let stats = self.stats();
         let stats2 = self.stats();
 
@@ -1040,15 +1296,20 @@ impl MasqueRelayServer {
             // Direction 1: UDP → Stream (target → relay → client)
             intact = async {
                 let mut buf = vec![0u8; 65536];
+                let mut buf2 = sockets.secondary_buf();
                 loop {
-                    match socket.recv_from(&mut buf).await {
-                        Ok((len, source)) => {
+                    match sockets.recv_from_any(&mut buf, &mut buf2).await {
+                        Ok((len, source, slot)) => {
                             if !forwarding_out.check_inbound_rate_limit(len) {
                                 stats.record_rate_limit();
                                 continue;
                             }
                             forwarding_out.touch_activity();
-                            let payload = Bytes::copy_from_slice(&buf[..len]);
+                            let data = match slot {
+                                RecvSlot::Primary => &buf[..len],
+                                RecvSlot::Secondary => &buf2[..len],
+                            };
+                            let payload = Bytes::copy_from_slice(data);
                             tracing::trace!(
                                 session_id, source = %source, len,
                                 "Stream relay: received UDP from target"
@@ -1142,7 +1403,7 @@ impl MasqueRelayServer {
                             );
                             stats2.record_bytes(datagram.payload.len() as u64);
                             stats2.record_datagram();
-                            if let Err(e) = socket2.send_to(&datagram.payload, datagram.target).await {
+                            if let Err(e) = sockets.send_to_target(&datagram.payload, datagram.target).await {
                                 tracing::warn!(
                                     session_id, target = %datagram.target, error = %e,
                                     "Failed to send UDP to target"
@@ -1310,13 +1571,21 @@ impl MasqueRelayServer {
                     }
                     Ok(_) => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(ref e) if is_transient_udp_recv_error(e) => continue,
                     Err(e) => return Err(e),
                 }
             }
         }
-        let (len, source) = socket.recv_from(buf).await?;
-        let source = normalize_socket_addr(source);
-        Ok(vec![(Bytes::copy_from_slice(&buf[..len]), source, None)])
+        loop {
+            match socket.recv_from(buf).await {
+                Ok((len, source)) => {
+                    let source = normalize_socket_addr(source);
+                    return Ok(vec![(Bytes::copy_from_slice(&buf[..len]), source, None)]);
+                }
+                Err(ref e) if is_transient_udp_recv_error(e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Forward one UDP datagram to `target`, setting the OS IP ECN codepoint
@@ -1403,10 +1672,10 @@ impl MasqueRelayServer {
         let uncompressed_ctx = Arc::new(AtomicU64::new(if mux_v1 { UNASSIGNED_CTX } else { 0 }));
         let lane = Arc::new(lane);
 
-        let (udp_socket, forwarding) = {
+        let (udp_sockets, forwarding) = {
             let sessions = self.sessions.read().await;
             match sessions.get(&session_id) {
-                Some(s) => (s.udp_socket().cloned(), s.forwarding_handle()),
+                Some(s) => (s.udp_sockets(), s.forwarding_handle()),
                 None => {
                     tracing::warn!(
                         session_id,
@@ -1417,39 +1686,24 @@ impl MasqueRelayServer {
             }
         };
 
-        let socket = match udp_socket {
-            Some(s) => s,
-            None => {
+        let sockets = match udp_sockets {
+            (Some(primary), secondary) => {
+                RelaySessionSockets::new(primary, secondary).with_ecn_state()
+            }
+            (None, _) => {
                 tracing::warn!(session_id, "Cannot start hybrid forwarding: no UDP socket");
                 return;
             }
         };
 
-        // Skip `quinn_udp::UdpSocketState::new` on loopback-bound relay sockets:
-        // on Linux/Android/Windows `quinn-udp` binds ephemeral `[::]:0` sockets
-        // to probe GSO/GRO, violating strict loopback socket boundaries.
-        let udp_state = if socket
-            .local_addr()
-            .is_ok_and(|addr| crate::high_level::runtime::multiplexed::is_loopback_ip(addr.ip()))
-        {
-            None
-        } else {
-            quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(&*socket))
-                .ok()
-                .map(Arc::new)
-        };
-
         tracing::info!(
             session_id,
             mux_v1,
-            bound_addr = %socket.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            bound_addr = %sockets.primary.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            secondary_addr = ?sockets.secondary_local_addr(),
             "Starting hybrid datagram/stream relay forwarding loop (ADR-016 / ADR-020)"
         );
 
-        let socket_stream = Arc::clone(&socket);
-        let socket_dgram = Arc::clone(&socket);
-        let udp_state_out = udp_state.clone();
-        let udp_state_dgram = udp_state;
         let conn_out = connection.clone();
         let conn_in = connection;
         let stats_out = self.stats();
@@ -1478,8 +1732,9 @@ impl MasqueRelayServer {
             // Direction 1: UDP → Client (datagram lane for <= P_max short-header, stream lane otherwise)
             intact = async {
                 let mut buf = vec![0u8; 65536];
+                let mut buf2 = sockets.secondary_buf();
                 'recv_loop: loop {
-                    match Self::udp_recv_with_ecn(&socket, udp_state_out.as_deref(), &mut buf).await {
+                    match sockets.udp_recv_with_ecn_any(&mut buf, &mut buf2).await {
                         Ok(packets) => {
                             for (payload, source, ecn) in packets {
                                 if !forwarding_out.check_inbound_rate_limit(payload.len()) {
@@ -1808,7 +2063,7 @@ impl MasqueRelayServer {
                         forwarding_stream.touch_activity();
                         stats_stream_in.record_bytes(datagram.payload.len() as u64);
                         stats_stream_in.record_datagram();
-                        if let Err(e) = socket_stream.send_to(&datagram.payload, datagram.target).await {
+                        if let Err(e) = sockets.send_to_target(&datagram.payload, datagram.target).await {
                             tracing::warn!(
                                 session_id, target = %datagram.target, error = %e,
                                 "Hybrid relay: failed to send stream-lane UDP to target"
@@ -1860,14 +2115,9 @@ impl MasqueRelayServer {
                             forwarding_dgram.touch_activity();
                             stats_dgram_in.record_bytes(comp.payload.len() as u64);
                             stats_dgram_in.record_datagram();
-                            if let Err(e) = Self::udp_send_with_ecn(
-                                &socket_dgram,
-                                udp_state_dgram.as_deref(),
-                                &comp.payload,
-                                target,
-                                ecn,
-                            )
-                            .await
+                            if let Err(e) = sockets
+                                .send_to_target_with_ecn(&comp.payload, target, ecn)
+                                .await
                             {
                                 tracing::warn!(
                                     session_id,
@@ -1889,7 +2139,7 @@ impl MasqueRelayServer {
                         forwarding_dgram.touch_activity();
                         stats_dgram_in.record_bytes(datagram.payload.len() as u64);
                         stats_dgram_in.record_datagram();
-                        if let Err(e) = socket_dgram.send_to(&datagram.payload, datagram.target).await {
+                        if let Err(e) = sockets.send_to_target(&datagram.payload, datagram.target).await {
                             tracing::warn!(
                                 session_id, target = %datagram.target, error = %e,
                                 "Hybrid relay: failed to send datagram-lane UDP to target"
@@ -1927,7 +2177,7 @@ impl MasqueRelayServer {
         let client_addr = session.client_address();
         session.close();
         if let Some(addr) = client_addr {
-            client_map.remove(&addr);
+            client_map.remove(&normalize_socket_addr(addr));
         }
 
         self.stats.record_session_terminated();
@@ -1939,6 +2189,7 @@ impl MasqueRelayServer {
 
     /// Close session by client address
     pub async fn close_session_by_client(&self, client_addr: SocketAddr) -> RelayResult<()> {
+        let client_addr = normalize_socket_addr(client_addr);
         let session_id = {
             let client_map = self.client_to_session.read().await;
             client_map
@@ -2955,6 +3206,17 @@ mod tests {
             test_addr(9000),
         ));
         let (session_id, session_local) = live_session_with_socket(&server).await;
+        negotiated_relay_for_session(server, session_id, session_local, client_mode, initial_mtu)
+            .await
+    }
+
+    async fn negotiated_relay_for_session(
+        server: Arc<MasqueRelayServer>,
+        session_id: u64,
+        session_local: SocketAddr,
+        client_mode: RelayForwardMode,
+        initial_mtu: u16,
+    ) -> NegotiatedRelay {
         // Legacy 0.29.0 hybrid helper: client lacks the `DatagramMuxV1 (0x50C4)`
         // transport parameter, exercising the legacy 0x02 exclusive claim path.
         let (client_conn, relay_conn) =
@@ -4460,5 +4722,577 @@ mod tests {
 
         drop((c_send, c_recv, client_conn));
         let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Dual-stack IPv4 <-> IPv6 bridging over a per-session secondary socket.
+    // ---------------------------------------------------------------------
+
+    fn ipv6_loopback_available() -> bool {
+        std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+    }
+
+    fn v4_loopback(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    fn v6_loopback(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)
+    }
+
+    fn loopback_dual_stack_server(forward_mode: RelayForwardMode) -> Arc<MasqueRelayServer> {
+        Arc::new(MasqueRelayServer::new_dual_stack(
+            MasqueRelayConfig {
+                forward_mode,
+                ..MasqueRelayConfig::default()
+            },
+            v4_loopback(9000),
+            v6_loopback(9000),
+        ))
+    }
+
+    /// Open a session for `client`, returning its id and the local addresses
+    /// of its primary and secondary sockets.
+    async fn dual_stack_session(
+        server: &MasqueRelayServer,
+        client: SocketAddr,
+    ) -> (u64, SocketAddr, SocketAddr) {
+        let response = server
+            .handle_connect_request(&ConnectUdpRequest::bind_any(), client)
+            .await
+            .expect("connect request");
+        assert_eq!(response.status, 200, "dual-stack session must be accepted");
+        let session_id = server
+            .get_session_for_client(client)
+            .await
+            .expect("session present")
+            .session_id;
+        let sessions = server.sessions.read().await;
+        let session = sessions.get(&session_id).expect("session present");
+        let primary = session
+            .udp_socket()
+            .expect("primary socket")
+            .local_addr()
+            .expect("primary local addr");
+        let secondary = session
+            .secondary_udp_socket()
+            .expect("secondary socket")
+            .local_addr()
+            .expect("secondary local addr");
+        (session_id, primary, secondary)
+    }
+
+    /// UDP echo target that reports every sender address it sees.
+    async fn spawn_udp_echo(
+        bind: SocketAddr,
+    ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<SocketAddr>) {
+        let socket = tokio::net::UdpSocket::bind(bind).await.expect("echo bind");
+        let addr = socket.local_addr().expect("echo addr");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let _ = tx.send(from);
+                if socket.send_to(&buf[..n], from).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    async fn next_echo_sender(
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
+    ) -> SocketAddr {
+        tokio::time::timeout(HYBRID_TEST_TIMEOUT, seen.recv())
+            .await
+            .expect("echo sender bounded")
+            .expect("echo sender")
+    }
+
+    /// Stream-mode echo from `client`'s family to a target of the other family.
+    async fn stream_mode_bridge_echo(client: SocketAddr, target_bind: SocketAddr) {
+        let server = loopback_dual_stack_server(RelayForwardMode::Stream);
+        let (session_id, primary, secondary) = dual_stack_session(&server, client).await;
+        assert_eq!(primary.is_ipv4(), client.is_ipv4());
+        assert_eq!(secondary.is_ipv4(), target_bind.is_ipv4());
+        let (target_addr, mut seen) = spawn_udp_echo(target_bind).await;
+
+        let (client_conn, relay_conn) = relay_loopback_pair().await;
+        let (mut client_send, mut client_recv) = client_conn.open_bi().await.unwrap();
+        for payload in [&b"bridge-one"[..], &b"bridge-two"[..]] {
+            let frame = UncompressedDatagram::new(
+                VarInt::from_u32(0),
+                target_addr,
+                Bytes::copy_from_slice(payload),
+            )
+            .encode();
+            write_frame(&mut client_send, &frame).await;
+        }
+        let (relay_send, relay_recv) =
+            tokio::time::timeout(HYBRID_TEST_TIMEOUT, relay_conn.accept_bi())
+                .await
+                .unwrap()
+                .unwrap();
+        let loop_server = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _relay_conn = relay_conn;
+            loop_server
+                .run_stream_forwarding_loop(session_id, relay_send, relay_recv)
+                .await;
+        });
+
+        for expected in [&b"bridge-one"[..], &b"bridge-two"[..]] {
+            let echoed = read_relay_frame(&mut client_recv).await;
+            assert_eq!(&echoed.payload[..], expected, "target -> client payload");
+            assert_eq!(echoed.target, target_addr, "target -> client source");
+            let sender = next_echo_sender(&mut seen).await;
+            assert_eq!(
+                sender,
+                SocketAddr::new(target_addr.ip(), secondary.port()),
+                "client -> target must leave via the secondary socket"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_stream_relay_bridges_ipv6_client_to_ipv4_target() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        stream_mode_bridge_echo(v6_loopback(40_001), v4_loopback(0)).await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_stream_relay_bridges_ipv4_client_to_ipv6_target() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        stream_mode_bridge_echo(v4_loopback(40_002), v6_loopback(0)).await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_hybrid_relay_bridges_ipv6_client_to_ipv4_target() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let server = loopback_dual_stack_server(RelayForwardMode::Hybrid);
+        let (session_id, primary, secondary) =
+            dual_stack_session(&server, v6_loopback(40_003)).await;
+        assert!(primary.is_ipv6());
+        assert!(secondary.is_ipv4());
+        let relay = negotiated_relay_for_session(
+            Arc::clone(&server),
+            session_id,
+            primary,
+            RelayForwardMode::Hybrid,
+            1452,
+        )
+        .await;
+        assert!(relay.server_accepted_hybrid);
+
+        let (target_addr, mut seen) = spawn_udp_echo(v4_loopback(0)).await;
+        let expected_sender = SocketAddr::new(target_addr.ip(), secondary.port());
+
+        // Short-header packets ride the datagram lane, Initials the stream lane.
+        for packet in [short_header_packet(64, b"dgram"), initial_packet(b"initl")] {
+            relay_send_to(&relay.socket, target_addr, &packet).await;
+            assert_eq!(relay_recv_one(&relay.socket).await, packet, "echo payload");
+            assert_eq!(next_echo_sender(&mut seen).await, expected_sender);
+        }
+        let (dgram_sent, dgram_recv, stream_sent, stream_recv) = lane_counts(&relay.socket);
+        assert!(dgram_sent >= 1 && dgram_recv >= 1, "datagram lane unused");
+        assert!(stream_sent >= 1 && stream_recv >= 1, "stream lane unused");
+    }
+
+    #[tokio::test]
+    async fn dual_stack_session_without_bridging_uses_primary_socket() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let server = loopback_dual_stack_server(RelayForwardMode::Stream);
+        let (session_id, primary, _secondary) =
+            dual_stack_session(&server, v4_loopback(40_004)).await;
+        let (target_addr, mut seen) = spawn_udp_echo(v4_loopback(0)).await;
+
+        let (client_conn, relay_conn) = relay_loopback_pair().await;
+        let (mut client_send, mut client_recv) = client_conn.open_bi().await.unwrap();
+        let frame = UncompressedDatagram::new(
+            VarInt::from_u32(0),
+            target_addr,
+            Bytes::from_static(b"same-family"),
+        )
+        .encode();
+        write_frame(&mut client_send, &frame).await;
+        let (relay_send, relay_recv) =
+            tokio::time::timeout(HYBRID_TEST_TIMEOUT, relay_conn.accept_bi())
+                .await
+                .unwrap()
+                .unwrap();
+        let loop_server = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _relay_conn = relay_conn;
+            loop_server
+                .run_stream_forwarding_loop(session_id, relay_send, relay_recv)
+                .await;
+        });
+
+        let echoed = read_relay_frame(&mut client_recv).await;
+        assert_eq!(&echoed.payload[..], b"same-family");
+        assert_eq!(next_echo_sender(&mut seen).await, primary);
+    }
+
+    async fn bound_socket(addr: SocketAddr) -> Arc<UdpSocket> {
+        Arc::new(UdpSocket::bind(addr).await.expect("bind"))
+    }
+
+    #[tokio::test]
+    async fn socket_for_target_picks_matching_family() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let v4 = bound_socket(v4_loopback(0)).await;
+        let v6 = bound_socket(v6_loopback(0)).await;
+        let v4_target = v4_loopback(7000);
+        let v6_target = v6_loopback(7000);
+        let mapped_target: SocketAddr = "[::ffff:127.0.0.1]:7000".parse().unwrap();
+
+        let sockets = RelaySessionSockets::new(Arc::clone(&v4), Some(Arc::clone(&v6)));
+        let (socket, addr) = sockets.socket_for_target(v4_target);
+        assert!(Arc::ptr_eq(socket, &v4));
+        assert_eq!(addr, v4_target);
+        let (socket, addr) = sockets.socket_for_target(v6_target);
+        assert!(Arc::ptr_eq(socket, &v6));
+        assert_eq!(addr, v6_target);
+        let (socket, addr) = sockets.socket_for_target(mapped_target);
+        assert!(Arc::ptr_eq(socket, &v4), "mapped target is IPv4");
+        assert_eq!(addr, v4_target);
+
+        let sockets = RelaySessionSockets::new(Arc::clone(&v6), Some(Arc::clone(&v4)));
+        let (socket, addr) = sockets.socket_for_target(v4_target);
+        assert!(Arc::ptr_eq(socket, &v4));
+        assert_eq!(addr, v4_target);
+        let (socket, addr) = sockets.socket_for_target(v6_target);
+        assert!(Arc::ptr_eq(socket, &v6));
+        assert_eq!(addr, v6_target);
+    }
+
+    #[tokio::test]
+    async fn socket_for_target_falls_back_to_primary_when_single_stack() {
+        let v4 = bound_socket(v4_loopback(0)).await;
+        let v6_target = v6_loopback(7000);
+        let sockets = RelaySessionSockets::new(Arc::clone(&v4), None);
+        let (socket, addr) = sockets.socket_for_target(v6_target);
+        assert!(Arc::ptr_eq(socket, &v4));
+        assert_eq!(
+            addr, v6_target,
+            "no family to bridge into: target unchanged"
+        );
+
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let v6_any = bound_socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).await;
+        let sockets = RelaySessionSockets::new(Arc::clone(&v6_any), None);
+        let (socket, addr) = sockets.socket_for_target(v4_loopback(7000));
+        assert!(Arc::ptr_eq(socket, &v6_any));
+        assert_eq!(
+            addr,
+            "[::ffff:127.0.0.1]:7000".parse::<SocketAddr>().unwrap(),
+            "IPv6 primary reaches IPv4 targets via the mapped form"
+        );
+
+        // A secondary of the same family as the primary never wins.
+        let v6_other = bound_socket(v6_loopback(0)).await;
+        let v6_primary = bound_socket(v6_loopback(0)).await;
+        let sockets = RelaySessionSockets::new(Arc::clone(&v6_primary), Some(v6_other));
+        let (socket, _) = sockets.socket_for_target(v6_target);
+        assert!(Arc::ptr_eq(socket, &v6_primary));
+    }
+
+    #[tokio::test]
+    async fn recv_from_any_reports_receiving_socket() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let v4 = bound_socket(v4_loopback(0)).await;
+        let v6 = bound_socket(v6_loopback(0)).await;
+        let sockets = RelaySessionSockets::new(Arc::clone(&v4), Some(Arc::clone(&v6)));
+        let mut buf = vec![0u8; 2048];
+        let mut buf2 = sockets.secondary_buf();
+
+        let v6_sender = UdpSocket::bind(v6_loopback(0)).await.unwrap();
+        v6_sender
+            .send_to(b"via-v6", v6.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (len, source, slot) = tokio::time::timeout(
+            HYBRID_TEST_TIMEOUT,
+            sockets.recv_from_any(&mut buf, &mut buf2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(slot, RecvSlot::Secondary);
+        assert_eq!(&buf2[..len], b"via-v6");
+        assert_eq!(source, v6_sender.local_addr().unwrap());
+
+        let v4_sender = UdpSocket::bind(v4_loopback(0)).await.unwrap();
+        v4_sender
+            .send_to(b"via-v4", v4.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (len, source, slot) = tokio::time::timeout(
+            HYBRID_TEST_TIMEOUT,
+            sockets.recv_from_any(&mut buf, &mut buf2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(slot, RecvSlot::Primary);
+        assert_eq!(&buf[..len], b"via-v4");
+        assert_eq!(source, v4_sender.local_addr().unwrap());
+    }
+
+    fn mapped_loopback(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), port)
+    }
+
+    #[tokio::test]
+    async fn mapped_ipv4_client_on_single_stack_relay_is_normalized() {
+        let server = MasqueRelayServer::new(MasqueRelayConfig::default(), v4_loopback(9000));
+
+        let bind = server
+            .handle_connect_request(&ConnectUdpRequest::bind_any(), mapped_loopback(41_001))
+            .await
+            .unwrap();
+        assert_eq!(bind.status, 200);
+        let info = server
+            .get_session_for_client(v4_loopback(41_001))
+            .await
+            .expect("session keyed by the plain IPv4 address");
+        assert_eq!(info.client_address, Some(v4_loopback(41_001)));
+        assert!(
+            server
+                .get_session_for_client(mapped_loopback(41_001))
+                .await
+                .is_some()
+        );
+        let duplicate = server
+            .handle_connect_request(&ConnectUdpRequest::bind_any(), v4_loopback(41_001))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status, 409, "either spelling is the same client");
+
+        for target in [v4_loopback(7000), mapped_loopback(7000)] {
+            let port = if target.is_ipv4() { 41_002 } else { 41_003 };
+            let response = server
+                .handle_connect_request(&ConnectUdpRequest::target(target), mapped_loopback(port))
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200, "same-family target {target}");
+        }
+        let v6_target = server
+            .handle_connect_request(
+                &ConnectUdpRequest::target(v6_loopback(7000)),
+                mapped_loopback(41_004),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v6_target.status, 501, "single-stack relay cannot bridge");
+        assert_eq!(server.bridged_connection_count(), 0);
+
+        server
+            .close_session_by_client(mapped_loopback(41_001))
+            .await
+            .expect("close by mapped spelling");
+        assert!(
+            server
+                .get_session_for_client(v4_loopback(41_001))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn mapped_ipv4_client_on_dual_stack_relay_is_normalized() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let server = loopback_dual_stack_server(RelayForwardMode::Stream);
+
+        let (_, primary, secondary) = dual_stack_session(&server, mapped_loopback(41_011)).await;
+        assert!(primary.is_ipv4(), "mapped IPv4 client gets an IPv4 primary");
+        assert!(secondary.is_ipv6());
+
+        let same_family = server
+            .handle_connect_request(
+                &ConnectUdpRequest::target(mapped_loopback(7000)),
+                mapped_loopback(41_012),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_family.status, 200);
+        let info = server
+            .get_session_for_client(v4_loopback(41_012))
+            .await
+            .expect("session");
+        assert!(!info.is_bridging);
+        assert_eq!(server.bridged_connection_count(), 0);
+
+        let bridged = server
+            .handle_connect_request(
+                &ConnectUdpRequest::target(v6_loopback(7000)),
+                mapped_loopback(41_013),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bridged.status, 200);
+        let info = server
+            .get_session_for_client(v4_loopback(41_013))
+            .await
+            .expect("session");
+        assert!(info.is_bridging);
+        assert_eq!(server.bridged_connection_count(), 1);
+    }
+
+    #[test]
+    fn secondary_bind_failure_refuses_only_bridging_sessions() {
+        let client = v4_loopback(41_020);
+        let failed = || {
+            Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no relay address for the opposite IP family",
+            ))
+        };
+        match secondary_socket_outcome(failed(), true, client) {
+            Err(response) => assert_eq!(response.status, 501),
+            Ok(_) => panic!("bridging session must be refused"),
+        }
+        match secondary_socket_outcome(failed(), false, client) {
+            Ok(socket) => assert!(socket.is_none(), "continues single-stack"),
+            Err(response) => panic!("non-bridging session refused: {response:?}"),
+        }
+    }
+
+    /// Datagram-mode (`run_forwarding_loop`) echo from `client`'s family to a
+    /// target of the other family through the secondary socket.
+    async fn datagram_mode_bridge_echo(client: SocketAddr, target_bind: SocketAddr) {
+        let server = loopback_dual_stack_server(RelayForwardMode::Stream);
+        let (session_id, primary, secondary) = dual_stack_session(&server, client).await;
+        assert_eq!(primary.is_ipv4(), normalize_socket_addr(client).is_ipv4());
+        assert_eq!(secondary.is_ipv4(), target_bind.is_ipv4());
+        let (target_addr, mut seen) = spawn_udp_echo(target_bind).await;
+
+        let (client_conn, relay_conn) = relay_loopback_pair_with_mux(1452, false, false).await;
+        let loop_server = Arc::clone(&server);
+        tokio::spawn(async move {
+            loop_server
+                .run_forwarding_loop(session_id, relay_conn)
+                .await;
+        });
+
+        for payload in [&b"dgram-one"[..], &b"dgram-two"[..]] {
+            let frame = UncompressedDatagram::new(
+                VarInt::from_u32(0),
+                target_addr,
+                Bytes::copy_from_slice(payload),
+            )
+            .encode();
+            client_conn.send_datagram(frame).expect("send datagram");
+            let sender = next_echo_sender(&mut seen).await;
+            assert_eq!(
+                sender,
+                SocketAddr::new(target_addr.ip(), secondary.port()),
+                "client -> target must leave via the secondary socket"
+            );
+            let mut echoed = tokio::time::timeout(HYBRID_TEST_TIMEOUT, client_conn.read_datagram())
+                .await
+                .expect("echo bounded")
+                .expect("echo datagram");
+            let echoed = UncompressedDatagram::decode(&mut echoed).expect("decode echo");
+            assert_eq!(&echoed.payload[..], payload, "target -> client payload");
+            assert_eq!(echoed.target, target_addr, "target -> client source");
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_datagram_relay_bridges_ipv4_client_to_ipv6_target() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        datagram_mode_bridge_echo(v4_loopback(40_021), v6_loopback(0)).await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_datagram_relay_bridges_ipv6_client_to_ipv4_target() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        datagram_mode_bridge_echo(v6_loopback(40_022), v4_loopback(0)).await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_hybrid_relay_bridges_ipv4_client_to_ipv6_target() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let server = loopback_dual_stack_server(RelayForwardMode::Hybrid);
+        let (session_id, primary, secondary) =
+            dual_stack_session(&server, mapped_loopback(40_023)).await;
+        assert!(primary.is_ipv4());
+        assert!(secondary.is_ipv6());
+        let relay = negotiated_relay_for_session(
+            Arc::clone(&server),
+            session_id,
+            primary,
+            RelayForwardMode::Hybrid,
+            1452,
+        )
+        .await;
+        assert!(relay.server_accepted_hybrid);
+
+        let (target_addr, mut seen) = spawn_udp_echo(v6_loopback(0)).await;
+        let expected_sender = SocketAddr::new(target_addr.ip(), secondary.port());
+        for packet in [short_header_packet(64, b"dgram"), initial_packet(b"initl")] {
+            relay_send_to(&relay.socket, target_addr, &packet).await;
+            assert_eq!(relay_recv_one(&relay.socket).await, packet, "echo payload");
+            assert_eq!(next_echo_sender(&mut seen).await, expected_sender);
+        }
+        let (dgram_sent, dgram_recv, stream_sent, stream_recv) = lane_counts(&relay.socket);
+        assert!(dgram_sent >= 1 && dgram_recv >= 1, "datagram lane unused");
+        assert!(stream_sent >= 1 && stream_recv >= 1, "stream lane unused");
+    }
+
+    #[tokio::test]
+    async fn recv_from_any_normalizes_mapped_source_without_secondary() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let Ok(std_socket) = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+            return;
+        };
+        std_socket.set_nonblocking(true).unwrap();
+        let v6_any = Arc::new(UdpSocket::from_std(std_socket).unwrap());
+        let sockets = RelaySessionSockets::new(Arc::clone(&v6_any), None);
+        let sender = UdpSocket::bind(v4_loopback(0)).await.unwrap();
+        let port = v6_any.local_addr().unwrap().port();
+        if sender.send_to(b"mapped", v4_loopback(port)).await.is_err() {
+            return;
+        }
+        let mut buf = vec![0u8; 2048];
+        let mut buf2 = sockets.secondary_buf();
+        let Ok(Ok((len, source, slot))) = tokio::time::timeout(
+            Duration::from_secs(2),
+            sockets.recv_from_any(&mut buf, &mut buf2),
+        )
+        .await
+        else {
+            // Host keeps IPv6 sockets V6ONLY: nothing to normalize.
+            return;
+        };
+        assert_eq!(slot, RecvSlot::Primary);
+        assert_eq!(&buf[..len], b"mapped");
+        assert_eq!(source, sender.local_addr().unwrap(), "plain IPv4 source");
     }
 }

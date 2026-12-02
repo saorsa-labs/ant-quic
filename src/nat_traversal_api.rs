@@ -2390,7 +2390,6 @@ struct NatTraversalSession {
     /// Target peer we're trying to connect to
     peer_id: PeerId,
     /// Coordinator being used for this session
-    #[allow(dead_code)]
     coordinator: SocketAddr,
     /// Current attempt number
     attempt: u32,
@@ -4308,40 +4307,56 @@ impl NatTraversalEndpoint {
         None
     }
 
-    /// Detect likely endpoint-dependent mapping behavior from native QUIC observations.
-    ///
-    /// Returns `true` if at least 2 different external ports are observed via
-    /// `OBSERVED_ADDRESS` reports from different peers, indicating that the
-    /// current path likely uses destination-dependent port mapping.
-    ///
-    /// This is used as a native QUIC optimization hint for proactive relay
-    /// setup. It is not a full NAT classification and does not prove filtering
-    /// behavior or long-term mapping stability.
-    pub(crate) fn is_symmetric_nat(&self) -> bool {
+    /// Per-family endpoint-dependent mapping classification of the live
+    /// connections' `OBSERVED_ADDRESS` reports.
+    /// Per-family endpoint-dependent mapping seen on live connections (see
+    /// [`classify_family_symmetric_nat`]). A hint for proactive relay setup,
+    /// not a full NAT classification.
+    pub(crate) fn symmetric_nat_families(&self) -> SymmetricNatFamilies {
         #[cfg(test)]
         if self
             .force_symmetric_nat
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return true;
+            return SymmetricNatFamilies {
+                ipv4: true,
+                ipv6: false,
+            };
         }
-        let mut observed_ports = std::collections::HashSet::new();
-
-        for entry in self.connections.iter() {
-            if let Some(addr) = entry.value().observed_address() {
-                observed_ports.insert(addr.port());
-            }
-        }
-
-        let is_symmetric = observed_ports.len() >= 2;
-        if is_symmetric {
-            info!(
-                "Symmetric NAT detected: {} different external ports observed ({:?})",
-                observed_ports.len(),
-                observed_ports
+        let observations: Vec<_> = self
+            .connections
+            .iter()
+            .filter_map(|entry| {
+                let conn = entry.value();
+                conn.observed_address()
+                    .map(|observed| (conn.remote_address(), observed, conn.local_slot()))
+            })
+            .collect();
+        let families = classify_family_symmetric_nat(observations);
+        if families.any() {
+            debug!(
+                ipv4 = families.ipv4,
+                ipv6 = families.ipv6,
+                "Endpoint-dependent (symmetric) NAT mapping detected"
             );
         }
-        is_symmetric
+        families
+    }
+
+    /// How global peers observe us in one address family: whether any do,
+    /// and whether any see an IP bound on a local interface (no translation).
+    pub(crate) fn observed_family_evidence(
+        &self,
+        local_addrs: &[SocketAddr],
+        ipv4: bool,
+    ) -> ObservedFamilyEvidence {
+        let observed: Vec<SocketAddr> = self
+            .connections
+            .iter()
+            .filter(|entry| is_global_socket_addr(entry.value().remote_address()))
+            .filter_map(|entry| entry.value().observed_address())
+            .collect();
+        observed_family_evidence(&observed, local_addrs, ipv4)
     }
 
     /// Set up proactive relay for a node behind symmetric NAT.
@@ -4885,18 +4900,32 @@ impl NatTraversalEndpoint {
             );
             return Err(NatTraversalError::TooManySessions);
         }
-        match self.active_sessions.entry(peer_id) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
+        // A live session through the same coordinator dedups. A session
+        // through a different coordinator, or one that is terminal or past
+        // its deadline, is replaced so the new coordinator receives a fresh
+        // coordination request instead of the caller watching a stale one.
+        let replaced = match self.active_sessions.entry(peer_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
+                let existing = slot.get();
+                if existing.coordinator == coordinator && !Self::is_session_stale(existing, now) {
+                    debug!(
+                        "NAT traversal already in progress for peer {:?}, skipping duplicate request",
+                        peer_id
+                    );
+                    return Ok(()); // Already handling this peer, not an error
+                }
                 debug!(
-                    "NAT traversal already in progress for peer {:?}, skipping duplicate request",
-                    peer_id
+                    "Replacing stale NAT traversal session for peer {:?} (coordinator {} -> {})",
+                    peer_id, existing.coordinator, coordinator
                 );
-                return Ok(()); // Already handling this peer, not an error
+                slot.insert(session);
+                true
             }
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 slot.insert(session);
+                false
             }
-        }
+        };
 
         // Start candidate discovery - parking_lot::RwLock doesn't poison
         let bootstrap_nodes_vec = self.active_bootstrap_nodes_snapshot();
@@ -4904,6 +4933,9 @@ impl NatTraversalEndpoint {
         {
             // parking_lot::Mutex doesn't poison
             let mut discovery = self.discovery_manager.lock();
+            if replaced {
+                discovery.cancel_discovery(peer_id);
+            }
 
             discovery
                 .start_discovery(peer_id, bootstrap_nodes_vec)
@@ -4934,6 +4966,29 @@ impl NatTraversalEndpoint {
 
         // NAT traversal will proceed via poll() calls and state machine updates
         Ok(())
+    }
+
+    /// Whether a traversal session can no longer make progress and should
+    /// be replaced by a new attempt.
+    fn is_session_stale(session: &NatTraversalSession, now: std::time::Instant) -> bool {
+        matches!(
+            session.phase,
+            TraversalPhase::Failed | TraversalPhase::Connected
+        ) || session.session_state.state == ConnectionState::Closed
+            || session
+                .next_deadline
+                .as_ref()
+                .is_some_and(|deadline| deadline.at <= now)
+    }
+
+    /// Drop the traversal and discovery state for `peer_id` so the next
+    /// `initiate_nat_traversal` starts from scratch.
+    pub(crate) fn reset_nat_traversal_session(&self, peer_id: PeerId) {
+        if self.active_sessions.remove(&peer_id).is_some() {
+            debug!("Reset NAT traversal session for peer {:?}", peer_id);
+        }
+        self.discovery_manager.lock().cancel_discovery(peer_id);
+        self.discovery_state_notify.notify_waiters();
     }
 
     /// Poll all active sessions and update their states
@@ -11739,7 +11794,7 @@ impl NatTraversalEndpoint {
     /// For rustls, `peer_identity()` returns `Vec<CertificateDer>`. For RFC 7250 Raw Public Keys,
     /// this contains SubjectPublicKeyInfo for ML-DSA-65. We extract the
     /// ML-DSA-65 public key from the SPKI structure and derive the PeerId.
-    fn derive_peer_id_from_connection(connection: &InnerConnection) -> Option<PeerId> {
+    pub(crate) fn derive_peer_id_from_connection(connection: &InnerConnection) -> Option<PeerId> {
         if let Some(identity) = connection.peer_identity() {
             // rustls returns Vec<CertificateDer> - downcast to that type
             if let Some(certs) =
@@ -15134,6 +15189,117 @@ impl crate::TokenStore for DefaultTokenStore {
 
     fn take(&self, _server_name: &str) -> Option<bytes::Bytes> {
         None
+    }
+}
+
+/// Per-family result of [`classify_family_symmetric_nat`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SymmetricNatFamilies {
+    pub(crate) ipv4: bool,
+    pub(crate) ipv6: bool,
+}
+
+impl SymmetricNatFamilies {
+    pub(crate) fn any(self) -> bool {
+        self.ipv4 || self.ipv6
+    }
+}
+
+/// Per-family result of [`observed_family_evidence`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ObservedFamilyEvidence {
+    /// A global peer observed us in this family.
+    pub(crate) observed: bool,
+    /// One of those observations is at a local interface IP.
+    pub(crate) matches_local: bool,
+}
+
+fn is_global_socket_addr(addr: SocketAddr) -> bool {
+    crate::reachability::socket_addr_scope(addr)
+        == Some(crate::reachability::ReachabilityScope::Global)
+}
+
+/// Classify endpoint-dependent mapping per address family from
+/// `(remote_addr, observed_addr, local_slot)` observations.
+///
+/// Loopback remotes never count. A dual-stack host legitimately has
+/// unrelated v4 and v6 ports, as does each local bind slot, so groups are
+/// per `(slot, family)`; local-network remotes are further split by the
+/// observed IP (see the grouping below). Within a group the family is
+/// symmetric when two different remote IPs see different external ports;
+/// one remote IP reporting several ports is just a rebind.
+pub(crate) fn classify_family_symmetric_nat(
+    observations: impl IntoIterator<Item = (SocketAddr, SocketAddr, crate::SocketSlotId)>,
+) -> SymmetricNatFamilies {
+    #[derive(Default)]
+    struct Group {
+        remote_ips: HashSet<std::net::IpAddr>,
+        ports: HashSet<u16>,
+    }
+
+    // Global remotes group per (slot, family). Local-network remotes also
+    // group per observed IP, so LAN and overlay peers that see us at
+    // different addresses never pool their bound ports, while lab peers
+    // behind one emulated NAT IP still expose endpoint-dependent ports.
+    let mut groups: HashMap<(crate::SocketSlotId, bool, Option<std::net::IpAddr>), Group> =
+        HashMap::new();
+    for (remote, observed, slot) in observations {
+        let remote = normalize_socket_addr(remote);
+        let observed = normalize_socket_addr(observed);
+        let key = match crate::reachability::socket_addr_scope(remote) {
+            Some(crate::ReachabilityScope::Global) => (slot, observed.is_ipv4(), None),
+            Some(crate::ReachabilityScope::LocalNetwork) => {
+                (slot, observed.is_ipv4(), Some(observed.ip()))
+            }
+            Some(crate::ReachabilityScope::Loopback) | None => continue,
+        };
+        let group = groups.entry(key).or_default();
+        group.remote_ips.insert(remote.ip());
+        group.ports.insert(observed.port());
+    }
+
+    // With >= 2 remote IPs and >= 2 ports in a group there is always a pair of
+    // observations that differs in both, so set sizes are sufficient.
+    let mut families = SymmetricNatFamilies::default();
+    for ((_, is_ipv4, _), group) in groups {
+        if group.remote_ips.len() >= 2 && group.ports.len() >= 2 {
+            if is_ipv4 {
+                families.ipv4 = true;
+            } else {
+                families.ipv6 = true;
+            }
+        }
+    }
+    families
+}
+
+pub(crate) fn observed_matches_local(observed: &[SocketAddr], local_addrs: &[SocketAddr]) -> bool {
+    observed
+        .iter()
+        .map(|addr| normalize_socket_addr(*addr))
+        .filter(|addr| is_global_socket_addr(*addr))
+        .any(|addr| {
+            local_addrs
+                .iter()
+                .any(|local| normalize_socket_addr(*local).ip() == addr.ip())
+        })
+}
+
+/// How the global observations in `observed` of one family relate to
+/// `local_addrs`.
+pub(crate) fn observed_family_evidence(
+    observed: &[SocketAddr],
+    local_addrs: &[SocketAddr],
+    ipv4: bool,
+) -> ObservedFamilyEvidence {
+    let family: Vec<SocketAddr> = observed
+        .iter()
+        .map(|addr| normalize_socket_addr(*addr))
+        .filter(|addr| addr.is_ipv4() == ipv4 && is_global_socket_addr(*addr))
+        .collect();
+    ObservedFamilyEvidence {
+        observed: !family.is_empty(),
+        matches_local: observed_matches_local(&family, local_addrs),
     }
 }
 
@@ -21419,6 +21585,242 @@ mod tests {
             assert_eq!(endpoint.preferred_coordinator(), Some(seed_v4));
 
             let _ = endpoint.shutdown().await;
+        }
+    }
+
+    mod symmetric_nat_classification {
+        use super::super::{
+            ObservedFamilyEvidence, SymmetricNatFamilies, classify_family_symmetric_nat,
+            observed_family_evidence, observed_matches_local,
+        };
+        use crate::SocketSlotId;
+        use std::net::SocketAddr;
+
+        fn addr(s: &str) -> SocketAddr {
+            s.parse().expect("valid socket addr")
+        }
+
+        const SLOT0: SocketSlotId = SocketSlotId(0);
+        const SLOT1: SocketSlotId = SocketSlotId(1);
+
+        #[test]
+        fn no_observations_is_not_symmetric() {
+            assert_eq!(
+                classify_family_symmetric_nat(Vec::new()),
+                SymmetricNatFamilies::default()
+            );
+        }
+
+        #[test]
+        fn dual_stack_cone_with_distinct_v4_and_v6_ports_is_not_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.2:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (
+                    addr("[2001:db8::1]:9000"),
+                    addr("[2001:db8:1::7]:9000"),
+                    SLOT0,
+                ),
+                (
+                    addr("[2001:db8::2]:9000"),
+                    addr("[2001:db8:1::7]:9000"),
+                    SLOT0,
+                ),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn ipv4_mapped_observations_are_grouped_with_ipv4() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (
+                    addr("[::ffff:198.51.100.2]:9000"),
+                    addr("[::ffff:203.0.113.7]:40000"),
+                    SLOT0,
+                ),
+                (
+                    addr("[2001:db8::1]:9000"),
+                    addr("[2001:db8:1::7]:9000"),
+                    SLOT0,
+                ),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn lan_and_wan_mix_is_not_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("192.168.1.20:9000"), addr("192.168.1.10:9000"), SLOT0),
+                (addr("100.64.0.5:9000"), addr("100.64.0.9:9000"), SLOT0),
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn distinct_global_v4_peers_with_different_ports_is_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.2:9000"), addr("203.0.113.7:40001"), SLOT0),
+            ]);
+            assert_eq!(
+                families,
+                SymmetricNatFamilies {
+                    ipv4: true,
+                    ipv6: false
+                }
+            );
+        }
+
+        #[test]
+        fn distinct_global_v6_peers_with_different_ports_is_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (
+                    addr("[2001:db8::1]:9000"),
+                    addr("[2001:db8:1::7]:50000"),
+                    SLOT0,
+                ),
+                (
+                    addr("[2001:db8::2]:9000"),
+                    addr("[2001:db8:1::7]:50001"),
+                    SLOT0,
+                ),
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+            ]);
+            assert_eq!(
+                families,
+                SymmetricNatFamilies {
+                    ipv4: false,
+                    ipv6: true
+                }
+            );
+        }
+
+        #[test]
+        fn distinct_global_v4_peers_with_same_port_is_not_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.2:9001"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.3:9002"), addr("203.0.113.7:40000"), SLOT0),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn same_remote_ip_rebind_is_not_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.1:9001"), addr("203.0.113.7:40001"), SLOT0),
+                (
+                    addr("[::ffff:198.51.100.1]:9002"),
+                    addr("203.0.113.7:40002"),
+                    SLOT0,
+                ),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn multi_slot_binds_with_per_slot_ports_are_not_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.2:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.3:9000"), addr("203.0.113.7:41000"), SLOT1),
+                (addr("198.51.100.4:9000"), addr("203.0.113.7:41000"), SLOT1),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn symmetric_mapping_within_one_slot_is_detected_among_multiple_slots() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.2:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.3:9000"), addr("203.0.113.7:41000"), SLOT1),
+                (addr("198.51.100.4:9000"), addr("203.0.113.7:41007"), SLOT1),
+            ]);
+            assert!(families.ipv4);
+            assert!(!families.ipv6);
+        }
+
+        #[test]
+        fn observed_global_ip_matching_local_interface_is_detected() {
+            let observed = [addr("203.0.113.7:9000"), addr("192.168.1.10:9000")];
+            assert!(observed_matches_local(
+                &observed,
+                &[addr("[::ffff:203.0.113.7]:9000")]
+            ));
+            assert!(!observed_matches_local(
+                &observed,
+                &[addr("192.168.1.10:9000"), addr("203.0.113.8:9000")]
+            ));
+            assert!(!observed_matches_local(&[], &[addr("203.0.113.7:9000")]));
+        }
+
+        #[test]
+        fn lab_peers_behind_one_emulated_nat_ip_with_different_ports_is_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("172.20.0.2:9000"), addr("172.20.5.1:40000"), SLOT0),
+                (addr("172.20.0.3:9000"), addr("172.20.5.1:40001"), SLOT0),
+            ]);
+            assert_eq!(
+                families,
+                SymmetricNatFamilies {
+                    ipv4: true,
+                    ipv6: false
+                }
+            );
+        }
+
+        #[test]
+        fn lan_overlay_and_global_cone_mix_is_not_symmetric() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("192.168.1.20:9000"), addr("192.168.1.10:9000"), SLOT0),
+                (addr("192.168.1.21:9000"), addr("192.168.1.10:9000"), SLOT0),
+                (addr("100.64.0.5:9000"), addr("100.64.0.9:9000"), SLOT0),
+                (addr("100.64.0.6:9000"), addr("100.64.0.9:9000"), SLOT0),
+                (addr("198.51.100.1:9000"), addr("203.0.113.7:40000"), SLOT0),
+                (addr("198.51.100.2:9000"), addr("203.0.113.7:40000"), SLOT0),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn loopback_remotes_are_ignored() {
+            let families = classify_family_symmetric_nat(vec![
+                (addr("127.0.0.1:9000"), addr("127.0.0.1:40000"), SLOT0),
+                (addr("127.0.0.2:9000"), addr("127.0.0.1:40001"), SLOT0),
+            ]);
+            assert_eq!(families, SymmetricNatFamilies::default());
+        }
+
+        #[test]
+        fn observed_family_evidence_is_split_by_family() {
+            let observed = [
+                addr("203.0.113.7:40000"),
+                addr("[2001:db8:1::7]:9000"),
+                addr("192.168.1.10:9000"),
+            ];
+            let local = [addr("[2001:db8:1::7]:9000"), addr("192.168.1.10:9000")];
+            assert_eq!(
+                observed_family_evidence(&observed, &local, true),
+                ObservedFamilyEvidence {
+                    observed: true,
+                    matches_local: false
+                }
+            );
+            assert_eq!(
+                observed_family_evidence(&observed, &local, false),
+                ObservedFamilyEvidence {
+                    observed: true,
+                    matches_local: true
+                }
+            );
+            assert_eq!(
+                observed_family_evidence(&observed[2..], &local, true),
+                ObservedFamilyEvidence::default()
+            );
         }
     }
 }

@@ -51,6 +51,8 @@
 
 #[cfg(test)]
 mod direct_stage_budget_tests;
+#[cfg(test)]
+mod fallback_candidates_tests;
 #[cfg(all(test, feature = "network-discovery"))]
 mod late_direct_tests;
 #[cfg(test)]
@@ -109,6 +111,7 @@ use crate::port_mapping::{
 };
 use crate::reachability::{ReachabilityScope, TraversalMethod, socket_addr_scope};
 use crate::send_failure_log::{PeerNotFoundLog, SendFailureLog};
+use crate::shared::normalize_socket_addr;
 use crate::transport::{ProtocolEngine, TransportAddr, TransportRegistry};
 use crate::unified_config::{AutoConnectPolicy, P2pConfig, TrustPolicy};
 use crate::{ConnectionCloseReason, Side};
@@ -145,6 +148,123 @@ struct RelaySelection {
     addrs: Vec<SocketAddr>,
     /// A candidate was skipped because it is in the relay refusal cache.
     refused_any: bool,
+}
+
+/// Upper bound on direct candidates raced by one fallback dial.
+pub(crate) const MAX_FALLBACK_DIAL_CANDIDATES: usize = 8;
+/// Upper bound on hole-punch coordinators tried by one fallback dial.
+pub(crate) const MAX_FALLBACK_COORDINATORS: usize = 4;
+
+/// Normalize, dedup and order dial candidates: global IPv6, global IPv4,
+/// then LAN and loopback (kept for same-host / same-LAN racing). Undialable
+/// addresses are dropped and the result is capped.
+fn prioritize_dial_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    use crate::reachability::{ReachabilityScope, socket_addr_scope};
+
+    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(candidates.len());
+    extend_unique_socket_addrs(
+        &mut addrs,
+        candidates
+            .into_iter()
+            .map(normalize_socket_addr)
+            .filter(|addr| addr.port() != 0 && socket_addr_scope(*addr).is_some()),
+    );
+    addrs.sort_by_key(|addr| match (socket_addr_scope(*addr), addr.is_ipv6()) {
+        (Some(ReachabilityScope::Global), true) => 0u8,
+        (Some(ReachabilityScope::Global), false) => 1,
+        (Some(ReachabilityScope::LocalNetwork), _) => 2,
+        _ => 3,
+    });
+    addrs.truncate(MAX_FALLBACK_DIAL_CANDIDATES);
+    addrs
+}
+
+/// Hole-punch failures that indict the coordinator rather than the target
+/// path, so another coordinator may still succeed.
+fn is_coordinator_failover_error(error: &HolePunchAwaitError) -> bool {
+    use crate::coordinator_control::RejectionReason;
+    match error {
+        HolePunchAwaitError::TraversalFailure(reason) => matches!(
+            reason,
+            TraversalFailureReason::CoordinatorUnavailable
+                | TraversalFailureReason::CoordinationExpired
+                | TraversalFailureReason::CoordinationRejected {
+                    reason: RejectionReason::UnknownTarget
+                        | RejectionReason::RateLimited
+                        | RejectionReason::Expired
+                }
+        ),
+        HolePunchAwaitError::Endpoint(error) => matches!(error, EndpointError::Timeout),
+    }
+}
+
+/// Whether a failover-worthy hole-punch error is the coordinator's own fault.
+/// A timeout or an unknown target says nothing about the coordinator's health
+/// for other targets, so those fail over without penalising it.
+fn coordinator_failure_indicts_health(error: &HolePunchAwaitError) -> bool {
+    use crate::coordinator_control::RejectionReason;
+    matches!(
+        error,
+        HolePunchAwaitError::TraversalFailure(
+            TraversalFailureReason::CoordinatorUnavailable
+                | TraversalFailureReason::CoordinationExpired
+                | TraversalFailureReason::CoordinationRejected {
+                    reason: RejectionReason::RateLimited | RejectionReason::Expired
+                }
+        )
+    )
+}
+
+/// The coordinator after `current` in a dial's ordered coordinator list.
+fn next_coordinator(coordinators: &[SocketAddr], current: SocketAddr) -> Option<SocketAddr> {
+    let start = coordinators
+        .iter()
+        .position(|addr| *addr == current)
+        .map_or(0, |index| index + 1);
+    coordinators[start..]
+        .iter()
+        .copied()
+        .find(|addr| *addr != current)
+}
+
+/// The first address of each family in `addrs`, in order: one dead
+/// multi-homed relay costs at most one relay timeout per family.
+fn first_addr_per_family(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut picked: Vec<SocketAddr> = Vec::with_capacity(2);
+    for addr in addrs {
+        let is_ipv4 = normalize_socket_addr(addr).is_ipv4();
+        if !picked
+            .iter()
+            .any(|seen| normalize_socket_addr(*seen).is_ipv4() == is_ipv4)
+        {
+            picked.push(addr);
+        }
+        if picked.len() == 2 {
+            break;
+        }
+    }
+    picked
+}
+
+/// Stable-partition `addrs` so the families in `(ipv4, ipv6)` come first.
+/// With neither or both families reachable the order is left unchanged.
+fn order_addrs_by_local_family(
+    mut addrs: Vec<SocketAddr>,
+    (ipv4, ipv6): (bool, bool),
+) -> Vec<SocketAddr> {
+    if ipv4 != ipv6 {
+        addrs.sort_by_key(|addr| normalize_socket_addr(*addr).is_ipv4() != ipv4);
+    }
+    addrs
+}
+
+fn addrs_span_both_families(addrs: &[SocketAddr]) -> bool {
+    let mut families = addrs
+        .iter()
+        .map(|addr| normalize_socket_addr(*addr).is_ipv4());
+    families
+        .next()
+        .is_some_and(|first| families.any(|family| family != first))
 }
 
 impl RelaySelection {
@@ -4581,6 +4701,21 @@ impl P2pEndpoint {
         self.inner.get_observed_external_address().ok().flatten()
     }
 
+    /// Per-family endpoint-dependent (symmetric) mapping seen on live
+    /// connections.
+    pub(crate) fn symmetric_nat_families(&self) -> crate::nat_traversal_api::SymmetricNatFamilies {
+        self.inner.symmetric_nat_families()
+    }
+
+    /// How global peers observe us in one address family.
+    pub(crate) fn observed_family_evidence(
+        &self,
+        local_addrs: &[SocketAddr],
+        ipv4: bool,
+    ) -> crate::nat_traversal_api::ObservedFamilyEvidence {
+        self.inner.observed_family_evidence(local_addrs, ipv4)
+    }
+
     /// Returns all observed external addresses from all connections and paths.
     ///
     /// Collects both IPv4 and IPv6 addresses discovered via OBSERVED_ADDRESS
@@ -5068,6 +5203,89 @@ impl P2pEndpoint {
         self.coordinator_health.filter_available(&candidates)
     }
 
+    /// Coordinators for a dial to `peer_id`, best first: peers on the
+    /// target's recorded relay paths that we are connected to (they already
+    /// reach both ends), then its other relay-path peers, then the general
+    /// [`Self::coordinator_candidates`].
+    async fn coordinator_candidates_for_peer(&self, peer_id: Option<PeerId>) -> Vec<SocketAddr> {
+        let general = self.coordinator_candidates().await;
+        let Some(peer_id) = peer_id.filter(|peer_id| !is_synthetic_peer_id(peer_id)) else {
+            return general;
+        };
+        let Some(target) = self.bootstrap_cache.get(&peer_id).await else {
+            return general;
+        };
+
+        let local_id = self.peer_id();
+        let mut own_addrs: Vec<SocketAddr> = self.all_external_addrs();
+        own_addrs.extend(self.local_addr());
+        let own_addrs: Vec<SocketAddr> = own_addrs.into_iter().map(normalize_socket_addr).collect();
+
+        let mut path_addrs = Vec::new();
+        for path in target
+            .relay_paths
+            .iter()
+            .filter(|path| path.relay_endpoint_id != peer_id && path.relay_endpoint_id != local_id)
+        {
+            let locators: Vec<SocketAddr> = path
+                .relay_locators
+                .iter()
+                .copied()
+                .map(normalize_socket_addr)
+                .filter(|addr| !own_addrs.contains(addr))
+                .collect();
+            if locators.is_empty() {
+                continue;
+            }
+            let known_coordinator = locators.iter().any(|addr| general.contains(addr));
+            if known_coordinator
+                || self
+                    .peer_supports_coordination(&path.relay_endpoint_id)
+                    .await
+            {
+                path_addrs.extend(locators);
+            }
+        }
+
+        let mut mutual = Vec::new();
+        let mut on_path = Vec::new();
+        for addr in path_addrs {
+            if self.is_connected_to_addr(addr).await {
+                mutual.push(addr);
+            } else {
+                on_path.push(addr);
+            }
+        }
+        if mutual.is_empty() && on_path.is_empty() {
+            return general;
+        }
+
+        let mut candidates = Vec::new();
+        extend_unique_socket_addrs(&mut candidates, mutual.into_iter().chain(on_path));
+        candidates.retain(|addr| !self.inner.is_bootstrap_node_suppressed(*addr));
+        let mut candidates = self.coordinator_health.filter_available(&candidates);
+        extend_unique_socket_addrs(&mut candidates, general);
+        candidates
+    }
+
+    /// Whether the bootstrap cache or an external hint credits `peer_id`
+    /// with coordination capability.
+    async fn peer_supports_coordination(&self, peer_id: &PeerId) -> bool {
+        if self
+            .bootstrap_cache
+            .get(peer_id)
+            .await
+            .is_some_and(|peer| peer.capabilities.supports_coordination)
+        {
+            return true;
+        }
+        self.peer_hint_records
+            .read()
+            .await
+            .get(peer_id)
+            .is_some_and(|record| record.capabilities.supports_coordination)
+    }
+
     pub(crate) async fn runtime_assist_snapshot(&self) -> RuntimeAssistSnapshot {
         let successful_coordinations = self
             .inner
@@ -5204,14 +5422,10 @@ impl P2pEndpoint {
             }
         }
 
-        let target_ipv4 = explicit_addrs.iter().copied().find(SocketAddr::is_ipv4);
-        let target_ipv6 = explicit_addrs.iter().copied().find(SocketAddr::is_ipv6);
-
-        if target_ipv4.is_some() || target_ipv6.is_some() {
+        if !explicit_addrs.is_empty() {
             match self
                 .connect_with_fallback_within(
-                    target_ipv4,
-                    target_ipv6,
+                    explicit_addrs.clone(),
                     None,
                     peer_id,
                     Some(dial_deadline),
@@ -6636,7 +6850,28 @@ impl P2pEndpoint {
         strategy_config: Option<StrategyConfig>,
         peer_id: Option<PeerId>,
     ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
-        self.connect_with_fallback_within(target_ipv4, target_ipv6, strategy_config, peer_id, None)
+        self.connect_with_fallback_candidates(
+            [target_ipv4, target_ipv6].into_iter().flatten().collect(),
+            strategy_config,
+            peer_id,
+        )
+        .await
+    }
+
+    /// [`Self::connect_with_fallback`] over any number of direct candidates.
+    ///
+    /// Candidates are normalized, deduplicated and capped at 8, global IPv6
+    /// then global IPv4 first, with LAN and loopback candidates kept for the
+    /// direct Happy Eyeballs race. Without a `strategy_config`, hole punching
+    /// fails over across up to 4 coordinators before relaying; a supplied
+    /// strategy keeps its single `coordinator`.
+    pub async fn connect_with_fallback_candidates(
+        &self,
+        candidates: Vec<SocketAddr>,
+        strategy_config: Option<StrategyConfig>,
+        peer_id: Option<PeerId>,
+    ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
+        self.connect_with_fallback_within(candidates, strategy_config, peer_id, None)
             .await
     }
 
@@ -6656,46 +6891,72 @@ impl P2pEndpoint {
     /// `NatTraversalError::AllRelaysRefused` instead of re-asking.
     async fn default_relay_addrs(&self, target_addr: Option<SocketAddr>) -> RelaySelection {
         let mut selection = RelaySelection::default();
+        let local_families = self.local_reachable_families();
+        let target = target_addr.map(normalize_socket_addr);
         // Bootstrap-cache selection: every candidate that has not refused
         // us, best first, so the ladder moves to the next one at once when
-        // a relay refuses on first contact.
-        if let Some(addr) = target_addr {
-            let relays = self
-                .bootstrap_cache
-                .select_relays_for_target(RELAY_CACHE_SELECTION_CANDIDATES, &addr, true)
-                .await;
-            for relay in &relays {
-                if self.inner.is_relay_refused(&relay.peer_id) {
-                    selection.refused_any = true;
-                    continue;
-                }
-                // Use the first address of each relay. Cached addresses are
-                // assumed to be valid candidates.
-                if let Some(relay_addr) = relay.preferred_addresses().first().copied() {
-                    selection.push(relay_addr);
-                    debug!(
-                        "Selected relay from cache: {:?} for target {}",
-                        relay_addr, addr
-                    );
-                }
+        // a relay refuses on first contact. Without a target only relays
+        // with effective relay capability (global direct evidence or an
+        // explicit hint) qualify.
+        let relays = match target_addr {
+            Some(addr) => {
+                self.bootstrap_cache
+                    .select_relays_for_target(RELAY_CACHE_SELECTION_CANDIDATES, &addr, true)
+                    .await
             }
+            None => self
+                .bootstrap_cache
+                .select_relay_peers(RELAY_CACHE_SELECTION_CANDIDATES)
+                .await
+                .into_iter()
+                .filter(|relay| relay.capabilities.supports_relay)
+                .collect(),
+        };
+        for relay in &relays {
+            if self.inner.is_relay_refused(&relay.peer_id) {
+                selection.refused_any = true;
+                continue;
+            }
+            // Every address of the relay, the locally reachable family
+            // first: a dual-stack relay reached over either family can
+            // bridge to the target's family.
+            let addrs = order_addrs_by_local_family(relay.preferred_addresses(), local_families)
+                .into_iter()
+                .filter(|addr| Some(normalize_socket_addr(*addr)) != target);
+            for relay_addr in first_addr_per_family(addrs) {
+                selection.push(relay_addr);
+            }
+            debug!(
+                relay = ?relay.peer_id,
+                target = ?target_addr,
+                "Selected relay from bootstrap cache"
+            );
         }
 
-        // Next prefer externally hinted relay peers.
+        // Next prefer externally hinted relay peers. A hinted relay in the
+        // other family than the target only helps if it is dual-stack.
         if selection.addrs.is_empty() {
             if self.hinted_relays_refused().await {
                 selection.refused_any = true;
             }
-            for relay_addr in self.hinted_assist_addrs(true, false).await {
-                if Some(relay_addr) == target_addr {
+            let hints = self.peer_hint_records.read().await;
+            for (peer_id, record) in hints.iter() {
+                if !record.capabilities.supports_relay || self.inner.is_relay_refused(peer_id) {
                     continue;
                 }
-                if let Some(target) = target_addr
-                    && relay_addr.is_ipv4() != target.is_ipv4()
-                {
-                    continue;
+                let dual_stack = record.capabilities.supports_dual_stack()
+                    || addrs_span_both_families(&record.addrs);
+                let addrs = order_addrs_by_local_family(record.addrs.clone(), local_families)
+                    .into_iter()
+                    .filter(|addr| {
+                        let addr = normalize_socket_addr(*addr);
+                        target.is_none_or(|target| {
+                            addr != target && (dual_stack || addr.is_ipv4() == target.is_ipv4())
+                        })
+                    });
+                for relay_addr in first_addr_per_family(addrs) {
+                    selection.push(relay_addr);
                 }
-                selection.push(relay_addr);
             }
         }
 
@@ -6706,7 +6967,7 @@ impl P2pEndpoint {
                 let Some(relay_addr) = existing.remote_addr.as_socket_addr() else {
                     continue;
                 };
-                if Some(relay_addr) == target_addr
+                if Some(normalize_socket_addr(relay_addr)) == target
                     || !self.inner.is_peer_connected(existing_peer_id)
                 {
                     continue;
@@ -6722,7 +6983,7 @@ impl P2pEndpoint {
         // Then prefer remaining runtime known peer UDP addresses.
         if selection.addrs.is_empty() {
             for relay_addr in self.runtime_known_peer_udp_addrs() {
-                if Some(relay_addr) == target_addr {
+                if Some(normalize_socket_addr(relay_addr)) == target {
                     continue;
                 }
                 if self.inner.is_relay_addr_refused(relay_addr) {
@@ -6748,6 +7009,30 @@ impl P2pEndpoint {
         selection
     }
 
+    /// Address families this endpoint can currently originate traffic in, as
+    /// `(ipv4, ipv6)`: the family needs a default route and a compatible bind.
+    fn local_reachable_families(&self) -> (bool, bool) {
+        // #305: a loopback-bound endpoint must not probe the host's routes.
+        if let Some(addr) = self
+            .local_addr()
+            .map(normalize_socket_addr)
+            .filter(|addr| addr.ip().is_loopback())
+        {
+            return (addr.is_ipv4(), addr.is_ipv6());
+        }
+        let fingerprint = happy_eyeballs::NetworkFingerprint::current();
+        let (bind_v4, bind_v6) = match self.local_addr().map(normalize_socket_addr) {
+            None => (true, true),
+            Some(addr) if addr.is_ipv4() => (true, false),
+            Some(addr) if addr.ip().is_unspecified() => (true, true),
+            Some(_) => (false, true),
+        };
+        (
+            bind_v4 && fingerprint.ipv4_source().is_some(),
+            bind_v6 && fingerprint.ipv6_source().is_some(),
+        )
+    }
+
     /// Whether a hinted relay peer is currently in the refusal cache.
     async fn hinted_relays_refused(&self) -> bool {
         self.peer_hint_records
@@ -6765,8 +7050,7 @@ impl P2pEndpoint {
     /// extension and a direct race retained while fallback stages run.
     async fn connect_with_fallback_within(
         &self,
-        target_ipv4: Option<SocketAddr>,
-        target_ipv6: Option<SocketAddr>,
+        candidates: Vec<SocketAddr>,
         strategy_config: Option<StrategyConfig>,
         peer_id: Option<PeerId>,
         caller_deadline: Option<tokio::time::Instant>,
@@ -6774,6 +7058,11 @@ impl P2pEndpoint {
         if self.shutdown.is_cancelled() {
             return Err(EndpointError::ShuttingDown);
         }
+
+        let direct_addresses = prioritize_dial_candidates(candidates);
+        // The punch and relay stages address one target per family.
+        let target_ipv4 = direct_addresses.iter().copied().find(SocketAddr::is_ipv4);
+        let target_ipv6 = direct_addresses.iter().copied().find(SocketAddr::is_ipv6);
 
         // Build strategy config with coordinator and relay from our config.
         // If the caller did not supply a custom strategy, derive stage budgets
@@ -6786,9 +7075,15 @@ impl P2pEndpoint {
         // relay". Auto-filling both silently overrode that intent and, with
         // a bogus coordinator, made `start_hole_punch_session`'s unbounded
         // pre-dial hang the whole connect.
-        if !custom_strategy_supplied && config.coordinator.is_none() {
-            config.coordinator = self.coordinator_candidates().await.into_iter().next();
-        }
+        // A supplied strategy keeps its single coordinator (or none).
+        let coordinators: Vec<SocketAddr> = if custom_strategy_supplied {
+            config.coordinator.into_iter().collect()
+        } else {
+            let mut coordinators = self.coordinator_candidates_for_peer(peer_id).await;
+            coordinators.truncate(MAX_FALLBACK_COORDINATORS);
+            config.coordinator = coordinators.first().copied();
+            coordinators
+        };
         // ADR-019: set when every default relay candidate was skipped because
         // it refused us by policy; the dial then fails with a typed error.
         let mut all_relays_refused = false;
@@ -6799,15 +7094,10 @@ impl P2pEndpoint {
         }
 
         if !custom_strategy_supplied {
-            let mut direct_candidate_addrs = Vec::new();
-            extend_unique_socket_addrs(
-                &mut direct_candidate_addrs,
-                [target_ipv4, target_ipv6].into_iter().flatten(),
-            );
             let (adaptive_config, rtt_hint) = self
                 .adaptive_strategy_config_for_candidates(
                     peer_id,
-                    &direct_candidate_addrs,
+                    &direct_addresses,
                     config.coordinator,
                     &config.relay_addrs,
                 )
@@ -6838,18 +7128,11 @@ impl P2pEndpoint {
         let overall_deadline = tokio::time::Instant::now() + connection_establishment_timeout;
 
         info!(
-            "Starting fallback connection: IPv4={:?}, IPv6={:?} (PeerId: {:?})",
-            target_ipv4, target_ipv6, peer_id
+            "Starting fallback connection: candidates={:?}, coordinators={} (PeerId: {:?})",
+            direct_addresses,
+            coordinators.len(),
+            peer_id
         );
-
-        // Collect direct addresses for Happy Eyeballs racing (RFC 8305)
-        let mut direct_addresses: Vec<SocketAddr> = Vec::new();
-        if let Some(v6) = target_ipv6 {
-            direct_addresses.push(v6);
-        }
-        if let Some(v4) = target_ipv4 {
-            direct_addresses.push(v4);
-        }
 
         loop {
             #[cfg(test)]
@@ -6951,6 +7234,7 @@ impl P2pEndpoint {
                     };
 
                     let addrs = direct_addresses.clone();
+                    let expected_peer = peer_id.filter(|id| !is_synthetic_peer_id(id));
                     let direct_race = async {
                         happy_eyeballs::race_connect(&addrs, &he_config, |addr| {
                             let ep = quic_endpoint.clone();
@@ -6976,7 +7260,23 @@ impl P2pEndpoint {
                                     result
                                 };
                                 match timeout(handshake_timeout, connecting).await {
-                                    Ok(Ok(conn)) => Ok(conn),
+                                    Ok(Ok(conn)) => {
+                                        // A candidate answered by another peer
+                                        // must lose the race, not win the dial.
+                                        if let Some(expected) = expected_peer {
+                                            let actual =
+                                                NatTraversalEndpoint::derive_peer_id_from_connection(
+                                                    &conn,
+                                                );
+                                            if actual != Some(expected) {
+                                                conn.close(0u32.into(), b"peer_id_mismatch");
+                                                return Err(format!(
+                                                    "peer id mismatch at {addr}: expected {expected:?}, got {actual:?}"
+                                                ));
+                                            }
+                                        }
+                                        Ok(conn)
+                                    }
                                     Ok(Err(e)) => Err(format!("handshake error: {e}")),
                                     Err(_) => Err(format!(
                                         "handshake timeout after {:?}",
@@ -7086,6 +7386,7 @@ impl P2pEndpoint {
                                     target_ipv4,
                                     target_ipv6,
                                     peer_id,
+                                    &coordinators,
                                     overall_deadline,
                                 );
                                 return self
@@ -7119,6 +7420,7 @@ impl P2pEndpoint {
                             target_ipv4,
                             target_ipv6,
                             peer_id,
+                            &coordinators,
                             overall_deadline,
                         )
                         .await;
@@ -7230,6 +7532,7 @@ impl P2pEndpoint {
         target_ipv4: Option<SocketAddr>,
         target_ipv6: Option<SocketAddr>,
         peer_id: Option<PeerId>,
+        coordinators: &[SocketAddr],
         overall_deadline: tokio::time::Instant,
     ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
         loop {
@@ -7312,10 +7615,27 @@ impl P2pEndpoint {
                         }
                     }
 
-                    match self
-                        .start_hole_punch_session(coordinator, target_peer_id)
-                        .await
+                    // The coordinator pre-dial is bounded by the stage too, so
+                    // an unreachable coordinator fails over instead of hanging.
+                    let started = match tokio::time::timeout_at(
+                        stage_deadline,
+                        self.start_hole_punch_session(coordinator, target_peer_id),
+                    )
+                    .await
                     {
+                        Ok(started) => started,
+                        Err(_) => Err(EndpointError::Timeout),
+                    };
+                    // Failover never eats into the relay reserve.
+                    let failover_deadline = overall_deadline
+                        .checked_sub(relay_reserve)
+                        .unwrap_or(overall_deadline);
+                    let failover_to = || {
+                        (tokio::time::Instant::now() < failover_deadline)
+                            .then(|| next_coordinator(coordinators, coordinator))
+                            .flatten()
+                    };
+                    match started {
                         Ok(()) => match self
                             .await_hole_punch_outcome(target, target_peer_id, stage_deadline)
                             .await
@@ -7325,44 +7645,76 @@ impl P2pEndpoint {
                                 return Ok((conn, ConnectionMethod::HolePunched { coordinator }));
                             }
                             Err(error) => {
-                                let retryable = strategy.should_retry_holepunch()
-                                    && error
-                                        .retry_reason()
-                                        .is_some_and(Self::should_retry_hole_punch_reason);
-                                let error_text = error.to_string();
-
-                                strategy.record_holepunch_error(round, error_text.clone());
-                                if retryable {
-                                    debug!(
-                                        "Hole-punch round {} failed with retryable reason, retrying",
-                                        round
+                                let failover = is_coordinator_failover_error(&error)
+                                    .then(failover_to)
+                                    .flatten();
+                                if let Some(next) = failover {
+                                    if coordinator_failure_indicts_health(&error) {
+                                        self.coordinator_health.record_failure(coordinator);
+                                    }
+                                    self.inner.reset_nat_traversal_session(target_peer_id);
+                                    strategy.record_holepunch_error(round, error.to_string());
+                                    info!(
+                                        "Hole-punch coordinator {} failed ({}); failing over to {}",
+                                        coordinator, error, next
                                     );
-                                    strategy.increment_round();
+                                    strategy.set_coordinator(next);
                                 } else {
-                                    debug!("Hole-punch failed after {} rounds", round);
-                                    strategy.transition_to_relay(error_text);
+                                    let retryable = strategy.should_retry_holepunch()
+                                        && error
+                                            .retry_reason()
+                                            .is_some_and(Self::should_retry_hole_punch_reason);
+                                    let error_text = error.to_string();
+
+                                    strategy.record_holepunch_error(round, error_text.clone());
+                                    if retryable {
+                                        debug!(
+                                            "Hole-punch round {} failed with retryable reason, retrying",
+                                            round
+                                        );
+                                        strategy.increment_round();
+                                    } else {
+                                        debug!("Hole-punch failed after {} rounds", round);
+                                        strategy.transition_to_relay(error_text);
+                                    }
                                 }
                             }
                         },
                         Err(e) => {
-                            let retryable = strategy.should_retry_holepunch()
-                                && match &e {
-                                    EndpointError::NatTraversal(error) => {
-                                        TraversalFailureReason::from_public_operation_error(error)
+                            let failover = (!matches!(e, EndpointError::ShuttingDown))
+                                .then(failover_to)
+                                .flatten();
+                            if let Some(next) = failover {
+                                self.coordinator_health.record_failure(coordinator);
+                                self.inner.reset_nat_traversal_session(target_peer_id);
+                                strategy.record_holepunch_error(round, e.to_string());
+                                info!(
+                                    "Hole-punch coordinator {} could not start a session ({}); failing over to {}",
+                                    coordinator, e, next
+                                );
+                                strategy.set_coordinator(next);
+                            } else {
+                                let retryable = strategy.should_retry_holepunch()
+                                    && match &e {
+                                        EndpointError::NatTraversal(error) => {
+                                            TraversalFailureReason::from_public_operation_error(
+                                                error,
+                                            )
                                             .as_ref()
                                             .is_some_and(Self::should_retry_hole_punch_reason)
-                                    }
-                                    _ => false,
-                                };
-                            let error_text = e.to_string();
+                                        }
+                                        _ => false,
+                                    };
+                                let error_text = e.to_string();
 
-                            strategy.record_holepunch_error(round, error_text.clone());
-                            if retryable {
-                                debug!("Hole-punch round {} failed to start, retrying", round);
-                                strategy.increment_round();
-                            } else {
-                                debug!("Hole-punch failed to start after {} rounds", round);
-                                strategy.transition_to_relay(error_text);
+                                strategy.record_holepunch_error(round, error_text.clone());
+                                if retryable {
+                                    debug!("Hole-punch round {} failed to start, retrying", round);
+                                    strategy.increment_round();
+                                } else {
+                                    debug!("Hole-punch failed to start after {} rounds", round);
+                                    strategy.transition_to_relay(error_text);
+                                }
                             }
                         }
                     }
@@ -12556,20 +12908,17 @@ impl P2pEndpoint {
                     endpoint.inner.reset_relay_state();
                 }
 
-                if !endpoint.inner.is_symmetric_nat() {
+                let families = endpoint.inner.symmetric_nat_families();
+                if !families.any() {
                     continue;
                 }
 
-                // ADR-019: never re-ask a relay that refused us by policy on
-                // each reset; skip it until its refusal-cache entry expires.
-                let known = endpoint.runtime_known_peer_udp_addrs();
-                let known_count = known.len();
-                let relay_candidates: Vec<SocketAddr> = known
-                    .into_iter()
-                    .filter(|addr| !endpoint.inner.is_relay_addr_refused(*addr))
-                    .collect();
+                // ADR-019: `default_relay_addrs` already skips relays that
+                // refused us by policy until their refusal-cache entry expires.
+                let selection = endpoint.default_relay_addrs(None).await;
+                let relay_candidates = selection.addrs;
                 if relay_candidates.is_empty() {
-                    if known_count > 0 {
+                    if selection.refused_any {
                         debug!(
                             "Symmetric NAT detected but {}",
                             NatTraversalError::AllRelaysRefused
@@ -12584,6 +12933,8 @@ impl P2pEndpoint {
 
                 info!(
                     candidate_count = relay_candidates.len(),
+                    ipv4_symmetric = families.ipv4,
+                    ipv6_symmetric = families.ipv6,
                     "Symmetric NAT detected — attempting proactive relay immediately"
                 );
 

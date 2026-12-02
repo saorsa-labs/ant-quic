@@ -31,10 +31,76 @@ const SIOCGIFFLAGS: libc::c_ulong = 0xc0206911;
 const SIOCGIFMTU: libc::c_ulong = 0xc0206933;
 // Used in FFI bindings
 const SIOCGIFADDR: libc::c_ulong = 0xc0206921;
+// _IOWR('i', 73, struct in6_ifreq) from <netinet6/in6_var.h>
+const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc1206949;
 
 use tracing::{debug, error, info, warn};
 
-use crate::candidate_discovery::{NetworkInterface, NetworkInterfaceDiscovery};
+use crate::candidate_discovery::{
+    NetworkInterface, NetworkInterfaceDiscovery, ipv6_flags_from_macos_in6_flags,
+    prioritize_ipv6_candidates,
+};
+
+/// `struct in6_ifreq` from `<netinet6/in6_var.h>`. Only the union members we
+/// use are spelled out; `_size` pads it to the SDK size (largest member is
+/// `struct in6_ifstat`, 8-byte aligned).
+#[repr(C)]
+struct In6Ifreq {
+    ifr_name: [libc::c_char; libc::IFNAMSIZ],
+    ifr_ifru: In6IfreqUnion,
+}
+
+#[repr(C)]
+union In6IfreqUnion {
+    ifru_addr: libc::sockaddr_in6,
+    ifru_flags6: libc::c_int,
+    _size: [u64; 34],
+}
+
+const _: () = assert!(std::mem::size_of::<In6Ifreq>() == 288);
+
+/// AF_INET6 datagram socket used for per-address `SIOCGIFAFLAG_IN6` queries.
+struct In6FlagSocket(libc::c_int);
+
+impl In6FlagSocket {
+    fn open() -> Option<Self> {
+        // SAFETY: socket(2) takes no pointers; a negative return is handled below.
+        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+        (fd >= 0).then_some(Self(fd))
+    }
+
+    /// Returns the `IN6_IFF_*` flags for `addr` on `interface_name`, or `None`
+    /// if the kernel rejects the query.
+    fn address_flags(&self, interface_name: &str, addr: &libc::sockaddr_in6) -> Option<i32> {
+        // SAFETY: In6Ifreq is plain old data; all-zero bytes are a valid value.
+        let mut req: In6Ifreq = unsafe { std::mem::zeroed() };
+        let name = interface_name.as_bytes();
+        let len = name.len().min(libc::IFNAMSIZ - 1);
+        for (dst, src) in req.ifr_name.iter_mut().zip(&name[..len]) {
+            *dst = *src as libc::c_char;
+        }
+        req.ifr_ifru.ifru_addr = *addr;
+
+        // SAFETY: `req` is a live, correctly sized in6_ifreq (size asserted
+        // above) and SIOCGIFAFLAG_IN6 only reads/writes within it.
+        let rc = unsafe { libc::ioctl(self.0, SIOCGIFAFLAG_IN6, &mut req as *mut In6Ifreq) };
+        if rc < 0 {
+            return None;
+        }
+        // SAFETY: on success the kernel stores ifru_flags6, an int at offset 0
+        // of the union, which every bit pattern makes valid.
+        Some(unsafe { req.ifr_ifru.ifru_flags6 })
+    }
+}
+
+impl Drop for In6FlagSocket {
+    fn drop(&mut self) {
+        // SAFETY: we own this descriptor and close it exactly once.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
 
 /// macOS-specific network interface discovery using System Configuration Framework
 pub struct MacOSInterfaceDiscovery {
@@ -901,6 +967,7 @@ impl MacOSInterfaceDiscovery {
     /// Get IPv6 addresses for an interface
     fn get_ipv6_addresses(&self, interface_name: &str) -> Result<Vec<Ipv6Addr>, MacOSNetworkError> {
         let mut addresses = Vec::new();
+        let flag_socket = In6FlagSocket::open();
 
         // Use getifaddrs to enumerate all interface addresses
         let mut ifaddrs_ptr: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -935,7 +1002,12 @@ impl MacOSInterfaceDiscovery {
 
                     let ipv6_addr = Ipv6Addr::from(ipv6_bytes);
                     if !ipv6_addr.is_unspecified() {
-                        addresses.push(ipv6_addr);
+                        let flags = flag_socket
+                            .as_ref()
+                            .and_then(|s| s.address_flags(interface_name, sockaddr_in6))
+                            .map(ipv6_flags_from_macos_in6_flags)
+                            .unwrap_or_default();
+                        addresses.push((ipv6_addr, flags));
                     }
                 }
             }
@@ -946,7 +1018,7 @@ impl MacOSInterfaceDiscovery {
         unsafe {
             libc::freeifaddrs(ifaddrs_ptr);
         }
-        Ok(addresses)
+        Ok(prioritize_ipv6_candidates(addresses))
     }
 
     /// Get interface display name
@@ -1494,5 +1566,24 @@ mod tests {
         // Should exclude if MTU too small
         discovery.interface_config.min_mtu = 2000;
         assert!(!discovery.should_include_interface(&interface));
+    }
+
+    #[test]
+    fn in6_flag_query_succeeds_for_loopback() {
+        let socket = In6FlagSocket::open().expect("AF_INET6 socket");
+        // SAFETY: all-zero sockaddr_in6 is valid; fields are set below.
+        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        addr.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        addr.sin6_addr.s6_addr = Ipv6Addr::LOCALHOST.octets();
+
+        let flags = socket
+            .address_flags("lo0", &addr)
+            .expect("SIOCGIFAFLAG_IN6 on lo0 ::1");
+        let mapped = ipv6_flags_from_macos_in6_flags(flags);
+        assert!(!mapped.deprecated && !mapped.tentative && !mapped.temporary);
+
+        addr.sin6_addr.s6_addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99).octets();
+        assert!(socket.address_flags("lo0", &addr).is_none());
     }
 }

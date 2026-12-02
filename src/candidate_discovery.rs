@@ -150,6 +150,116 @@ impl Ipv6AddressType {
     }
 }
 
+/// Per-address IPv6 state reported by the OS, normalised across platforms.
+#[cfg(any(
+    test,
+    all(
+        feature = "network-discovery",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )
+))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Ipv6AddrFlags {
+    /// Preferred lifetime has expired; the address must not be used for new flows.
+    pub(crate) deprecated: bool,
+    /// Not usable as a unicast candidate: duplicate address detection has not
+    /// succeeded (in progress, failed or detached), or the address is anycast.
+    pub(crate) tentative: bool,
+    /// RFC 8981 temporary (privacy) address.
+    pub(crate) temporary: bool,
+}
+
+/// Map Linux `ifa_flags` (or the 32-bit `IFA_FLAGS` attribute) to [`Ipv6AddrFlags`].
+#[cfg(any(test, all(target_os = "linux", feature = "network-discovery")))]
+pub(crate) fn ipv6_flags_from_linux_ifa_flags(flags: u32) -> Ipv6AddrFlags {
+    const IFA_F_TEMPORARY: u32 = 0x01;
+    const IFA_F_DADFAILED: u32 = 0x08;
+    const IFA_F_DEPRECATED: u32 = 0x20;
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    Ipv6AddrFlags {
+        deprecated: flags & IFA_F_DEPRECATED != 0,
+        tentative: flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED) != 0,
+        temporary: flags & IFA_F_TEMPORARY != 0,
+    }
+}
+
+/// Map macOS `IN6_IFF_*` flags (from `SIOCGIFAFLAG_IN6`) to [`Ipv6AddrFlags`].
+#[cfg(any(test, all(target_os = "macos", feature = "network-discovery")))]
+pub(crate) fn ipv6_flags_from_macos_in6_flags(flags: i32) -> Ipv6AddrFlags {
+    const IN6_IFF_ANYCAST: i32 = 0x0001;
+    const IN6_IFF_TENTATIVE: i32 = 0x0002;
+    const IN6_IFF_DUPLICATED: i32 = 0x0004;
+    const IN6_IFF_DETACHED: i32 = 0x0008;
+    const IN6_IFF_DEPRECATED: i32 = 0x0010;
+    const IN6_IFF_TEMPORARY: i32 = 0x0080;
+    Ipv6AddrFlags {
+        deprecated: flags & IN6_IFF_DEPRECATED != 0,
+        tentative: flags
+            & (IN6_IFF_ANYCAST | IN6_IFF_TENTATIVE | IN6_IFF_DUPLICATED | IN6_IFF_DETACHED)
+            != 0,
+        temporary: flags & IN6_IFF_TEMPORARY != 0,
+    }
+}
+
+/// Map a Windows `IP_ADAPTER_UNICAST_ADDRESS_LH` entry's raw `NL_DAD_STATE`,
+/// `PreferredLifetime` and `NL_SUFFIX_ORIGIN` to [`Ipv6AddrFlags`].
+#[cfg(any(test, all(target_os = "windows", feature = "network-discovery")))]
+pub(crate) fn ipv6_flags_from_windows(
+    dad_state: i32,
+    preferred_lifetime: u32,
+    suffix_origin: i32,
+) -> Ipv6AddrFlags {
+    const IP_DAD_STATE_DEPRECATED: i32 = 3;
+    const IP_DAD_STATE_PREFERRED: i32 = 4;
+    const IP_SUFFIX_ORIGIN_RANDOM: i32 = 5;
+    Ipv6AddrFlags {
+        deprecated: dad_state == IP_DAD_STATE_DEPRECATED || preferred_lifetime == 0,
+        tentative: dad_state != IP_DAD_STATE_PREFERRED && dad_state != IP_DAD_STATE_DEPRECATED,
+        temporary: suffix_origin == IP_SUFFIX_ORIGIN_RANDOM,
+    }
+}
+
+/// Filter and order a host's IPv6 addresses for candidate advertisement.
+///
+/// Deprecated and tentative addresses are dropped. The rest are ordered by
+/// scope (global unicast, unique local, link-local, other), with stable
+/// global addresses ahead of temporary ones. Temporary global addresses are
+/// kept even when a stable address shares their /64: RFC 6724 rule 7 makes
+/// them the source of outbound flows, so they hold the CPE pinholes a punch
+/// needs. Duplicates are removed, keeping the first occurrence.
+#[cfg(any(
+    test,
+    all(
+        feature = "network-discovery",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )
+))]
+pub(crate) fn prioritize_ipv6_candidates(
+    addrs: Vec<(std::net::Ipv6Addr, Ipv6AddrFlags)>,
+) -> Vec<std::net::Ipv6Addr> {
+    let mut usable: Vec<(std::net::Ipv6Addr, (u8, bool))> = addrs
+        .into_iter()
+        .filter(|(_, flags)| !flags.deprecated && !flags.tentative)
+        .map(|(addr, flags)| {
+            let tier = match Ipv6AddressType::classify(&addr) {
+                Ipv6AddressType::GlobalUnicast => 0,
+                Ipv6AddressType::UniqueLocal => 1,
+                Ipv6AddressType::LinkLocal => 2,
+                Ipv6AddressType::Other => 3,
+            };
+            (addr, (tier, tier == 0 && flags.temporary))
+        })
+        .collect();
+    usable.sort_by_key(|(_, rank)| *rank);
+
+    let mut seen = std::collections::HashSet::new();
+    usable
+        .into_iter()
+        .map(|(addr, _)| addr)
+        .filter(|addr| seen.insert(*addr))
+        .collect()
+}
+
 /// Internal candidate type used during discovery
 #[derive(Debug, Clone)]
 pub(crate) struct DiscoveryCandidate {
@@ -848,6 +958,11 @@ impl CandidateDiscoveryManager {
         self.active_sessions.insert(peer_id, session);
 
         Ok(())
+    }
+
+    /// Drop any discovery session for `peer_id`, whatever its phase.
+    pub(crate) fn cancel_discovery(&mut self, peer_id: PeerId) -> bool {
+        self.active_sessions.remove(&peer_id).is_some()
     }
 
     /// Poll for discovery progress and state updates across all active sessions
@@ -2926,5 +3041,237 @@ mod tests {
             .expect("global deadline");
 
         assert_eq!(global_deadline, first_deadline);
+    }
+
+    mod ipv6_prioritization {
+        use super::super::{
+            Ipv6AddrFlags, ipv6_flags_from_linux_ifa_flags, ipv6_flags_from_macos_in6_flags,
+            ipv6_flags_from_windows, prioritize_ipv6_candidates,
+        };
+        use std::net::Ipv6Addr;
+
+        fn ip(s: &str) -> Ipv6Addr {
+            s.parse().expect("valid IPv6 literal")
+        }
+
+        const STABLE: Ipv6AddrFlags = Ipv6AddrFlags {
+            deprecated: false,
+            tentative: false,
+            temporary: false,
+        };
+        const TEMPORARY: Ipv6AddrFlags = Ipv6AddrFlags {
+            deprecated: false,
+            tentative: false,
+            temporary: true,
+        };
+        const DEPRECATED: Ipv6AddrFlags = Ipv6AddrFlags {
+            deprecated: true,
+            tentative: false,
+            temporary: false,
+        };
+        const TENTATIVE: Ipv6AddrFlags = Ipv6AddrFlags {
+            deprecated: false,
+            tentative: true,
+            temporary: false,
+        };
+
+        #[test]
+        fn empty_input_yields_empty_output() {
+            assert!(prioritize_ipv6_candidates(Vec::new()).is_empty());
+        }
+
+        #[test]
+        fn deprecated_addresses_are_dropped() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:1::1"), DEPRECATED),
+                (ip("2001:db8:2::1"), STABLE),
+                (ip("fe80::1"), DEPRECATED),
+            ]);
+            assert_eq!(out, vec![ip("2001:db8:2::1")]);
+        }
+
+        #[test]
+        fn deprecated_temporary_address_is_dropped() {
+            let flags = Ipv6AddrFlags {
+                deprecated: true,
+                tentative: false,
+                temporary: true,
+            };
+            let out = prioritize_ipv6_candidates(vec![(ip("2001:db8:1::abcd"), flags)]);
+            assert!(out.is_empty());
+        }
+
+        #[test]
+        fn tentative_addresses_are_dropped() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:1::1"), TENTATIVE),
+                (ip("fd00::1"), TENTATIVE),
+                (ip("2001:db8:2::1"), STABLE),
+            ]);
+            assert_eq!(out, vec![ip("2001:db8:2::1")]);
+        }
+
+        #[test]
+        fn stable_global_ordered_before_temporary() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:1::abcd"), TEMPORARY),
+                (ip("2001:db8:2::1"), STABLE),
+                (ip("2001:db8:3::1"), STABLE),
+            ]);
+            assert_eq!(
+                out,
+                vec![
+                    ip("2001:db8:2::1"),
+                    ip("2001:db8:3::1"),
+                    ip("2001:db8:1::abcd")
+                ]
+            );
+        }
+
+        #[test]
+        fn temporary_kept_after_stable_sharing_its_64() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:1:2:aaaa::1"), TEMPORARY),
+                (ip("2001:db8:1:2::1"), STABLE),
+            ]);
+            assert_eq!(out, vec![ip("2001:db8:1:2::1"), ip("2001:db8:1:2:aaaa::1")]);
+        }
+
+        #[test]
+        fn temporary_kept_when_its_64_has_no_stable() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:1:3::abcd"), TEMPORARY),
+                (ip("2001:db8:1:2::1"), STABLE),
+            ]);
+            assert_eq!(out, vec![ip("2001:db8:1:2::1"), ip("2001:db8:1:3::abcd")]);
+        }
+
+        #[test]
+        fn temporary_not_suppressed_by_deprecated_stable_on_same_64() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:1:2::1"), DEPRECATED),
+                (ip("2001:db8:1:2::abcd"), TEMPORARY),
+            ]);
+            assert_eq!(out, vec![ip("2001:db8:1:2::abcd")]);
+        }
+
+        #[test]
+        fn addresses_ordered_by_scope_then_stability() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("fe80::1"), STABLE),
+                (ip("2001:db8:1::abcd"), TEMPORARY),
+                (ip("fd12:3456::1"), STABLE),
+                (ip("::1"), STABLE),
+                (ip("2001:db8:2::1"), STABLE),
+                (ip("fe80::2"), STABLE),
+            ]);
+            assert_eq!(
+                out,
+                vec![
+                    ip("2001:db8:2::1"),
+                    ip("2001:db8:1::abcd"),
+                    ip("fd12:3456::1"),
+                    ip("fe80::1"),
+                    ip("fe80::2"),
+                    ip("::1"),
+                ]
+            );
+        }
+
+        /// Windows marks every privacy global `IpSuffixOriginRandom`; with no
+        /// stable global at all, those still outrank ULA and link-local.
+        #[test]
+        fn windows_temporary_globals_rank_before_ula_and_link_local() {
+            let random = ipv6_flags_from_windows(4, 3600, 5);
+            assert!(random.temporary);
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("fe80::1"), ipv6_flags_from_windows(4, u32::MAX, 4)),
+                (ip("fd00::1"), ipv6_flags_from_windows(4, u32::MAX, 3)),
+                (ip("2001:db8:1::abcd"), random),
+                (ip("2001:db8:2::abcd"), random),
+            ]);
+            assert_eq!(
+                out,
+                vec![
+                    ip("2001:db8:1::abcd"),
+                    ip("2001:db8:2::abcd"),
+                    ip("fd00::1"),
+                    ip("fe80::1"),
+                ]
+            );
+        }
+
+        #[test]
+        fn temporary_flag_ignored_for_non_global() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("fd12:3456::abcd"), TEMPORARY),
+                (ip("fd12:3456::1"), STABLE),
+            ]);
+            assert_eq!(out, vec![ip("fd12:3456::abcd"), ip("fd12:3456::1")]);
+        }
+
+        #[test]
+        fn duplicates_removed_keeping_first() {
+            let out = prioritize_ipv6_candidates(vec![
+                (ip("2001:db8:2::1"), STABLE),
+                (ip("fe80::1"), STABLE),
+                (ip("2001:db8:2::1"), STABLE),
+                (ip("2001:db8:5::abcd"), TEMPORARY),
+                (ip("2001:db8:5::abcd"), TEMPORARY),
+                (ip("fe80::1"), STABLE),
+            ]);
+            assert_eq!(
+                out,
+                vec![ip("2001:db8:2::1"), ip("2001:db8:5::abcd"), ip("fe80::1")]
+            );
+        }
+
+        #[test]
+        fn linux_ifa_flags_mapping() {
+            assert_eq!(ipv6_flags_from_linux_ifa_flags(0), Ipv6AddrFlags::default());
+            assert!(ipv6_flags_from_linux_ifa_flags(0x01).temporary);
+            assert!(ipv6_flags_from_linux_ifa_flags(0x20).deprecated);
+            assert!(ipv6_flags_from_linux_ifa_flags(0x40).tentative);
+            assert!(ipv6_flags_from_linux_ifa_flags(0x08).tentative);
+            // IFA_F_PERMANENT | IFA_F_NOPREFIXROUTE carry no filtering meaning.
+            assert_eq!(
+                ipv6_flags_from_linux_ifa_flags(0x80 | 0x200),
+                Ipv6AddrFlags::default()
+            );
+        }
+
+        #[test]
+        fn windows_flags_mapping() {
+            assert_eq!(
+                ipv6_flags_from_windows(4, u32::MAX, 4),
+                Ipv6AddrFlags::default()
+            );
+            assert!(ipv6_flags_from_windows(4, u32::MAX, 5).temporary);
+            assert!(ipv6_flags_from_windows(3, u32::MAX, 4).deprecated);
+            assert!(ipv6_flags_from_windows(4, 0, 4).deprecated);
+            for state in [0, 1, 2] {
+                assert!(ipv6_flags_from_windows(state, u32::MAX, 4).tentative);
+            }
+            assert!(!ipv6_flags_from_windows(3, u32::MAX, 4).tentative);
+        }
+
+        #[test]
+        fn macos_in6_flags_mapping() {
+            assert_eq!(ipv6_flags_from_macos_in6_flags(0), Ipv6AddrFlags::default());
+            assert!(ipv6_flags_from_macos_in6_flags(0x0080).temporary);
+            assert!(ipv6_flags_from_macos_in6_flags(0x0010).deprecated);
+            assert!(ipv6_flags_from_macos_in6_flags(0x0002).tentative);
+            assert!(ipv6_flags_from_macos_in6_flags(0x0004).tentative);
+            assert!(ipv6_flags_from_macos_in6_flags(0x0008).tentative);
+            assert!(
+                ipv6_flags_from_macos_in6_flags(0x0001).tentative,
+                "anycast is not a unicast candidate"
+            );
+            // IN6_IFF_AUTOCONF | IN6_IFF_SECURED mark ordinary SLAAC addresses.
+            assert_eq!(
+                ipv6_flags_from_macos_in6_flags(0x0040 | 0x0400),
+                Ipv6AddrFlags::default()
+            );
+        }
     }
 }

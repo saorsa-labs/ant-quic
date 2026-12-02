@@ -32,6 +32,7 @@
 //! let node = Node::with_config(config).await?;
 //! ```
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -164,6 +165,10 @@ pub struct NodeConfig {
     /// synthesis on IPv6-only networks (ADR-021 Phase 4C).
     /// When `None`, the ant-quic default applies (`false`).
     pub nat64_synthesis: Option<bool>,
+
+    /// Opt-in additional physical UDP bind slots alongside the primary bind
+    /// (ADR-021 §1.5). At most `MAX_PHYSICAL_SLOTS - 1` (3). Default: empty.
+    pub extra_bind_slots: Vec<SocketAddr>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -177,6 +182,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("auto_migrate", &self.auto_migrate)
             .field("standby_relay_failover", &self.standby_relay_failover)
             .field("nat64_synthesis", &self.nat64_synthesis)
+            .field("extra_bind_slots", &self.extra_bind_slots)
             .finish()
     }
 }
@@ -236,6 +242,7 @@ pub struct NodeConfigBuilder {
     auto_migrate: Option<bool>,
     standby_relay_failover: Option<bool>,
     nat64_synthesis: Option<bool>,
+    extra_bind_slots: Vec<SocketAddr>,
 }
 
 impl NodeConfigBuilder {
@@ -496,6 +503,18 @@ impl NodeConfigBuilder {
         self
     }
 
+    /// Add an opt-in additional physical UDP bind slot (ADR-021 §1.5).
+    pub fn extra_bind_slot(mut self, addr: SocketAddr) -> Self {
+        self.extra_bind_slots.push(addr);
+        self
+    }
+
+    /// Add opt-in additional physical UDP bind slots (ADR-021 §1.5).
+    pub fn extra_bind_slots(mut self, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.extra_bind_slots.extend(addrs);
+        self
+    }
+
     /// Build the configuration
     pub fn build(self) -> NodeConfig {
         NodeConfig {
@@ -515,6 +534,7 @@ impl NodeConfigBuilder {
             auto_migrate: self.auto_migrate,
             standby_relay_failover: self.standby_relay_failover,
             nat64_synthesis: self.nat64_synthesis,
+            extra_bind_slots: self.extra_bind_slots,
         }
     }
 }
