@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-03
+
+### Fixed
+
+- **Heap-boxed `P2pEndpoint` dial, setup, and reachability futures.**
+  - Boxes the heavy internal async state machines behind `P2pEndpoint::new`, `connect_orchestrated`, `connect_direct_candidates`, `connect_single_addr_with_nat64`, `connect_dual_stack_with_budget`, `connect_with_fallback_within`, `continue_fallback`, `await_hole_punch_outcome`, `try_relay_connection`, `connect_to_peer`, and `probe_direct_reachability` so downstream async callers no longer embed multi-kilobyte dial state machines across `.await` points and risk stack overflow in debug builds.
+  - Adds a regression unit test (`node::tests::connect_futures_stay_bounded_in_size`) pinning `Node` and `P2pEndpoint` dial/probe/constructor future sizes to `<= 2048` bytes.
+
 ## [0.36.0] - 2026-12-03
 
 ### Added

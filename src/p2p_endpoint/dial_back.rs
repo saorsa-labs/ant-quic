@@ -69,7 +69,7 @@ impl P2pEndpoint {
     /// is recorded as direct inbound reachability, scoped to the narrower of
     /// the probed address and the probe source.
     pub async fn probe_direct_reachability(&self) -> DialBackReport {
-        self.probe_families(Families::BOTH, true).await
+        Box::pin(self.probe_families(Families::BOTH, true)).await
     }
 
     async fn probe_families(&self, families: Families, allow_loopback: bool) -> DialBackReport {

@@ -93,6 +93,16 @@ impl P2pEndpoint {
         addr: SocketAddr,
         hint_peer_id: Option<PeerId>,
     ) -> Result<PeerConnection, EndpointError> {
+        // Heap-box the dual-stack/NAT64 future so callers do not embed its
+        // full state machine in their stack frames.
+        Box::pin(self.connect_single_addr_with_nat64_inner(addr, hint_peer_id)).await
+    }
+
+    async fn connect_single_addr_with_nat64_inner(
+        &self,
+        addr: SocketAddr,
+        hint_peer_id: Option<PeerId>,
+    ) -> Result<PeerConnection, EndpointError> {
         if !self.nat64_single_addr_eligible(addr) {
             return self.connect_direct_addr_with_hint(addr, hint_peer_id).await;
         }

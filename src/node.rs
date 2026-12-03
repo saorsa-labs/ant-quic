@@ -2129,4 +2129,85 @@ mod tests {
         // Cleanup temp directory
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn connect_futures_stay_bounded_in_size() {
+        // Keep public dial/probe futures small so downstream async callers
+        // cannot overflow debug worker/test stacks by embedding full dial
+        // state machines across multiple `.await` points.
+        const MAX_FUTURE_BYTES: usize = 2048;
+
+        fn assert_future_bounded<F: std::future::Future>(name: &str, f: F) {
+            let size = std::mem::size_of_val(&f);
+            assert!(
+                size <= MAX_FUTURE_BYTES,
+                "{name} future is {size} bytes (max {MAX_FUTURE_BYTES})"
+            );
+        }
+
+        fn check_node(node: &Node) {
+            let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+            let peer = PeerId([0u8; 32]);
+            assert_future_bounded(
+                "Node::with_config",
+                Node::with_config(NodeConfig::default()),
+            );
+            assert_future_bounded("Node::connect_addr", node.connect_addr(addr));
+            assert_future_bounded("Node::connect_peer", node.connect_peer(peer));
+            assert_future_bounded(
+                "Node::connect_peer_with_addrs",
+                node.connect_peer_with_addrs(peer, vec![addr]),
+            );
+            assert_future_bounded("Node::connect_known_peers", node.connect_known_peers());
+            assert_future_bounded(
+                "Node::probe_direct_reachability",
+                node.probe_direct_reachability(),
+            );
+        }
+
+        fn check_endpoint(ep: &P2pEndpoint) {
+            let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+            let peer = PeerId([0u8; 32]);
+            assert_future_bounded("P2pEndpoint::new", P2pEndpoint::new(P2pConfig::default()));
+            assert_future_bounded("P2pEndpoint::connect_addr", ep.connect_addr(addr));
+            assert_future_bounded("P2pEndpoint::connect_peer", ep.connect_peer(peer));
+            assert_future_bounded(
+                "P2pEndpoint::connect_peer_with_addrs",
+                ep.connect_peer_with_addrs(peer, vec![addr]),
+            );
+            assert_future_bounded(
+                "P2pEndpoint::connect_with_fallback",
+                ep.connect_with_fallback(Some(addr), None, None, Some(peer)),
+            );
+            assert_future_bounded(
+                "P2pEndpoint::connect_with_fallback_candidates",
+                ep.connect_with_fallback_candidates(vec![addr], None, Some(peer)),
+            );
+            assert_future_bounded(
+                "P2pEndpoint::connect_dual_stack",
+                ep.connect_dual_stack(&[addr], Some(peer)),
+            );
+            assert_future_bounded(
+                "P2pEndpoint::probe_direct_reachability",
+                ep.probe_direct_reachability(),
+            );
+        }
+
+        // Verify at runtime via a real loopback node so the assertions execute.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let config = NodeConfig::builder()
+                .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .mdns_enabled(false)
+                .port_mapping_enabled(false)
+                .build();
+            let node = Node::with_config(config).await.unwrap();
+            check_node(&node);
+            check_endpoint(&node.inner);
+            node.shutdown().await;
+        });
+    }
 }
