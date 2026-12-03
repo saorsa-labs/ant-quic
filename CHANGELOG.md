@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-03
+
+### Fixed
+
+- **Dual-stack IPv4-mapped IPv6 (`::ffff:`) address matching across in-connection migration, path probing, and standby relay paths.**
+  - On dual-stack `[::]` sockets (Linux/macOS), the kernel delivers incoming IPv4 packets with `::ffff:a.b.c.d` source addresses while `probe_direct_candidates` queues canonical IPv4 targets. Previously, raw `SocketAddr`/`IpAddr` comparisons in `Connection` (`client_off_path_probe_admitted`, `Frame::PathResponse`, `Frame::PathChallenge`, `pending_slot_validation`, `standby_relay_path_matches`, `prev_path_matches`, `is_off_path`) and `PathResponses` treated `::ffff:a.b.c.d` as unequal to `a.b.c.d`, causing IPv4 `PATH_RESPONSE` packets on dual-stack hosts to be dropped.
+  - Added `same_socket_addr` / `same_ip` helpers in `shared.rs` (unwrapping `::ffff:`) and applied them across all path-matching sites in `src/connection/mod.rs` and `src/connection/paths.rs`, plus `dual_stack_ipv4_mapped_path_response_migrates_in_place` regression test.
+- **Raised `tokio` minimum version in `Cargo.toml` to `1.53`** to match `AsyncFd::register_with_interest` usage in `src/network_monitor.rs`.
+
 ## [0.37.0] - 2026-12-03
 
 ### Added

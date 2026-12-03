@@ -6,7 +6,7 @@ members = [
 
 [package]
 name = "ant-quic"
-version = "0.37.0"
+version = "0.37.1"
 edition = "2024"
 rust-version = "1.88.0"
 license = "MIT OR Apache-2.0"
@@ -157,7 +157,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tokio = { version = "1.28.1", features = ["full"] }
+tokio = { version = "1.53", features = ["full"] }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time", "json"] }
 quinn-udp = { version = "0.5", features = ["log", "tracing"] }
 pin-project-lite = "0.2"

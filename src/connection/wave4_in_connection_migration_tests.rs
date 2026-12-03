@@ -780,3 +780,91 @@ fn server_can_migrate_back_to_previous_path_after_ordinary_migration() {
         "server must still migrate back to previous path A after ordinary A->B migration"
     );
 }
+
+#[test]
+fn dual_stack_ipv4_mapped_path_response_migrates_in_place() {
+    let start = crate::Instant::now();
+    let (mut client, mut server) = build_pair(start, true, true, true);
+    let now = start + Duration::from_millis(100);
+
+    let mapped_server = match DIRECT_SERVER_ADDR {
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
+        other => other,
+    };
+    let mapped_client = match DIRECT_CLIENT_ADDR {
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
+        other => other,
+    };
+
+    // Client probes canonical IPv4 DIRECT_SERVER_ADDR, while the dual-stack `[::]`
+    // kernel delivers incoming packets from both sides as IPv4-mapped IPv6 (`::ffff:`).
+    assert_eq!(
+        client
+            .conn_mut()
+            .probe_direct_candidates(now, &[(DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY)]),
+        1
+    );
+    for (tx, data) in client.collect_transmits(now) {
+        if tx.local_slot == SocketSlotId::PRIMARY {
+            server.deliver(now, mapped_client, SocketSlotId::PRIMARY, data);
+        }
+    }
+    for (tx, data) in server.collect_transmits(now) {
+        if tx.local_slot == SocketSlotId::PRIMARY {
+            client.deliver(now, mapped_server, SocketSlotId::PRIMARY, data);
+        }
+    }
+
+    assert!(
+        crate::shared::same_socket_addr(client.conn().remote_address(), DIRECT_SERVER_ADDR),
+        "client must promote to direct path when PATH_RESPONSE arrives as ::ffff: (got {})",
+        client.conn().remote_address()
+    );
+    assert_eq!(client.conn().local_slot(), SocketSlotId::PRIMARY);
+    assert_eq!(client.migrations.len(), 1);
+    assert!(!client.migrations[0].via_relay);
+    assert!(!client.migrations[0].rolled_back);
+
+    // Client sends 1-RTT stream data on the migrated direct path; server validates
+    // the new physical slot via PATH_CHALLENGE/PATH_RESPONSE across ::ffff: and promotes.
+    let s = client.conn_mut().streams().open(crate::Dir::Uni).unwrap();
+    client
+        .conn_mut()
+        .send_stream(s)
+        .write(b"dual-stack-direct-migrated")
+        .unwrap();
+    for (tx, data) in client.collect_transmits(now) {
+        assert_eq!(tx.local_slot, SocketSlotId::PRIMARY);
+        server.deliver(now, mapped_client, SocketSlotId::PRIMARY, data);
+    }
+    for (tx, data) in server.collect_transmits(now) {
+        if tx.local_slot == SocketSlotId::PRIMARY {
+            client.deliver(now, mapped_server, SocketSlotId::PRIMARY, data);
+        }
+    }
+    for (tx, data) in client.collect_transmits(now) {
+        if tx.local_slot == SocketSlotId::PRIMARY {
+            server.deliver(now, mapped_client, SocketSlotId::PRIMARY, data);
+        }
+    }
+    assert!(crate::shared::same_socket_addr(
+        server.conn().remote_address(),
+        DIRECT_CLIENT_ADDR
+    ));
+    assert_eq!(server.conn().local_slot(), SocketSlotId::PRIMARY);
+
+    let srv_s = server
+        .conn_mut()
+        .streams()
+        .accept(crate::Dir::Uni)
+        .expect("server receives stream on migrated dual-stack direct path");
+    let mut got = Vec::new();
+    {
+        let mut rs = server.conn_mut().recv_stream(srv_s);
+        let mut chunks = rs.read(true).unwrap();
+        while let Ok(Some(c)) = chunks.next(usize::MAX) {
+            got.extend_from_slice(&c.bytes);
+        }
+    }
+    assert_eq!(got.as_slice(), b"dual-stack-direct-migrated");
+}

@@ -42,7 +42,7 @@ use crate::{
     range_set::ArrayRangeSet,
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
-        EndpointEvent, EndpointEventInner,
+        EndpointEvent, EndpointEventInner, same_ip, same_socket_addr,
     },
     socket_slot::is_synthetic_virtual_addr,
     token::ResetToken,
@@ -1419,11 +1419,9 @@ impl Connection {
                         buf,
                     );
                     self.stats.udp_tx.on_sent(1, buf.len());
-                    if let Some(probe) = self
-                        .probing_paths
-                        .iter_mut()
-                        .find(|p| p.remote == remote && p.local_slot == response_slot)
-                    {
+                    if let Some(probe) = self.probing_paths.iter_mut().find(|p| {
+                        same_socket_addr(p.remote, remote) && p.local_slot == response_slot
+                    }) {
                         probe.total_sent = probe.total_sent.saturating_add(buf.len() as u64);
                     }
 
@@ -1998,7 +1996,7 @@ impl Connection {
         self.stats.udp_tx.on_sent(1, buf.len());
 
         if let Some(ref mut pending) = self.pending_slot_validation {
-            if pending.remote == destination && pending.local_slot == local_slot {
+            if same_socket_addr(pending.remote, destination) && pending.local_slot == local_slot {
                 pending.total_sent = pending.total_sent.saturating_add(buf.len() as u64);
             }
         }
@@ -2018,10 +2016,9 @@ impl Connection {
 
     fn prev_path_matches(&self, remote: SocketAddr, local_slot: SocketSlotId) -> bool {
         self.in_connection_migration.is_some()
-            && self
-                .prev_path
-                .as_ref()
-                .is_some_and(|(_, prev)| prev.remote == remote && prev.local_slot == local_slot)
+            && self.prev_path.as_ref().is_some_and(|(_, prev)| {
+                same_socket_addr(prev.remote, remote) && prev.local_slot == local_slot
+            })
     }
 
     fn standby_relay_path_matches(
@@ -2031,7 +2028,9 @@ impl Connection {
         local_slot: SocketSlotId,
     ) -> bool {
         self.standby_relay_path.as_ref().is_some_and(|s| {
-            now < s.expires_at && s.path.remote == remote && s.path.local_slot == local_slot
+            now < s.expires_at
+                && same_socket_addr(s.path.remote, remote)
+                && s.path.local_slot == local_slot
         })
     }
 
@@ -2101,7 +2100,7 @@ impl Connection {
         if self
             .standby_relay_path
             .as_ref()
-            .is_some_and(|s| s.path.remote == remote)
+            .is_some_and(|s| same_socket_addr(s.path.remote, remote))
         {
             self.evict_standby_relay_path(true);
             return true;
@@ -2298,7 +2297,7 @@ impl Connection {
                     } else if self.probing_paths.iter().any(|p| {
                         p.challenge == token
                             && now < p.expires_at
-                            && remote.ip() == p.remote.ip()
+                            && same_ip(remote.ip(), p.remote.ip())
                             && local_slot == p.local_slot
                     }) {
                         has_matching_response = true;
@@ -2310,10 +2309,9 @@ impl Connection {
         if matches_standby {
             return has_challenge || has_matching_response;
         }
-        let known_probe_addr = self
-            .probing_paths
-            .iter()
-            .any(|p| p.remote == remote && p.local_slot == local_slot && now < p.expires_at);
+        let known_probe_addr = self.probing_paths.iter().any(|p| {
+            same_socket_addr(p.remote, remote) && p.local_slot == local_slot && now < p.expires_at
+        });
         has_challenge || has_matching_response || known_probe_addr
     }
 
@@ -2382,13 +2380,13 @@ impl Connection {
             if local_slot.is_virtual() || is_synthetic_virtual_addr(remote) {
                 continue;
             }
-            if remote == self.path.remote && local_slot == self.path.local_slot {
+            if same_socket_addr(remote, self.path.remote) && local_slot == self.path.local_slot {
                 continue;
             }
             if self
                 .probing_paths
                 .iter()
-                .any(|p| p.remote == remote && p.local_slot == local_slot)
+                .any(|p| same_socket_addr(p.remote, remote) && p.local_slot == local_slot)
             {
                 continue;
             }
@@ -2475,7 +2473,7 @@ impl Connection {
         if let Some(existing) = self
             .probing_paths
             .iter_mut()
-            .find(|p| p.remote == remote && p.local_slot == local_slot)
+            .find(|p| same_socket_addr(p.remote, remote) && p.local_slot == local_slot)
         {
             existing.total_recvd = existing.total_recvd.saturating_add(datagram_len as u64);
             return existing.total_recvd.saturating_mul(3) >= u64::from(MIN_INITIAL_SIZE);
@@ -2654,7 +2652,7 @@ impl Connection {
     ) {
         if local_slot.is_virtual()
             || is_synthetic_virtual_addr(remote)
-            || (remote == self.path.remote && local_slot == self.path.local_slot)
+            || (same_socket_addr(remote, self.path.remote) && local_slot == self.path.local_slot)
         {
             return;
         }
@@ -2788,7 +2786,8 @@ impl Connection {
                 // pre-decryption — EXCEPT when ADR-021 `InConnectionMigrationV1 (0x50C6)`
                 // defers client off-path admission to post-AEAD probing checks, or when the
                 // packet belongs to a still-draining `self.prev_path` during grace.
-                let is_off_path = remote != self.path.remote || local_slot != self.path.local_slot;
+                let is_off_path = !same_socket_addr(remote, self.path.remote)
+                    || local_slot != self.path.local_slot;
                 let matches_prev_path = self.prev_path_matches(remote, local_slot);
                 let matches_standby_path = self.standby_relay_path_matches(now, remote, local_slot);
                 let allow_deferred_client_probe = self.side.is_client()
@@ -2829,7 +2828,8 @@ impl Connection {
                 // active `(remote, local_slot)` path (possibly after same-slot
                 // remote migration inside `handle_decode`). Slot-mismatch candidates
                 // have their own anti-amplification accounting on `PendingSlotValidation`.
-                if remote == self.path.remote && local_slot == self.path.local_slot {
+                if same_socket_addr(remote, self.path.remote) && local_slot == self.path.local_slot
+                {
                     self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
                 }
 
@@ -4323,7 +4323,7 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
     ) {
-        if remote == self.path.remote && local_slot == self.path.local_slot {
+        if same_socket_addr(remote, self.path.remote) && local_slot == self.path.local_slot {
             self.path.total_recvd = self.path.total_recvd.saturating_add(data.len() as u64);
         }
         let mut remaining = Some(data);
@@ -4412,7 +4412,7 @@ impl Connection {
         }
 
         if self.is_handshaking()
-            && (remote != self.path.remote || local_slot != self.path.local_slot)
+            && (!same_socket_addr(remote, self.path.remote) || local_slot != self.path.local_slot)
         {
             debug!("discarding packet with unexpected remote/slot during handshake");
             return;
@@ -4463,7 +4463,8 @@ impl Connection {
                 // authentication and BEFORE `dedup.insert` / `on_packet_authenticated`
                 // so a diverted non-probing packet leaves dedup, ACKs, spin, and timers
                 // completely untouched and the real on-path copy is never lost.
-                let is_off_path = remote != self.path.remote || local_slot != self.path.local_slot;
+                let is_off_path = !same_socket_addr(remote, self.path.remote)
+                    || local_slot != self.path.local_slot;
                 let matches_prev_path = self.prev_path_matches(remote, local_slot);
                 if is_off_path && self.side.is_client() && !matches_prev_path {
                     if !matches!(self.state, State::Established)
@@ -4570,7 +4571,8 @@ impl Connection {
 
         // Transmit CONNECTION_CLOSE if necessary
         if let State::Closed(_) = self.state {
-            self.close = remote == self.path.remote && local_slot == self.path.local_slot;
+            self.close =
+                same_socket_addr(remote, self.path.remote) && local_slot == self.path.local_slot;
         }
     }
 
@@ -4917,7 +4919,8 @@ impl Connection {
         packet: Packet,
     ) -> Result<(), TransportError> {
         let payload = packet.payload.freeze();
-        let is_off_path = remote != self.path.remote || local_slot != self.path.local_slot;
+        let is_off_path =
+            !same_socket_addr(remote, self.path.remote) || local_slot != self.path.local_slot;
         let matches_prev_path = self.prev_path_matches(remote, local_slot);
         let mut is_probing_packet = true;
         let mut close = None;
@@ -5001,7 +5004,7 @@ impl Connection {
                     {
                         let known_outbound_probe = self.probing_paths.iter().any(|p| {
                             !p.inbound_seeded
-                                && p.remote == remote
+                                && same_socket_addr(p.remote, remote)
                                 && p.local_slot == local_slot
                                 && now < p.expires_at
                         });
@@ -5017,17 +5020,17 @@ impl Connection {
                         }
                     } else {
                         if is_off_path {
-                            if let Some(probe) = self
-                                .probing_paths
-                                .iter_mut()
-                                .find(|p| p.remote == remote && p.local_slot == local_slot)
-                            {
+                            if let Some(probe) = self.probing_paths.iter_mut().find(|p| {
+                                same_socket_addr(p.remote, remote) && p.local_slot == local_slot
+                            }) {
                                 probe.total_recvd =
                                     probe.total_recvd.saturating_add(datagram_len as u64);
                             }
                         }
                         self.path_responses.push(number, token, remote, local_slot);
-                        if remote == self.path.remote && local_slot == self.path.local_slot {
+                        if same_socket_addr(remote, self.path.remote)
+                            && local_slot == self.path.local_slot
+                        {
                             // PATH_CHALLENGE on active path, possible off-path packet forwarding
                             // attack. Send a non-probing packet to recover the active path.
                             match self.peer_supports_ack_frequency() {
@@ -5043,20 +5046,20 @@ impl Connection {
                             .as_ref()
                             .is_some_and(|pending| {
                                 pending.challenge == token
-                                    && pending.remote == remote
+                                    && same_socket_addr(pending.remote, remote)
                                     && pending.local_slot == local_slot
                                     && now < pending.expires_at
                             });
                     let probing_path_match = self.probing_paths.iter().position(|p| {
                         p.challenge == token
                             && now < p.expires_at
-                            && remote.ip() == p.remote.ip()
+                            && same_ip(remote.ip(), p.remote.ip())
                             && local_slot == p.local_slot
                     });
                     let standby_match = self.standby_relay_path.as_ref().is_some_and(|s| {
                         s.pending_challenge == Some(token)
                             && now < s.expires_at
-                            && remote == s.path.remote
+                            && same_socket_addr(remote, s.path.remote)
                             && local_slot == s.path.local_slot
                     });
                     if standby_match {
@@ -5096,7 +5099,7 @@ impl Connection {
                             probe.challenge_pending = false;
                         }
                     } else if self.path.challenge == Some(token)
-                        && remote == self.path.remote
+                        && same_socket_addr(remote, self.path.remote)
                         && local_slot == self.path.local_slot
                     {
                         trace!("new path validated");
@@ -5429,7 +5432,7 @@ impl Connection {
             if let Some(probe_idx) = self.probing_paths.iter().position(|p| {
                 p.validated
                     && now < p.expires_at
-                    && p.validated_remote.unwrap_or(p.remote) == remote
+                    && same_socket_addr(p.validated_remote.unwrap_or(p.remote), remote)
                     && p.validated_local_slot.unwrap_or(p.local_slot) == local_slot
             }) {
                 self.promote_probing_path(now, probe_idx, remote, local_slot, false);
@@ -5450,7 +5453,9 @@ impl Connection {
                     !is_probing_packet && number == self.spaces[SpaceId::Data].rx_packet;
                 let expires_at = now + 3 * self.pto(SpaceId::Data);
                 let reuse_existing = self.pending_slot_validation.as_ref().is_some_and(|p| {
-                    p.remote == remote && p.local_slot == local_slot && now < p.expires_at
+                    same_socket_addr(p.remote, remote)
+                        && p.local_slot == local_slot
+                        && now < p.expires_at
                 });
                 if reuse_existing {
                     if let Some(ref mut pending) = self.pending_slot_validation {
@@ -5476,7 +5481,7 @@ impl Connection {
                     });
                 }
             }
-        } else if remote != self.path.remote
+        } else if !same_socket_addr(remote, self.path.remote)
             && !is_probing_packet
             && number == self.spaces[SpaceId::Data].rx_packet
         {
@@ -5578,7 +5583,7 @@ impl Connection {
         self.finalize_in_connection_migration_before_overwrite();
         let peer_max_udp_payload_size =
             u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
-        let mut new_path = if remote == self.path.remote
+        let mut new_path = if same_socket_addr(remote, self.path.remote)
             && local_slot.is_physical() == self.path.local_slot.is_physical()
         {
             PathData::from_previous(remote, local_slot, &self.path, now)
@@ -5617,7 +5622,7 @@ impl Connection {
         self.update_rem_cid();
         self.spin = false;
         self.on_path_validated();
-        if old_remote != remote || old_local_slot != local_slot {
+        if !same_socket_addr(old_remote, remote) || old_local_slot != local_slot {
             let new_is_virtual = local_slot.is_virtual() || is_synthetic_virtual_addr(remote);
             let old_is_virtual =
                 old_local_slot.is_virtual() || is_synthetic_virtual_addr(old_remote);
