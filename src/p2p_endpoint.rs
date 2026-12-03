@@ -4318,6 +4318,10 @@ async fn bridge_nat_traversal_event(
 impl P2pEndpoint {
     /// Create a new P2P endpoint with the given configuration
     pub async fn new(config: P2pConfig) -> Result<Self, EndpointError> {
+        Box::pin(Self::new_inner(config)).await
+    }
+
+    async fn new_inner(config: P2pConfig) -> Result<Self, EndpointError> {
         // Use provided keypair or generate a new one (ML-DSA-65)
         let (public_key, secret_key) = match config.keypair.clone() {
             Some(keypair) => keypair,
@@ -5126,6 +5130,14 @@ impl P2pEndpoint {
         addrs: &[SocketAddr],
         hint_peer_id: Option<PeerId>,
     ) -> Result<PeerConnection, EndpointError> {
+        Box::pin(self.connect_direct_candidates_inner(addrs, hint_peer_id)).await
+    }
+
+    async fn connect_direct_candidates_inner(
+        &self,
+        addrs: &[SocketAddr],
+        hint_peer_id: Option<PeerId>,
+    ) -> Result<PeerConnection, EndpointError> {
         // Single candidate: plain dial unless NAT64 synthesizes a second one.
         if addrs.len() <= 1 {
             return if let Some(addr) = addrs.first() {
@@ -5369,6 +5381,14 @@ impl P2pEndpoint {
     }
 
     async fn connect_orchestrated(
+        &self,
+        peer_id: Option<PeerId>,
+        explicit_addrs: Vec<SocketAddr>,
+    ) -> Result<PeerConnection, EndpointError> {
+        Box::pin(self.connect_orchestrated_inner(peer_id, explicit_addrs)).await
+    }
+
+    async fn connect_orchestrated_inner(
         &self,
         peer_id: Option<PeerId>,
         mut explicit_addrs: Vec<SocketAddr>,
@@ -5770,6 +5790,20 @@ impl P2pEndpoint {
     /// to start and complete a PQC handshake even when leading addresses are
     /// blackholed.
     pub(crate) async fn connect_dual_stack_with_budget(
+        &self,
+        addresses: &[SocketAddr],
+        peer_id: Option<PeerId>,
+        stage_budget_override: Option<Duration>,
+    ) -> Result<PeerConnection, EndpointError> {
+        Box::pin(self.connect_dual_stack_with_budget_inner(
+            addresses,
+            peer_id,
+            stage_budget_override,
+        ))
+        .await
+    }
+
+    async fn connect_dual_stack_with_budget_inner(
         &self,
         addresses: &[SocketAddr],
         peer_id: Option<PeerId>,
@@ -6517,6 +6551,14 @@ impl P2pEndpoint {
         peer_id: PeerId,
         coordinator: Option<SocketAddr>,
     ) -> Result<PeerConnection, EndpointError> {
+        Box::pin(self.connect_to_peer_inner(peer_id, coordinator)).await
+    }
+
+    async fn connect_to_peer_inner(
+        &self,
+        peer_id: PeerId,
+        coordinator: Option<SocketAddr>,
+    ) -> Result<PeerConnection, EndpointError> {
         if self.shutdown.is_cancelled() {
             return Err(EndpointError::ShuttingDown);
         }
@@ -7108,6 +7150,22 @@ impl P2pEndpoint {
         peer_id: Option<PeerId>,
         caller_deadline: Option<tokio::time::Instant>,
     ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
+        Box::pin(self.connect_with_fallback_within_inner(
+            candidates,
+            strategy_config,
+            peer_id,
+            caller_deadline,
+        ))
+        .await
+    }
+
+    async fn connect_with_fallback_within_inner(
+        &self,
+        candidates: Vec<SocketAddr>,
+        strategy_config: Option<StrategyConfig>,
+        peer_id: Option<PeerId>,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
         if self.shutdown.is_cancelled() {
             return Err(EndpointError::ShuttingDown);
         }
@@ -7581,6 +7639,26 @@ impl P2pEndpoint {
     /// Run the remaining stages without changing their budgets or retry policy.
     async fn continue_fallback(
         &self,
+        strategy: ConnectionStrategy,
+        target_ipv4: Option<SocketAddr>,
+        target_ipv6: Option<SocketAddr>,
+        peer_id: Option<PeerId>,
+        coordinators: &[SocketAddr],
+        overall_deadline: tokio::time::Instant,
+    ) -> Result<(PeerConnection, ConnectionMethod), EndpointError> {
+        Box::pin(self.continue_fallback_inner(
+            strategy,
+            target_ipv4,
+            target_ipv6,
+            peer_id,
+            coordinators,
+            overall_deadline,
+        ))
+        .await
+    }
+
+    async fn continue_fallback_inner(
+        &self,
         mut strategy: ConnectionStrategy,
         target_ipv4: Option<SocketAddr>,
         target_ipv6: Option<SocketAddr>,
@@ -8035,6 +8113,15 @@ impl P2pEndpoint {
         peer_id: PeerId,
         overall_deadline: tokio::time::Instant,
     ) -> Result<PeerConnection, HolePunchAwaitError> {
+        Box::pin(self.await_hole_punch_outcome_inner(target, peer_id, overall_deadline)).await
+    }
+
+    async fn await_hole_punch_outcome_inner(
+        &self,
+        target: SocketAddr,
+        peer_id: PeerId,
+        overall_deadline: tokio::time::Instant,
+    ) -> Result<PeerConnection, HolePunchAwaitError> {
         let _poll_wait = self.inner.poll_wait_guard();
         loop {
             if self.shutdown.is_cancelled() {
@@ -8392,6 +8479,15 @@ impl P2pEndpoint {
     }
 
     async fn try_relay_connection(
+        &self,
+        target: SocketAddr,
+        relay_addr: SocketAddr,
+        hint_peer_id: Option<PeerId>,
+    ) -> Result<PeerConnection, EndpointError> {
+        Box::pin(self.try_relay_connection_inner(target, relay_addr, hint_peer_id)).await
+    }
+
+    async fn try_relay_connection_inner(
         &self,
         target: SocketAddr,
         relay_addr: SocketAddr,
