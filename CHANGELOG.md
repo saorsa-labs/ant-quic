@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-03
+
+### Added
+
+- **Coordinated hole-punching over live relayed QUIC connections (`AQPM` v1, #404, ADR-025).**
+  - Adds the `AQPM\x01` bidirectional control stream prefix (zero new QUIC frame types, zero new transport parameters, and zero frozen codepoint changes; older `0.36.x` peers reject the prefix cleanly and initiators fall back to unilateral probing).
+  - Coordinates simultaneous 20-byte UDP opener bursts (waves at 0 ms, 40 ms, and `2 * delay_ms`) intercepted on physical `MultiplexedUdpSocket` slots before QUIC, followed by non-disruptive `InConnectionMigrationV1` (`0x50C6`) path probing.
+  - Enforces authenticated peer-evidence target-IP checks on both responder and initiator spray, a global per-target-IP opener budget (16 packets / 30 s across all peers), per-peer concurrent stream cap (2 / 16 global), 500 ms stream timeout, and bounded learned-source merging (max 2 learned sources within `2 * max(rtt, 250ms)`).
+  - Adds `MigrationStats::{relay_punch_coordinated, relay_punch_fallbacks}`.
+- **Easy (EIM) ↔ Hard (Symmetric EDM) linear-delta & bounded spray (`symmetric_spray`, #404, ADR-025).**
+  - Detects linear port strides from observed port order, plans bounded Easy↔Hard port sprays within the per-target-IP budget, and skips direct stages cleanly in `connect_with_fallback` when `direct_timeout.is_zero()`.
+- **Cross-platform OS network-change & sleep-wake monitor (`network_monitor`, #404, ADR-025).**
+  - Uses Linux `AF_NETLINK` and macOS/BSD `PF_ROUTE` (filtering `RTF_LLINFO` ARP/NDP churn) via `AsyncFd`, with 2 s poll fallback, 350 ms debounce, same-subnet roaming detection (10 s rate limit), deduplicated sleep-wake detection, latest-wins `watch` delivery, and shutdown-cancellable handling.
+  - Invalidates cached `PREF64`/NAT64 entries, releases old gateway PCP/NAT-PMP leases and wakes port mapping, clears per-family verified keep-alive flags, emits `ExternalAddressDiscovered` for new global host addresses, and triggers a bounded dial-back re-probe.
+- **Stateful IPv6 firewall-safe keep-alives & Phase 3 opt-in presets (#404, ADR-025).**
+  - Adds `P2pConfigBuilder::phase3_traversal_defaults()` and `NodeConfigBuilder::phase3_traversal_defaults()` enabling `Hybrid` relay forwarding, `auto_migrate = true`, `standby_relay_failover = true`, and `KeepAlivePolicy::PathAdaptive`.
+
+### Changed
+
+- **Stateful IPv6 firewall safety under `KeepAlivePolicy::PathAdaptive` (#404, ADR-025).**
+  - Global direct paths under `PathAdaptive` start at 22 s keep-alives until confirmed by a Global `AQDB` dial-back probe for that address family, then promote to 55 s; verified flags persist per family on `P2pEndpoint` across existing and new connections and clear on network changes. (`Fixed` default policy is unchanged.)
+- **License headers standardized to `MIT OR Apache-2.0`.**
+  - Updated all 268 legacy GPL-3 source file headers across `src/`, `tests/`, `examples/`, and `benches/` to `SPDX-License-Identifier: MIT OR Apache-2.0` matching `Cargo.toml`, `LICENSE-MIT`, and `LICENSE-APACHE`.
+
 ## [0.36.1] - 2026-12-03
 
 ### Fixed

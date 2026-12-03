@@ -1,9 +1,9 @@
 // Copyright 2024 Saorsa Labs Ltd.
 //
-// This Saorsa Network Software is licensed under the General Public License (GPL), version 3.
-// Please see the file LICENSE-GPL, or visit <http://www.gnu.org/licenses/> for the full text.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Full details available at https://saorsalabs.com/licenses
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
 #![allow(missing_docs)]
 
 //! PQC-aware packet handling for larger handshakes

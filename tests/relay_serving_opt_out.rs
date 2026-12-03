@@ -1,7 +1,9 @@
 // Copyright 2024 Saorsa Labs Ltd.
 //
-// This Saorsa Network Software is licensed under the GPL, version 3.
-// See LICENSE-GPL for the full text.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
 
 //! ADR-019 relay-serving opt-out, through the public `Node` API.
 //!
