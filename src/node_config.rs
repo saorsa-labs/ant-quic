@@ -497,6 +497,16 @@ impl NodeConfigBuilder {
         self
     }
 
+    /// Opt in to the ADR-025 traversal set: `Hybrid` relay forwarding,
+    /// automatic relay-to-direct migration and standby relay failover.
+    ///
+    /// The defaults stay conservative until the 1,280 B MTU soak passes.
+    pub fn phase3_traversal_defaults(self) -> Self {
+        self.relay_forward_mode(crate::masque::RelayForwardMode::Hybrid)
+            .auto_migrate(true)
+            .standby_relay_failover(true)
+    }
+
     /// Enable or disable PREF64/NAT64 synthesis (ADR-021 Phase 4C).
     /// Default: `true`; pass `false` to opt out.
     pub fn nat64_synthesis(mut self, enabled: bool) -> Self {

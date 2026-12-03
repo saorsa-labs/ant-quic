@@ -804,6 +804,7 @@ pub struct MultiplexedUdpSocket {
     virtual_recv: Arc<VirtualRecvQueue>,
     stats: Arc<MultiplexedSocketStats>,
     dial_back: Arc<crate::dial_back::DialBackState>,
+    relay_punch: Arc<crate::relay_punch::RelayPunchState>,
 }
 
 impl fmt::Debug for MultiplexedUdpSocket {
@@ -927,7 +928,96 @@ impl MultiplexedUdpSocket {
             virtual_recv: Arc::new(VirtualRecvQueue::new(virtual_recv_capacity)),
             stats: Arc::new(MultiplexedSocketStats::default()),
             dial_back: Arc::new(crate::dial_back::DialBackState::default()),
+            relay_punch: Arc::new(crate::relay_punch::RelayPunchState::default()),
         })
+    }
+
+    /// Addresses the physical slots are bound to (actual ports).
+    pub(crate) fn physical_local_addrs(&self) -> Vec<SocketAddr> {
+        self.cached_local_addrs.clone()
+    }
+
+    /// Raw send through a caller-provided socket. A dual-stack socket may
+    /// only accept the IPv4-mapped form of an IPv4 target.
+    async fn send_raw_abstract(
+        socket: &dyn AsyncUdpSocket,
+        target: SocketAddr,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let mut sender = socket.create_sender();
+        let send = |destination: SocketAddr| Transmit {
+            destination,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        let first = send(target);
+        match std::future::poll_fn(|cx| sender.as_mut().poll_send(&first, cx)).await {
+            Ok(()) => Ok(()),
+            Err(error) => match target {
+                SocketAddr::V4(v4) => {
+                    let mapped = send(SocketAddr::V6(to_mapped_v6(v4)));
+                    std::future::poll_fn(|cx| sender.as_mut().poll_send(&mapped, cx))
+                        .await
+                        .map_err(|_| error)
+                }
+                SocketAddr::V6(_) => Err(error),
+            },
+        }
+    }
+
+    /// Relay-punch state whose opener log is fed on physical receives.
+    pub(crate) fn relay_punch_state(&self) -> Arc<crate::relay_punch::RelayPunchState> {
+        Arc::clone(&self.relay_punch)
+    }
+
+    /// Send one non-QUIC datagram from physical `slot` (falling back to the
+    /// primary slot), bypassing the QUIC endpoint.
+    pub(crate) async fn send_raw_on_physical_slot(
+        &self,
+        slot: SocketSlotId,
+        target: SocketAddr,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        if is_synthetic_virtual_addr(target) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to send a raw datagram to a synthetic virtual ULA address",
+            ));
+        }
+        let physical = slot
+            .physical_index()
+            .and_then(|idx| self.physical_slots.get(idx))
+            .or_else(|| self.physical_slots.first())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no physical slot"))?;
+        if let Some(socket) = physical.abstract_socket.as_ref() {
+            return Self::send_raw_abstract(socket.as_ref(), target, payload).await;
+        }
+        let wants_v4 = match target {
+            SocketAddr::V4(_) => true,
+            SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().is_some(),
+        };
+        let (socket, socket_is_v6) = match (wants_v4, &physical.v4, &physical.v6) {
+            (true, Some(v4), _) => (v4, false),
+            (_, _, Some(v6)) => (v6, true),
+            (false, Some(v4), None) => (v4, false),
+            (true, None, None) | (false, None, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "physical slot has no socket",
+                ));
+            }
+        };
+        let dest = Self::convert_dest(target, socket_is_v6)?;
+        let sent = socket.send_to(payload, dest).await?;
+        if sent != payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short raw datagram send",
+            ));
+        }
+        Ok(())
     }
 
     /// Dial-back probe state whose registry is consulted on physical receives.
@@ -1404,8 +1494,12 @@ impl MultiplexedUdpSocket {
 
     /// Consume a dial-back probe for a live registration; physical slots only,
     /// since a relayed copy would not prove direct inbound reachability.
+    ///
+    /// Relay-punch openers (same length, different magic) are always consumed
+    /// so they never reach QUIC; their source is remembered for the initiator.
     fn intercept_dial_back_probe(
         dial_back: &crate::dial_back::DialBackState,
+        relay_punch: &crate::relay_punch::RelayPunchState,
         buf: &[u8],
         meta: &RecvMeta,
         slot_id: SocketSlotId,
@@ -1416,6 +1510,12 @@ impl MultiplexedUdpSocket {
         let Some(payload) = buf.get(..meta.len) else {
             return false;
         };
+        if crate::relay_punch::is_opener_datagram(payload) {
+            relay_punch
+                .openers
+                .record(meta.addr, slot_id, std::time::Instant::now());
+            return true;
+        }
         let consumed = dial_back.probes.try_intercept(payload, meta.addr, slot_id);
         if consumed {
             debug!(addr = %meta.addr, ?slot_id, "consumed dial-back probe datagram");
@@ -1435,6 +1535,7 @@ impl MultiplexedUdpSocket {
         map_v4_to_v6: bool,
         stats: &MultiplexedSocketStats,
         dial_back: &crate::dial_back::DialBackState,
+        relay_punch: &crate::relay_punch::RelayPunchState,
         cx: &mut Context<'_>,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -1488,7 +1589,13 @@ impl MultiplexedUdpSocket {
                                 m.dst_ip = Some(IpAddr::V6(v4.to_ipv6_mapped()));
                             }
                         }
-                        if Self::intercept_dial_back_probe(dial_back, &bufs[i], &m, slot_id) {
+                        if Self::intercept_dial_back_probe(
+                            dial_back,
+                            relay_punch,
+                            &bufs[i],
+                            &m,
+                            slot_id,
+                        ) {
                             continue;
                         }
                         if kept != i {
@@ -1597,6 +1704,7 @@ impl AsyncUdpSocket for MultiplexedUdpSocket {
                             self.endpoint_is_v6,
                             &self.stats,
                             &self.dial_back,
+                            &self.relay_punch,
                             cx,
                             &mut bufs[..limit],
                             &mut meta[..limit],
@@ -1642,6 +1750,7 @@ impl AsyncUdpSocket for MultiplexedUdpSocket {
                                         }
                                         if Self::intercept_dial_back_probe(
                                             &self.dial_back,
+                                            &self.relay_punch,
                                             &bufs[i],
                                             &m,
                                             slot.slot_id,

@@ -147,6 +147,32 @@ pub fn classify_keep_alive_path(
     }
 }
 
+/// [`classify_keep_alive_path`] with stateful-firewall safety (ADR-025).
+///
+/// A stateful IPv6 firewall (RFC 6092) or an IPv4 firewall in front of a
+/// public address keeps an idle UDP flow open for only 30–60 s, even with no
+/// address translation. A non-local path is therefore [`KeepAlivePathClass::Direct`]
+/// only when `inbound_direct_verified` is `true` (a dial-back probe proved
+/// that unsolicited inbound traffic reaches us) and the base rules found no
+/// translation. Without that proof such a path is
+/// [`KeepAlivePathClass::Unknown`] and gets the shorter interval. Loopback
+/// and LAN paths stay `Direct`.
+pub fn classify_keep_alive_path_with_reachability(
+    remote: SocketAddr,
+    observed: Option<SocketAddr>,
+    local_ip: Option<IpAddr>,
+    inbound_direct_verified: bool,
+) -> KeepAlivePathClass {
+    if is_local_scope(normalize_ip(remote.ip())) {
+        return KeepAlivePathClass::Direct;
+    }
+    match classify_keep_alive_path(remote, observed, local_ip) {
+        KeepAlivePathClass::Direct if inbound_direct_verified => KeepAlivePathClass::Direct,
+        KeepAlivePathClass::Direct => KeepAlivePathClass::Unknown,
+        other => other,
+    }
+}
+
 /// Fraction of the negotiated idle timeout an adaptive interval may use.
 ///
 /// The remaining quarter leaves room for a lost keep-alive PING to be
@@ -187,6 +213,61 @@ pub fn effective_keep_alive_interval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reachability_classifier_keeps_local_paths_direct() {
+        for remote in ["127.0.0.1:9000", "192.168.1.4:9000", "[fe80::1]:9000"] {
+            assert_eq!(
+                classify_keep_alive_path_with_reachability(addr(remote), None, None, false),
+                KeepAlivePathClass::Direct,
+                "{remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn reachability_classifier_needs_verified_inbound_for_global_direct() {
+        let v6 = addr("[2001:db8::2]:9000");
+        let observed_v6 = Some(addr("[2001:db8::1]:5000"));
+        assert_eq!(
+            classify_keep_alive_path_with_reachability(v6, observed_v6, None, false),
+            KeepAlivePathClass::Unknown,
+            "stateful IPv6 firewall without proof"
+        );
+        assert_eq!(
+            classify_keep_alive_path_with_reachability(v6, observed_v6, None, true),
+            KeepAlivePathClass::Direct
+        );
+        let v4 = addr("198.51.100.2:9000");
+        let public = Some(addr("203.0.113.1:5000"));
+        let local = Some(ip("203.0.113.1"));
+        assert_eq!(
+            classify_keep_alive_path_with_reachability(v4, public, local, false),
+            KeepAlivePathClass::Unknown
+        );
+        assert_eq!(
+            classify_keep_alive_path_with_reachability(v4, public, local, true),
+            KeepAlivePathClass::Direct
+        );
+    }
+
+    #[test]
+    fn reachability_classifier_never_upgrades_translated_paths() {
+        let nat66 = classify_keep_alive_path_with_reachability(
+            addr("[2001:db8::2]:9000"),
+            Some(addr("[2001:db8::99]:5000")),
+            Some(ip("2001:db8::1")),
+            true,
+        );
+        assert_eq!(nat66, KeepAlivePathClass::Translated);
+        let cgnat = classify_keep_alive_path_with_reachability(
+            addr("198.51.100.2:9000"),
+            Some(addr("203.0.113.7:5000")),
+            None,
+            true,
+        );
+        assert_eq!(cgnat, KeepAlivePathClass::Unknown);
+    }
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().expect("valid socket address")

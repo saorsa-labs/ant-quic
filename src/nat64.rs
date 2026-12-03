@@ -637,6 +637,15 @@ impl Nat64PrefixCache {
         }
     }
 
+    /// Forget the cached prefix and its network so the next dial
+    /// rediscovers (network change, ADR-025). An in-flight discovery keeps
+    /// its claim; its result stays keyed by the fingerprint it started on.
+    pub fn invalidate(&self) {
+        let mut guard = self.state.lock();
+        guard.fingerprint = None;
+        guard.entry = None;
+    }
+
     /// Record an RFC 8781 Router Advertisement `PREF64` option for `fingerprint`.
     ///
     /// A zero lifetime withdraws the cached prefix only when it matches
@@ -1213,6 +1222,23 @@ mod tests {
         let expected_lan_v6: SocketAddr = "[2001:db9:122::c0a8:109]:5483".parse().unwrap();
         assert_eq!(nsp_out, vec![lan_v4, loopback_v4, expected_lan_v6]);
         assert_eq!(nsp_map.get(&expected_lan_v6), Some(&lan_v4));
+    }
+
+    #[test]
+    fn nat64_cache_invalidate_forgets_prefix_and_network() {
+        let cache = Nat64PrefixCache::new(Duration::from_secs(60), Duration::from_secs(10));
+        let net = NetworkFingerprint::new(None, Some("2001:db9::1".parse().unwrap()));
+        let t0 = Instant::now();
+        cache.record_discovery(net, Some(Nat64Prefix::WELL_KNOWN), t0);
+        assert_eq!(cache.get(net, t0), Some(Some(Nat64Prefix::WELL_KNOWN)));
+        cache.invalidate();
+        assert_eq!(cache.get(net, t0), None);
+        cache.record_discovery(net, None, t0);
+        assert_eq!(
+            cache.get(net, t0),
+            Some(None),
+            "usable again after invalidate"
+        );
     }
 
     #[test]

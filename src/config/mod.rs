@@ -30,7 +30,8 @@ use crate::{
 mod keep_alive;
 pub use keep_alive::{
     AdaptiveKeepAlive, DEFAULT_DIRECT_KEEP_ALIVE, DEFAULT_TRANSLATED_KEEP_ALIVE,
-    KeepAlivePathClass, KeepAlivePolicy, classify_keep_alive_path, effective_keep_alive_interval,
+    KeepAlivePathClass, KeepAlivePolicy, classify_keep_alive_path,
+    classify_keep_alive_path_with_reachability, effective_keep_alive_interval,
 };
 
 mod transport;

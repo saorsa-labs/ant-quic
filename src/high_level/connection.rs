@@ -1171,6 +1171,17 @@ impl Connection {
             .keep_alive_interval()
     }
 
+    /// Record per family whether a dial-back probe proved unsolicited
+    /// inbound reachability (ADR-025). Under
+    /// [`crate::config::KeepAlivePolicy::PathAdaptive`] a non-local path uses
+    /// the long interval only when its family is verified.
+    pub fn set_inbound_direct_verified(&self, ipv4: bool, ipv6: bool) {
+        let mut state = self.0.state.lock("set_inbound_direct_verified");
+        let now = state.runtime.now();
+        state.inner.set_inbound_direct_verified(ipv4, ipv6, now);
+        state.wake();
+    }
+
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         self.0.state.lock("stats").inner.stats()
