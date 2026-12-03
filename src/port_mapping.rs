@@ -1,13 +1,33 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+//! Best-effort router port mapping.
+//!
+//! IPv4 cascades PCP (RFC 6887) → NAT-PMP (RFC 6886) → UPnP IGD; IPv6 asks
+//! the default router for a PCP `MAP` firewall pinhole.
+
+mod gateway;
+mod natpmp;
+mod pcp;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use igd_next::aio::Gateway as IgdGatewayHandle;
 use igd_next::aio::tokio::{Tokio as IgdTokio, search_gateway};
 use igd_next::{PortMappingProtocol, SearchOptions};
+use tokio::net::UdpSocket;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use self::gateway::{DefaultGateways, determine_global_ipv6, discover_default_gateways};
+use self::natpmp::{
+    NatPmpMapResult, decode_natpmp_map_response, decode_natpmp_public_addr_response,
+    encode_natpmp_map_request, encode_natpmp_public_addr_request,
+};
+use self::pcp::{
+    PCP_MAX_MESSAGE_LEN, PCP_SERVER_PORT, PcpMapResult, decode_pcp_map_response,
+    encode_pcp_map_request,
+};
 use crate::unified_config::PortMappingConfig;
 
 const DISCOVERY_RETRY_DELAY_INITIAL: Duration = Duration::from_secs(2);
@@ -21,6 +41,9 @@ const DISCOVERY_RETRY_DELAY_MAX: Duration = Duration::from_secs(300);
 const DISCOVERY_RETRY_BACKOFF_DOUBLINGS: u32 = 7; // 2 → 4 → 8 → 16 → 32 → 64 → 128 → 256 → cap
 const ZERO_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const PORT_MAPPING_DESCRIPTION: &str = "ant-quic";
+/// PCP/NAT-PMP treat a zero lifetime as delete, so the UPnP "permanent"
+/// setting needs a concrete lease for them.
+const PROTOCOL_DEFAULT_LIFETIME_SECS: u32 = 7200;
 
 /// Reviewer P1 #2: filter UPnP-reported external addresses to those that
 /// can plausibly serve as a globally-routable relay/candidate address.
@@ -101,22 +124,51 @@ pub(crate) fn is_globally_routable_advertise_address(addr: SocketAddr) -> bool {
     }
 }
 
+/// Router protocol holding a port mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortMappingProtocolKind {
+    /// Port Control Protocol (RFC 6887).
+    Pcp,
+    /// NAT Port Mapping Protocol (RFC 6886).
+    NatPmp,
+    /// UPnP Internet Gateway Device.
+    UpnpIgd,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PortMappingSnapshot {
+    /// An IPv4 mapping is live. A pinhole alone does not set this: it says
+    /// nothing about IPv4 NAT behaviour.
     pub active: bool,
     pub external_addr: Option<SocketAddr>,
+    /// Global IPv6 address opened by a PCP firewall pinhole.
+    pub ipv6_pinhole_addr: Option<SocketAddr>,
+    /// Protocol of the IPv4 mapping, else `Pcp` when only a pinhole is live.
+    pub protocol: Option<PortMappingProtocolKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PortMappingEvent {
-    Established { snapshot: PortMappingSnapshot },
-    Renewed { snapshot: PortMappingSnapshot },
-    Failed { error: String },
-    Removed { external_addr: Option<SocketAddr> },
+    Established {
+        snapshot: PortMappingSnapshot,
+    },
+    Renewed {
+        snapshot: PortMappingSnapshot,
+    },
+    Failed {
+        error: String,
+    },
+    Removed {
+        external_addr: Option<SocketAddr>,
+    },
+    /// IPv6 pinhole state changed; the IPv4 fields are unchanged.
+    PinholeChanged {
+        snapshot: PortMappingSnapshot,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
-enum PortMappingError {
+pub(crate) enum PortMappingError {
     #[error("gateway discovery failed: {0}")]
     Discovery(String),
     #[error("gateway external IP lookup failed: {0}")]
@@ -131,6 +183,26 @@ enum PortMappingError {
     UnsupportedGatewayAddress(SocketAddr),
     #[error("failed to determine LAN IPv4 via gateway {gateway}: {reason}")]
     DetermineLanIpv4 { gateway: SocketAddr, reason: String },
+    #[error("malformed gateway response: {0}")]
+    Malformed(String),
+    #[error("gateway does not support this protocol version")]
+    UnsupportedVersion,
+    #[error("PCP response nonce mismatch")]
+    NonceMismatch,
+    #[error("PCP result code {0}")]
+    PcpResult(u8),
+    #[error("NAT-PMP result code {0}")]
+    NatPmpResult(u16),
+    #[error("no response from gateway {0}")]
+    Timeout(SocketAddr),
+    #[error("gateway {server} I/O error: {reason}")]
+    Io { server: SocketAddr, reason: String },
+    #[error("gateway assigned non-global external address {0}")]
+    NonGlobalExternal(SocketAddr),
+    #[error("gateway assigned external port {assigned} instead of {requested}")]
+    PortChanged { requested: u16, assigned: u16 },
+    #[error("{0}")]
+    Cascade(String),
 }
 
 struct ActivePortMapping {
@@ -255,24 +327,124 @@ impl GatewayControl for IgdGatewayClient {
     }
 }
 
+/// Which mappings the endpoint's sockets can actually use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PortMappingScope {
+    pub ipv4: bool,
+    pub ipv6_pinhole: bool,
+}
+
+/// Request retransmission schedule (RFC 6886 §3.1 style doubling), kept
+/// short because the cascade has further fallbacks.
+#[derive(Debug, Clone, Copy)]
+struct ProbeTimeouts {
+    initial: Duration,
+    attempts: u32,
+}
+
+impl Default for ProbeTimeouts {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_millis(250),
+            attempts: 3,
+        }
+    }
+}
+
+/// What to try for IPv4. `gateway` is the PCP/NAT-PMP server address;
+/// UPnP IGD runs its own SSDP discovery.
+struct Ipv4Plan<D> {
+    gateway: Option<SocketAddr>,
+    upnp: D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv6PinholeTarget {
+    server: SocketAddr,
+    client_ip: Ipv6Addr,
+}
+
+struct MappingPlan<D> {
+    ipv4: Option<Ipv4Plan<D>>,
+    ipv6_pinhole: Option<Ipv6PinholeTarget>,
+    timeouts: ProbeTimeouts,
+}
+
+/// Rebuilds the gateway / client-address plan, e.g. after an IPv6 prefix
+/// rotation or a gateway change.
+type PlanBuilder<D> =
+    Box<dyn FnMut() -> futures_util::future::BoxFuture<'static, MappingPlan<D>> + Send>;
+
+/// Consecutive establish or renewal failures on one family after which the
+/// plan is rebuilt.
+const PLAN_REBUILD_AFTER_FAILURES: u32 = 3;
+
+/// Spawn the mapping task. It releases its leases before finishing once
+/// `shutdown` is cancelled, so callers may await the handle for cleanup.
 pub(crate) fn spawn_best_effort_port_mapping<F>(
     config: PortMappingConfig,
     internal_port: u16,
+    scope: PortMappingScope,
     shutdown: CancellationToken,
     on_update: F,
-) where
+) -> tokio::task::JoinHandle<()>
+where
     F: FnMut(PortMappingEvent) + Send + 'static,
 {
     tokio::spawn(async move {
-        run_port_mapping_lifecycle(
-            IgdGatewayDiscoverer,
+        let plan = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            plan = build_live_plan(scope) => plan,
+        };
+        let rebuild: PlanBuilder<IgdGatewayDiscoverer> =
+            Box::new(move || Box::pin(build_live_plan(scope)));
+        run_mapping_plan(
+            plan,
+            Some(rebuild),
             config,
             internal_port,
             shutdown,
             on_update,
         )
         .await;
+    })
+}
+
+async fn build_live_plan(scope: PortMappingScope) -> MappingPlan<IgdGatewayDiscoverer> {
+    // Unit tests must never send PCP/NAT-PMP to a real router.
+    let gateways = if cfg!(test) {
+        DefaultGateways::default()
+    } else {
+        discover_default_gateways().await
+    };
+    debug!(?gateways, "Default gateways for PCP/NAT-PMP");
+
+    let ipv4 = scope.ipv4.then(|| Ipv4Plan {
+        gateway: gateways
+            .ipv4
+            .map(|gateway| SocketAddr::new(IpAddr::V4(gateway), PCP_SERVER_PORT)),
+        upnp: IgdGatewayDiscoverer,
     });
+    let ipv6_pinhole = match (scope.ipv6_pinhole, gateways.ipv6) {
+        (true, Some(router)) => determine_global_ipv6()
+            .await
+            .map(|client_ip| Ipv6PinholeTarget {
+                server: SocketAddr::V6(SocketAddrV6::new(
+                    *router.ip(),
+                    PCP_SERVER_PORT,
+                    0,
+                    router.scope_id(),
+                )),
+                client_ip,
+            }),
+        _ => None,
+    };
+
+    MappingPlan {
+        ipv4,
+        ipv6_pinhole,
+        timeouts: ProbeTimeouts::default(),
+    }
 }
 
 /// Reviewer P2 #1: exponential backoff with jitter for UPnP discovery
@@ -300,146 +472,762 @@ fn discovery_retry_delay(consecutive_failures: u32) -> Duration {
     Duration::from_secs(delay_secs)
 }
 
+/// UPnP-only lifecycle, as used before PCP/NAT-PMP existed.
+#[cfg(test)]
 async fn run_port_mapping_lifecycle<D, F>(
     discoverer: D,
     config: PortMappingConfig,
     internal_port: u16,
     shutdown: CancellationToken,
-    mut on_update: F,
+    on_update: F,
 ) where
     D: GatewayDiscoverer,
     F: FnMut(PortMappingEvent) + Send,
 {
-    let mut published_snapshot = PortMappingSnapshot::default();
-    let mut active_mapping: Option<ActivePortMapping> = None;
-    let mut last_failure: Option<String> = None;
-    // Reviewer P2 #1: exponential backoff for discovery retries. Networks
-    // without IGD support previously got a fixed 2s retry forever, which is
-    // not quiet enough for "doesn't interrupt normal users". Each
-    // consecutive failure doubles the delay up to a 5 min cap; success
-    // resets to the initial 2s delay so a transient discovery failure
-    // recovers quickly.
-    let mut consecutive_failures: u32 = 0;
+    let plan = MappingPlan {
+        ipv4: Some(Ipv4Plan {
+            gateway: None,
+            upnp: discoverer,
+        }),
+        ipv6_pinhole: None,
+        timeouts: ProbeTimeouts::default(),
+    };
+    run_mapping_plan(plan, None, config, internal_port, shutdown, on_update).await;
+}
+
+async fn run_mapping_plan<D, F>(
+    plan: MappingPlan<D>,
+    rebuild: Option<PlanBuilder<D>>,
+    config: PortMappingConfig,
+    internal_port: u16,
+    shutdown: CancellationToken,
+    on_update: F,
+) where
+    D: GatewayDiscoverer,
+    F: FnMut(PortMappingEvent) + Send,
+{
+    let now = Instant::now();
+    let mut lifecycle = MappingLifecycle {
+        ipv4_due: plan.ipv4.as_ref().map(|_| now),
+        pinhole_due: plan.ipv6_pinhole.map(|_| now),
+        plan,
+        rebuild,
+        config,
+        internal_port,
+        on_update,
+        ipv4: None,
+        pinhole: None,
+        ipv4_failures: 0,
+        pinhole_failures: 0,
+        last_failure: None,
+    };
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
+        let now = Instant::now();
+        if lifecycle.ipv4_due.is_some_and(|due| due <= now) {
+            let delay = lifecycle.step_ipv4().await;
+            lifecycle.ipv4_due = Some(Instant::now() + delay);
+            if rebuild_due(lifecycle.ipv4_failures) {
+                lifecycle.rebuild_plan(&shutdown).await;
+            }
+            continue;
+        }
+        if lifecycle.pinhole_due.is_some_and(|due| due <= now) {
+            let delay = lifecycle.step_pinhole().await;
+            lifecycle.pinhole_due = Some(Instant::now() + delay);
+            if rebuild_due(lifecycle.pinhole_failures) {
+                lifecycle.rebuild_plan(&shutdown).await;
+            }
+            continue;
+        }
+        let Some(next) = [lifecycle.ipv4_due, lifecycle.pinhole_due]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            shutdown.cancelled().await;
+            break;
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep_until(next) => {}
+        }
+    }
 
-        if active_mapping.is_none() {
-            match establish_mapping(&discoverer, config, internal_port).await {
-                Ok(mapping) => {
-                    last_failure = None;
-                    consecutive_failures = 0;
-                    let snapshot = PortMappingSnapshot {
-                        active: true,
-                        external_addr: Some(mapping.external_addr),
-                    };
-                    publish_snapshot(&mut published_snapshot, snapshot, &mut on_update);
-                    on_update(PortMappingEvent::Established { snapshot });
+    lifecycle.release_all().await;
+}
+
+/// True once per `PLAN_REBUILD_AFTER_FAILURES` consecutive failures.
+fn rebuild_due(consecutive_failures: u32) -> bool {
+    consecutive_failures > 0 && consecutive_failures % PLAN_REBUILD_AFTER_FAILURES == 0
+}
+
+/// One IPv4 mapping, whichever protocol won the cascade.
+enum Ipv4Lease {
+    Pcp(PcpLease),
+    NatPmp(NatPmpLease),
+    Upnp(ActivePortMapping),
+}
+
+impl Ipv4Lease {
+    fn protocol(&self) -> PortMappingProtocolKind {
+        match self {
+            Self::Pcp(_) => PortMappingProtocolKind::Pcp,
+            Self::NatPmp(_) => PortMappingProtocolKind::NatPmp,
+            Self::Upnp(_) => PortMappingProtocolKind::UpnpIgd,
+        }
+    }
+
+    fn external_addr(&self) -> SocketAddr {
+        match self {
+            Self::Pcp(lease) => lease.external_addr,
+            Self::NatPmp(lease) => lease.external_addr,
+            Self::Upnp(mapping) => mapping.external_addr,
+        }
+    }
+
+    /// PCP/NAT-PMP renew at half the lifetime the gateway granted, which
+    /// may be shorter than requested.
+    fn renewal_delay(&self, config: PortMappingConfig) -> Duration {
+        match self {
+            Self::Pcp(lease) => renewal_interval(lease.lifetime_secs),
+            Self::NatPmp(lease) => renewal_interval(lease.lifetime_secs),
+            Self::Upnp(_) => renewal_interval(config.lease_duration_secs),
+        }
+    }
+
+    async fn renew(
+        &mut self,
+        config: PortMappingConfig,
+        timeouts: ProbeTimeouts,
+    ) -> Result<bool, PortMappingError> {
+        match self {
+            Self::Pcp(lease) => lease.renew(config, timeouts).await,
+            Self::NatPmp(lease) => lease.renew(requested_lifetime(config), timeouts).await,
+            Self::Upnp(mapping) => renew_mapping(mapping, config).await,
+        }
+    }
+
+    async fn release(&self, timeouts: ProbeTimeouts) -> Result<(), PortMappingError> {
+        match self {
+            Self::Pcp(lease) => lease.release(timeouts).await,
+            Self::NatPmp(lease) => lease.release(timeouts).await,
+            Self::Upnp(mapping) => cleanup_mapping(mapping).await,
+        }
+    }
+}
+
+struct MappingLifecycle<D, F> {
+    plan: MappingPlan<D>,
+    rebuild: Option<PlanBuilder<D>>,
+    config: PortMappingConfig,
+    internal_port: u16,
+    on_update: F,
+    ipv4: Option<Ipv4Lease>,
+    pinhole: Option<PcpLease>,
+    ipv4_due: Option<Instant>,
+    pinhole_due: Option<Instant>,
+    // Reviewer P2 #1: consecutive establish/renewal failures drive
+    // exponential backoff and plan rebuilds; a success resets them.
+    ipv4_failures: u32,
+    pinhole_failures: u32,
+    last_failure: Option<String>,
+}
+
+impl<D, F> MappingLifecycle<D, F>
+where
+    D: GatewayDiscoverer,
+    F: FnMut(PortMappingEvent) + Send,
+{
+    fn snapshot(&self) -> PortMappingSnapshot {
+        PortMappingSnapshot {
+            active: self.ipv4.is_some(),
+            external_addr: self.ipv4.as_ref().map(Ipv4Lease::external_addr),
+            ipv6_pinhole_addr: self.pinhole.as_ref().map(|lease| lease.external_addr),
+            protocol: self
+                .ipv4
+                .as_ref()
+                .map(Ipv4Lease::protocol)
+                .or_else(|| self.pinhole.as_ref().map(|_| PortMappingProtocolKind::Pcp)),
+        }
+    }
+
+    /// Establishes or renews the IPv4 mapping; returns the delay until the
+    /// next step.
+    async fn step_ipv4(&mut self) -> Duration {
+        let Some(ipv4_plan) = self.plan.ipv4.as_ref() else {
+            return DISCOVERY_RETRY_DELAY_MAX;
+        };
+        let timeouts = self.plan.timeouts;
+
+        let Some(lease) = self.ipv4.as_mut() else {
+            return match establish_ipv4(ipv4_plan, self.config, self.internal_port, timeouts).await
+            {
+                Ok(lease) => {
+                    self.last_failure = None;
+                    self.ipv4_failures = 0;
                     info!(
-                        internal_addr = %mapping.local_addr,
-                        external_addr = %mapping.external_addr,
+                        protocol = ?lease.protocol(),
+                        external_addr = %lease.external_addr(),
                         "Best-effort router port mapping is active"
                     );
-                    active_mapping = Some(mapping);
+                    let delay = lease.renewal_delay(self.config);
+                    self.ipv4 = Some(lease);
+                    let snapshot = self.snapshot();
+                    (self.on_update)(PortMappingEvent::Established { snapshot });
+                    delay
                 }
                 Err(error) => {
                     let error_message = error.to_string();
-                    if last_failure.as_deref() != Some(error_message.as_str()) {
-                        on_update(PortMappingEvent::Failed {
+                    if self.last_failure.as_deref() != Some(error_message.as_str()) {
+                        (self.on_update)(PortMappingEvent::Failed {
                             error: error_message.clone(),
                         });
-                        last_failure = Some(error_message);
+                        self.last_failure = Some(error_message);
                     }
                     debug!(error = %error, "Best-effort router port mapping unavailable");
-                    publish_snapshot(
-                        &mut published_snapshot,
-                        PortMappingSnapshot::default(),
-                        &mut on_update,
-                    );
-                    let retry_delay = discovery_retry_delay(consecutive_failures);
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(retry_delay) => {}
-                    }
+                    let delay = discovery_retry_delay(self.ipv4_failures);
+                    self.ipv4_failures = self.ipv4_failures.saturating_add(1);
+                    delay
                 }
-            }
-            continue;
-        }
-
-        let renewal_delay = renewal_interval(config.lease_duration_secs);
-
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep(renewal_delay) => {}
-        }
-
-        let Some(mapping) = active_mapping.as_mut() else {
-            continue;
+            };
         };
 
-        match renew_mapping(mapping, config).await {
+        match lease.renew(self.config, timeouts).await {
             Ok(changed) => {
-                last_failure = None;
-                let snapshot = PortMappingSnapshot {
-                    active: true,
-                    external_addr: Some(mapping.external_addr),
-                };
+                self.last_failure = None;
                 if changed {
-                    publish_snapshot(&mut published_snapshot, snapshot, &mut on_update);
                     info!(
-                        internal_addr = %mapping.local_addr,
-                        external_addr = %mapping.external_addr,
+                        external_addr = %lease.external_addr(),
                         "Best-effort router port mapping external address refreshed"
                     );
                 }
-                on_update(PortMappingEvent::Renewed { snapshot });
+                let delay = lease.renewal_delay(self.config);
+                let snapshot = self.snapshot();
+                (self.on_update)(PortMappingEvent::Renewed { snapshot });
+                delay
             }
             Err(error) => {
-                on_update(PortMappingEvent::Failed {
+                (self.on_update)(PortMappingEvent::Failed {
                     error: error.to_string(),
                 });
                 warn!(
                     error = %error,
-                    external_addr = %mapping.external_addr,
+                    external_addr = %lease.external_addr(),
                     "Router port-mapping renewal failed; dropping mapping state and retrying"
                 );
-                let failed_mapping = active_mapping.take();
-                publish_snapshot(
-                    &mut published_snapshot,
-                    PortMappingSnapshot::default(),
-                    &mut on_update,
-                );
-                if let Some(mapping) = failed_mapping.as_ref() {
-                    let _ = cleanup_mapping(mapping).await;
-                    on_update(PortMappingEvent::Removed {
-                        external_addr: Some(mapping.external_addr),
+                self.ipv4_failures = self.ipv4_failures.saturating_add(1);
+                if let Some(failed) = self.ipv4.take() {
+                    let _ = failed.release(timeouts).await;
+                    (self.on_update)(PortMappingEvent::Removed {
+                        external_addr: Some(failed.external_addr()),
                     });
                 }
+                Duration::ZERO
             }
         }
     }
 
-    if let Some(mapping) = active_mapping.as_ref() {
-        if let Err(error) = cleanup_mapping(mapping).await {
-            debug!(
-                error = %error,
-                external_addr = %mapping.external_addr,
-                "Best-effort router port-mapping cleanup failed during shutdown"
-            );
+    /// Establishes or renews the IPv6 pinhole. Failures stay at debug: the
+    /// pinhole is an optimisation and most routers lack PCP.
+    async fn step_pinhole(&mut self) -> Duration {
+        let Some(target) = self.plan.ipv6_pinhole else {
+            return DISCOVERY_RETRY_DELAY_MAX;
+        };
+        let timeouts = self.plan.timeouts;
+
+        let Some(lease) = self.pinhole.as_mut() else {
+            return match establish_pcp(
+                target.server,
+                Some(IpAddr::V6(target.client_ip)),
+                self.internal_port,
+                SocketAddr::new(IpAddr::V6(target.client_ip), self.internal_port),
+                self.config,
+                timeouts,
+            )
+            .await
+            {
+                Ok(lease) => {
+                    self.pinhole_failures = 0;
+                    info!(pinhole = %lease.external_addr, "PCP IPv6 firewall pinhole is open");
+                    let delay = renewal_interval(lease.lifetime_secs);
+                    self.pinhole = Some(lease);
+                    let snapshot = self.snapshot();
+                    (self.on_update)(PortMappingEvent::PinholeChanged { snapshot });
+                    delay
+                }
+                Err(error) => {
+                    debug!(error = %error, server = %target.server, "PCP IPv6 pinhole unavailable");
+                    let delay = discovery_retry_delay(self.pinhole_failures);
+                    self.pinhole_failures = self.pinhole_failures.saturating_add(1);
+                    delay
+                }
+            };
+        };
+
+        match lease.renew(self.config, timeouts).await {
+            Ok(changed) => {
+                let delay = renewal_interval(lease.lifetime_secs);
+                if changed {
+                    let snapshot = self.snapshot();
+                    (self.on_update)(PortMappingEvent::PinholeChanged { snapshot });
+                }
+                delay
+            }
+            Err(error) => {
+                debug!(error = %error, "PCP IPv6 pinhole renewal failed; re-requesting");
+                self.pinhole_failures = self.pinhole_failures.saturating_add(1);
+                if let Some(failed) = self.pinhole.take() {
+                    let _ = failed.release(timeouts).await;
+                }
+                let snapshot = self.snapshot();
+                (self.on_update)(PortMappingEvent::PinholeChanged { snapshot });
+                Duration::ZERO
+            }
         }
-        on_update(PortMappingEvent::Removed {
-            external_addr: Some(mapping.external_addr),
-        });
     }
 
-    publish_snapshot(
-        &mut published_snapshot,
-        PortMappingSnapshot::default(),
-        &mut on_update,
-    );
+    /// Re-derive gateways and the pinhole client address. A family whose
+    /// target changed and holds no lease retries at once with a fresh
+    /// backoff.
+    async fn rebuild_plan(&mut self, shutdown: &CancellationToken) {
+        let Some(rebuild) = self.rebuild.as_mut() else {
+            return;
+        };
+        let plan = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            plan = rebuild() => plan,
+        };
+        let gateway = |plan: &MappingPlan<D>| plan.ipv4.as_ref().map(|ipv4| ipv4.gateway);
+        let ipv4_changed = gateway(&plan) != gateway(&self.plan);
+        let pinhole_changed = plan.ipv6_pinhole != self.plan.ipv6_pinhole;
+        debug!(
+            ipv4_changed,
+            pinhole_changed,
+            pinhole = ?plan.ipv6_pinhole,
+            "Rebuilt port-mapping plan after repeated failures"
+        );
+        self.plan = plan;
+        let now = Instant::now();
+        if self.ipv4.is_none() {
+            if ipv4_changed {
+                self.ipv4_failures = 0;
+            }
+            let keep = self.ipv4_due.filter(|_| !ipv4_changed);
+            self.ipv4_due = self.plan.ipv4.as_ref().map(|_| keep.unwrap_or(now));
+        }
+        if self.pinhole.is_none() {
+            if pinhole_changed {
+                self.pinhole_failures = 0;
+            }
+            let keep = self.pinhole_due.filter(|_| !pinhole_changed);
+            self.pinhole_due = self.plan.ipv6_pinhole.map(|_| keep.unwrap_or(now));
+        }
+    }
+
+    /// Graceful shutdown: lifetime-0 deletes for PCP/NAT-PMP,
+    /// `DeletePortMapping` for UPnP.
+    async fn release_all(&mut self) {
+        let timeouts = self.plan.timeouts;
+        if let Some(lease) = self.ipv4.take() {
+            if let Err(error) = lease.release(timeouts).await {
+                debug!(
+                    error = %error,
+                    external_addr = %lease.external_addr(),
+                    "Best-effort router port-mapping cleanup failed during shutdown"
+                );
+            }
+            (self.on_update)(PortMappingEvent::Removed {
+                external_addr: Some(lease.external_addr()),
+            });
+        }
+        if let Some(lease) = self.pinhole.take() {
+            if let Err(error) = lease.release(timeouts).await {
+                debug!(error = %error, "PCP IPv6 pinhole cleanup failed during shutdown");
+            }
+            let snapshot = self.snapshot();
+            (self.on_update)(PortMappingEvent::PinholeChanged { snapshot });
+        }
+    }
+}
+
+fn requested_lifetime(config: PortMappingConfig) -> u32 {
+    if config.lease_duration_secs == 0 {
+        PROTOCOL_DEFAULT_LIFETIME_SECS
+    } else {
+        config.lease_duration_secs
+    }
+}
+
+/// PCP → NAT-PMP → UPnP IGD. PCP/NAT-PMP results with a non-global external
+/// address (CGNAT/double NAT) are deleted and the next protocol is tried.
+async fn establish_ipv4<D>(
+    plan: &Ipv4Plan<D>,
+    config: PortMappingConfig,
+    internal_port: u16,
+    timeouts: ProbeTimeouts,
+) -> Result<Ipv4Lease, PortMappingError>
+where
+    D: GatewayDiscoverer,
+{
+    let mut failures = Vec::new();
+    if let Some(server) = plan.gateway {
+        let suggested = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), internal_port);
+        match establish_pcp(server, None, internal_port, suggested, config, timeouts).await {
+            Ok(lease) => return Ok(Ipv4Lease::Pcp(lease)),
+            // ICMP unreachable: nothing listens on 5351, so NAT-PMP is moot.
+            Err(error @ PortMappingError::Io { .. }) => failures.push(format!("PCP: {error}")),
+            Err(error) => {
+                failures.push(format!("PCP: {error}"));
+                match establish_natpmp(server, internal_port, config, timeouts).await {
+                    Ok(lease) => return Ok(Ipv4Lease::NatPmp(lease)),
+                    Err(error) => failures.push(format!("NAT-PMP: {error}")),
+                }
+            }
+        }
+        debug!(failures = ?failures, "PCP/NAT-PMP unavailable; trying UPnP IGD");
+    }
+
+    match establish_mapping(&plan.upnp, config, internal_port).await {
+        Ok(mapping) => Ok(Ipv4Lease::Upnp(mapping)),
+        Err(error) if failures.is_empty() => Err(error),
+        Err(error) => {
+            failures.push(format!("UPnP IGD: {error}"));
+            Err(PortMappingError::Cascade(failures.join("; ")))
+        }
+    }
+}
+
+async fn connect_gateway_socket(
+    server: SocketAddr,
+    bind_ip: Option<IpAddr>,
+) -> Result<(UdpSocket, IpAddr), PortMappingError> {
+    let io_error = |error: std::io::Error| PortMappingError::Io {
+        server,
+        reason: error.to_string(),
+    };
+    let bind_ip = bind_ip.unwrap_or(match server {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    });
+    let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .map_err(io_error)?;
+    socket.connect(server).await.map_err(io_error)?;
+    let local_ip = socket.local_addr().map_err(io_error)?.ip();
+    let local_ip = match local_ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    Ok((socket, local_ip))
+}
+
+/// Send `request` with retransmission until `decode` accepts a reply.
+/// Malformed and nonce-mismatched datagrams are ignored as stray traffic.
+async fn exchange<T>(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    request: &[u8],
+    timeouts: ProbeTimeouts,
+    decode: impl Fn(&[u8]) -> Result<T, PortMappingError>,
+) -> Result<T, PortMappingError> {
+    let io_error = |error: std::io::Error| PortMappingError::Io {
+        server,
+        reason: error.to_string(),
+    };
+    let mut wait = timeouts.initial;
+    let mut buf = [0u8; PCP_MAX_MESSAGE_LEN];
+    for _ in 0..timeouts.attempts.max(1) {
+        socket.send(request).await.map_err(io_error)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await {
+                Err(_) => break,
+                Ok(Err(error)) => return Err(io_error(error)),
+                Ok(Ok(len)) => match decode(&buf[..len]) {
+                    Err(PortMappingError::Malformed(_) | PortMappingError::NonceMismatch) => {}
+                    other => return other,
+                },
+            }
+        }
+        wait = wait.saturating_mul(2);
+    }
+    Err(PortMappingError::Timeout(server))
+}
+
+/// A PCP `MAP` mapping (IPv4) or firewall pinhole (IPv6).
+struct PcpLease {
+    server: SocketAddr,
+    /// Pinholes must be requested from the address being opened, otherwise
+    /// the server answers `ADDRESS_MISMATCH`.
+    bind_ip: Option<IpAddr>,
+    nonce: [u8; 12],
+    internal_port: u16,
+    external_addr: SocketAddr,
+    lifetime_secs: u32,
+}
+
+async fn pcp_map(
+    server: SocketAddr,
+    bind_ip: Option<IpAddr>,
+    nonce: [u8; 12],
+    internal_port: u16,
+    suggested: SocketAddr,
+    lifetime_secs: u32,
+    timeouts: ProbeTimeouts,
+) -> Result<PcpMapResult, PortMappingError> {
+    let (socket, client_ip) = connect_gateway_socket(server, bind_ip).await?;
+    let request = encode_pcp_map_request(nonce, client_ip, internal_port, suggested, lifetime_secs);
+    exchange(&socket, server, &request, timeouts, |buf| {
+        let result = decode_pcp_map_response(buf, &nonce)?;
+        if result.internal_port != internal_port {
+            return Err(PortMappingError::Malformed(format!(
+                "PCP response for internal port {}",
+                result.internal_port
+            )));
+        }
+        Ok(result)
+    })
+    .await
+}
+
+async fn establish_pcp(
+    server: SocketAddr,
+    bind_ip: Option<IpAddr>,
+    internal_port: u16,
+    suggested: SocketAddr,
+    config: PortMappingConfig,
+    timeouts: ProbeTimeouts,
+) -> Result<PcpLease, PortMappingError> {
+    let nonce: [u8; 12] = rand::random();
+    let result = pcp_map(
+        server,
+        bind_ip,
+        nonce,
+        internal_port,
+        suggested,
+        requested_lifetime(config),
+        timeouts,
+    )
+    .await?;
+    let lease = PcpLease {
+        server,
+        bind_ip,
+        nonce,
+        internal_port,
+        external_addr: result.external_addr,
+        lifetime_secs: result.lifetime_secs,
+    };
+
+    if let Err(error) = validate_pcp_external(
+        result.external_addr,
+        suggested.is_ipv4(),
+        internal_port,
+        config,
+    ) {
+        if let Err(release_error) = lease.release(timeouts).await {
+            debug!(error = %release_error, "Failed to delete rejected PCP mapping");
+        }
+        return Err(error);
+    }
+    Ok(lease)
+}
+
+/// Rules every PCP grant must meet, on establish and on renewal alike.
+fn validate_pcp_external(
+    external: SocketAddr,
+    want_ipv4: bool,
+    internal_port: u16,
+    config: PortMappingConfig,
+) -> Result<(), PortMappingError> {
+    if external.is_ipv4() != want_ipv4 {
+        Err(PortMappingError::Malformed(format!(
+            "PCP assigned {external} for a {} request",
+            if want_ipv4 { "IPv4" } else { "IPv6" }
+        )))
+    } else if !is_globally_routable_advertise_address(external) {
+        Err(PortMappingError::NonGlobalExternal(external))
+    } else if !config.allow_random_external_port && external.port() != internal_port {
+        Err(PortMappingError::PortChanged {
+            requested: internal_port,
+            assigned: external.port(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+impl PcpLease {
+    async fn renew(
+        &mut self,
+        config: PortMappingConfig,
+        timeouts: ProbeTimeouts,
+    ) -> Result<bool, PortMappingError> {
+        let result = pcp_map(
+            self.server,
+            self.bind_ip,
+            self.nonce,
+            self.internal_port,
+            self.external_addr,
+            requested_lifetime(config),
+            timeouts,
+        )
+        .await?;
+        validate_pcp_external(
+            result.external_addr,
+            self.external_addr.is_ipv4(),
+            self.internal_port,
+            config,
+        )?;
+        let changed = result.external_addr != self.external_addr;
+        self.external_addr = result.external_addr;
+        self.lifetime_secs = result.lifetime_secs;
+        Ok(changed)
+    }
+
+    /// RFC 6887 §15: same nonce and internal port, lifetime 0.
+    async fn release(&self, timeouts: ProbeTimeouts) -> Result<(), PortMappingError> {
+        let unspecified = match self.external_addr {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        pcp_map(
+            self.server,
+            self.bind_ip,
+            self.nonce,
+            self.internal_port,
+            SocketAddr::new(unspecified, 0),
+            0,
+            timeouts,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+struct NatPmpLease {
+    server: SocketAddr,
+    internal_port: u16,
+    external_addr: SocketAddr,
+    lifetime_secs: u32,
+}
+
+async fn natpmp_public_ip(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    timeouts: ProbeTimeouts,
+) -> Result<Ipv4Addr, PortMappingError> {
+    exchange(
+        socket,
+        server,
+        &encode_natpmp_public_addr_request(),
+        timeouts,
+        decode_natpmp_public_addr_response,
+    )
+    .await
+}
+
+async fn natpmp_request_map(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    internal_port: u16,
+    suggested_port: u16,
+    lifetime_secs: u32,
+    timeouts: ProbeTimeouts,
+) -> Result<NatPmpMapResult, PortMappingError> {
+    let request = encode_natpmp_map_request(internal_port, suggested_port, lifetime_secs);
+    exchange(socket, server, &request, timeouts, |buf| {
+        let result = decode_natpmp_map_response(buf)?;
+        if result.internal_port != internal_port {
+            return Err(PortMappingError::Malformed(format!(
+                "NAT-PMP response for internal port {}",
+                result.internal_port
+            )));
+        }
+        Ok(result)
+    })
+    .await
+}
+
+async fn establish_natpmp(
+    server: SocketAddr,
+    internal_port: u16,
+    config: PortMappingConfig,
+    timeouts: ProbeTimeouts,
+) -> Result<NatPmpLease, PortMappingError> {
+    let (socket, _) = connect_gateway_socket(server, None).await?;
+    // Checked before mapping so a CGNAT inner address never costs a
+    // mapping on the gateway.
+    let public_ip = natpmp_public_ip(&socket, server, timeouts).await?;
+    let public = SocketAddr::new(IpAddr::V4(public_ip), internal_port);
+    if !is_globally_routable_advertise_address(public) {
+        return Err(PortMappingError::NonGlobalExternal(public));
+    }
+
+    let result = natpmp_request_map(
+        &socket,
+        server,
+        internal_port,
+        internal_port,
+        requested_lifetime(config),
+        timeouts,
+    )
+    .await?;
+    let lease = NatPmpLease {
+        server,
+        internal_port,
+        external_addr: SocketAddr::new(IpAddr::V4(public_ip), result.external_port),
+        lifetime_secs: result.lifetime_secs,
+    };
+    if !config.allow_random_external_port && result.external_port != internal_port {
+        if let Err(release_error) = lease.release(timeouts).await {
+            debug!(error = %release_error, "Failed to delete rejected NAT-PMP mapping");
+        }
+        return Err(PortMappingError::PortChanged {
+            requested: internal_port,
+            assigned: result.external_port,
+        });
+    }
+    Ok(lease)
+}
+
+impl NatPmpLease {
+    async fn renew(
+        &mut self,
+        lifetime_secs: u32,
+        timeouts: ProbeTimeouts,
+    ) -> Result<bool, PortMappingError> {
+        let (socket, _) = connect_gateway_socket(self.server, None).await?;
+        let public_ip = natpmp_public_ip(&socket, self.server, timeouts).await?;
+        let result = natpmp_request_map(
+            &socket,
+            self.server,
+            self.internal_port,
+            self.external_addr.port(),
+            lifetime_secs,
+            timeouts,
+        )
+        .await?;
+        let refreshed = SocketAddr::new(IpAddr::V4(public_ip), result.external_port);
+        if !is_globally_routable_advertise_address(refreshed) {
+            return Err(PortMappingError::NonGlobalExternal(refreshed));
+        }
+        let changed = refreshed != self.external_addr;
+        self.external_addr = refreshed;
+        self.lifetime_secs = result.lifetime_secs;
+        Ok(changed)
+    }
+
+    /// RFC 6886 §3.4: lifetime 0 and external port 0 delete the mapping.
+    async fn release(&self, timeouts: ProbeTimeouts) -> Result<(), PortMappingError> {
+        let (socket, _) = connect_gateway_socket(self.server, None).await?;
+        natpmp_request_map(&socket, self.server, self.internal_port, 0, 0, timeouts)
+            .await
+            .map(|_| ())
+    }
 }
 
 async fn establish_mapping<D>(
@@ -566,18 +1354,6 @@ fn renewal_interval(lease_duration_secs: u32) -> Duration {
         ZERO_LEASE_REFRESH_INTERVAL
     } else {
         Duration::from_secs(u64::from((lease_duration_secs / 2).max(1)))
-    }
-}
-
-fn publish_snapshot<F>(
-    published_snapshot: &mut PortMappingSnapshot,
-    next_snapshot: PortMappingSnapshot,
-    _on_update: &mut F,
-) where
-    F: FnMut(PortMappingEvent),
-{
-    if *published_snapshot != next_snapshot {
-        *published_snapshot = next_snapshot;
     }
 }
 
@@ -934,6 +1710,8 @@ mod tests {
                 snapshot: PortMappingSnapshot {
                     active: true,
                     external_addr: Some("203.0.113.10:31000".parse().expect("valid mapped addr")),
+                    ipv6_pinhole_addr: None,
+                    protocol: Some(PortMappingProtocolKind::UpnpIgd),
                 },
             }
         );
@@ -1176,6 +1954,193 @@ mod tests {
                 .iter()
                 .all(|event| matches!(event, PortMappingEvent::Failed { .. })),
             "discovery failure should remain non-fatal and only publish failure events"
+        );
+    }
+
+    fn failing_upnp_plan(failures: usize, external_ip: &str) -> MappingPlan<TestDiscoverer> {
+        MappingPlan {
+            ipv4: Some(Ipv4Plan {
+                gateway: None,
+                upnp: TestDiscoverer {
+                    gateway: Arc::new(TestGateway::new(
+                        "127.0.0.1:1900".parse().expect("valid gateway"),
+                        external_ip.parse().expect("valid external IP"),
+                    )),
+                    failures_before_success: AtomicUsize::new(failures),
+                },
+            }),
+            ipv6_pinhole: None,
+            timeouts: ProbeTimeouts::default(),
+        }
+    }
+
+    /// After `PLAN_REBUILD_AFTER_FAILURES` consecutive failures the plan is
+    /// rebuilt, so a gateway that changed under us is picked up.
+    #[tokio::test(start_paused = true)]
+    async fn test_plan_rebuilds_after_consecutive_failures() {
+        let rebuilds = Arc::new(AtomicUsize::new(0));
+        let rebuild_count = Arc::clone(&rebuilds);
+        let rebuild: PlanBuilder<TestDiscoverer> = Box::new(move || {
+            rebuild_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { failing_upnp_plan(0, "203.0.113.77") })
+        });
+        let shutdown = CancellationToken::new();
+        let (events, on_update) = collect_events();
+        let task = tokio::spawn(run_mapping_plan(
+            failing_upnp_plan(usize::MAX, "203.0.113.1"),
+            Some(rebuild),
+            PortMappingConfig::default(),
+            31010,
+            shutdown.clone(),
+            on_update,
+        ));
+
+        // Three backoffs (~2 s + 4 s + 8 s, ±25%) of virtual time.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let established = loop {
+            assert!(Instant::now() < deadline, "plan was never rebuilt");
+            let snapshot = events.lock().expect("lock events").clone();
+            if let Some(PortMappingEvent::Established { snapshot }) = snapshot
+                .iter()
+                .find(|event| matches!(event, PortMappingEvent::Established { .. }))
+            {
+                break *snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            established.external_addr,
+            Some("203.0.113.77:31010".parse().expect("valid mapped addr")),
+            "the rebuilt plan's gateway produced the mapping"
+        );
+        shutdown.cancel();
+        task.await.expect("port-mapping task should exit cleanly");
+    }
+
+    #[test]
+    fn test_rebuild_due_every_threshold() {
+        assert!(!rebuild_due(0));
+        assert!(!rebuild_due(PLAN_REBUILD_AFTER_FAILURES - 1));
+        assert!(rebuild_due(PLAN_REBUILD_AFTER_FAILURES));
+        assert!(!rebuild_due(PLAN_REBUILD_AFTER_FAILURES + 1));
+        assert!(rebuild_due(PLAN_REBUILD_AFTER_FAILURES * 2));
+    }
+
+    /// Minimal PCP server answering every MAP with `external` (shared so a
+    /// test can change the grant between requests).
+    async fn spawn_mock_pcp_server(
+        external: Arc<Mutex<SocketAddr>>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind mock PCP");
+        let addr = socket.local_addr().expect("mock PCP addr");
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; PCP_MAX_MESSAGE_LEN];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let Some(request) = pcp::test_support::parse_map_request(&buf[..len]) else {
+                    continue;
+                };
+                let granted = *external.lock().expect("lock external");
+                let response = pcp::test_support::encode_map_response(
+                    request.nonce,
+                    0,
+                    request.internal_port,
+                    granted,
+                    request.lifetime_secs,
+                );
+                let _ = socket.send_to(&response, from).await;
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn test_pcp_renewal_enforces_port_and_family_rules() {
+        let external = Arc::new(Mutex::new(
+            "8.8.4.4:31020".parse::<SocketAddr>().expect("addr"),
+        ));
+        let (server, server_task) = spawn_mock_pcp_server(Arc::clone(&external)).await;
+        let strict = PortMappingConfig {
+            allow_random_external_port: false,
+            ..PortMappingConfig::default()
+        };
+        let timeouts = ProbeTimeouts {
+            initial: Duration::from_millis(200),
+            attempts: 2,
+        };
+        let suggested = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 31020);
+        let mut lease = establish_pcp(server, None, 31020, suggested, strict, timeouts)
+            .await
+            .expect("same-port grant is accepted");
+        assert!(!lease.renew(strict, timeouts).await.expect("renewal ok"));
+
+        // The router moves the mapping to another port on renewal.
+        *external.lock().expect("lock external") = "8.8.4.4:40000".parse().expect("addr");
+        assert!(matches!(
+            lease.renew(strict, timeouts).await,
+            Err(PortMappingError::PortChanged {
+                requested: 31020,
+                assigned: 40000
+            })
+        ));
+        assert_eq!(
+            lease.external_addr,
+            "8.8.4.4:31020".parse::<SocketAddr>().expect("addr"),
+            "a rejected renewal does not adopt the new grant"
+        );
+        let permissive = PortMappingConfig::default();
+        assert!(
+            lease
+                .renew(permissive, timeouts)
+                .await
+                .expect("random port allowed"),
+            "external address changed"
+        );
+
+        // A renewal answered in the other family is rejected.
+        *external.lock().expect("lock external") =
+            "[2001:4860:1:2::10]:40000".parse().expect("addr");
+        assert!(matches!(
+            lease.renew(permissive, timeouts).await,
+            Err(PortMappingError::Malformed(_))
+        ));
+        server_task.abort();
+    }
+
+    /// Cancelling the lifecycle releases its lease before the task ends, so
+    /// a bounded await of its handle on shutdown cleans up the router.
+    #[tokio::test]
+    async fn test_lifecycle_handle_completes_after_releasing_on_shutdown() {
+        let gateway = Arc::new(TestGateway::new(
+            "127.0.0.1:1900".parse().expect("valid gateway"),
+            "203.0.113.12".parse().expect("valid external IP"),
+        ));
+        let discoverer = TestDiscoverer {
+            gateway: Arc::clone(&gateway),
+            failures_before_success: AtomicUsize::new(0),
+        };
+        let shutdown = CancellationToken::new();
+        let (events, on_update) = collect_events();
+        let task = tokio::spawn(run_port_mapping_lifecycle(
+            discoverer,
+            PortMappingConfig::default(),
+            31030,
+            shutdown.clone(),
+            on_update,
+        ));
+        wait_for_events(&events, 1).await;
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("release finishes within the shutdown budget")
+            .expect("port-mapping task should exit cleanly");
+        assert_eq!(
+            gateway
+                .remove_port_calls
+                .lock()
+                .expect("lock remove_port_calls")
+                .clone(),
+            vec![31030]
         );
     }
 

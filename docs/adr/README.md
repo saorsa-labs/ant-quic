@@ -25,6 +25,7 @@ ADRs document significant architectural decisions made in the project. Each reco
 | [ADR-021](ADR-021-unified-multiplexed-udp-socket-and-in-connection-migration.md) | Unified MultiplexedUdpSocket, In-Connection Relay-to-Direct Migration, Single-Process Dual-Port, and Staged Multipath/NAT64 Follow-Ons | Accepted | 2026-11-25 |
 | [ADR-022](ADR-022-standby-masque-relay-failover.md) | Standby MASQUE Relay Failover (`PathStandbyRelayV1 = 0x50C7`) | Proposed | 2026-11-29 |
 | [ADR-023](ADR-023-eclipse-resistant-bootstrap-cache.md) | Eclipse-Resistant Bootstrap Cache Hardening | Proposed | 2026-11-29 |
+| [ADR-024](ADR-024-phase2-self-promoting-relay-dial-back-pcp-nat64.md) | Phase 2 Dual-Stack NAT Traversal — Runtime Relay Serving, Peer Dial-Back, Unified Port Mapping and Default NAT64 | Proposed | 2026-12-02 |
 
 ## ADR Template
 

@@ -370,8 +370,10 @@ pub struct NatConfig {
     /// in-connection relay-to-direct migration (ADR-021 §4). Default: `true`.
     pub in_connection_migration_v1: bool,
 
-    /// Enable opt-in RFC 6052 / RFC 7050 / RFC 8781 `PREF64`/NAT64 IPv4-to-IPv6
-    /// synthesis on IPv6-only networks (ADR-021 Phase 4C). Default: `false`.
+    /// Enable RFC 6052 / RFC 7050 / RFC 8781 `PREF64`/NAT64 IPv4-to-IPv6
+    /// synthesis on IPv6-only networks (ADR-021 Phase 4C). Default: `true`.
+    /// Dials that cannot benefit never resolve a prefix, so it costs nothing
+    /// on hosts with native IPv4 or IPv4/loopback binds.
     pub nat64_synthesis: bool,
 
     /// Retain a validated virtual MASQUE relay path in standby after migrating
@@ -433,7 +435,7 @@ impl Default for NatConfig {
             stateless_retry: crate::StatelessRetryPolicy::Disabled,
             keep_alive_policy: crate::KeepAlivePolicy::Fixed,
             in_connection_migration_v1: true,
-            nat64_synthesis: false,
+            nat64_synthesis: true,
             standby_relay_failover: false,
             standby_relay_ttl: Duration::from_secs(120),
             standby_failover_pto_threshold: 3,
@@ -987,8 +989,8 @@ impl P2pConfigBuilder {
         self
     }
 
-    /// Enable or disable opt-in `PREF64`/NAT64 synthesis on IPv6-only networks
-    /// (ADR-021 Phase 4C). Default: `false`.
+    /// Enable or disable `PREF64`/NAT64 synthesis on IPv6-only networks
+    /// (ADR-021 Phase 4C). Default: `true`.
     pub fn nat64_synthesis(mut self, enabled: bool) -> Self {
         let mut nat = self.nat.unwrap_or_default();
         nat.nat64_synthesis = enabled;
@@ -2213,5 +2215,18 @@ mod tests {
             std::net::SocketAddr::V6(_) => {} // Expected
             std::net::SocketAddr::V4(_) => panic!("Expected IPv6 peer address"),
         }
+    }
+
+    #[test]
+    fn test_nat64_synthesis_defaults_on_and_builder_opts_out() {
+        assert!(NatConfig::default().nat64_synthesis);
+        let default = P2pConfig::builder().build().expect("valid config");
+        assert!(default.nat.nat64_synthesis);
+
+        let off = P2pConfig::builder()
+            .nat64_synthesis(false)
+            .build()
+            .expect("valid config");
+        assert!(!off.nat.nat64_synthesis);
     }
 }

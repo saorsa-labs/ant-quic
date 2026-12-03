@@ -37,7 +37,7 @@ const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc1206949;
 use tracing::{debug, error, info, warn};
 
 use crate::candidate_discovery::{
-    NetworkInterface, NetworkInterfaceDiscovery, ipv6_flags_from_macos_in6_flags,
+    Ipv6AddressType, NetworkInterface, NetworkInterfaceDiscovery, ipv6_flags_from_macos_in6_flags,
     prioritize_ipv6_candidates,
 };
 
@@ -100,6 +100,55 @@ impl Drop for In6FlagSocket {
             libc::close(self.0);
         }
     }
+}
+
+/// Global IPv6 addresses on any interface that are neither temporary,
+/// deprecated nor tentative. Addresses whose flags cannot be read are skipped.
+pub(crate) fn stable_global_ipv6_addresses() -> Vec<Ipv6Addr> {
+    let Some(flag_socket) = In6FlagSocket::open() else {
+        return Vec::new();
+    };
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs only writes the list head; it is freed below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Vec::new();
+    }
+    let mut stable = Vec::new();
+    let mut cursor = head;
+    while !cursor.is_null() {
+        // SAFETY: `cursor` is a node of the getifaddrs list, alive until freeifaddrs.
+        let entry = unsafe { &*cursor };
+        cursor = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is non-null; its family tag names the sockaddr type.
+        if unsafe { (*entry.ifa_addr).sa_family } != libc::AF_INET6 as u8 {
+            continue;
+        }
+        // SAFETY: AF_INET6 entries point at a sockaddr_in6.
+        let sin6 = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in6) };
+        let addr = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+        if Ipv6AddressType::classify(&addr) != Ipv6AddressType::GlobalUnicast
+            || stable.contains(&addr)
+        {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a non-null NUL-terminated string owned by the list.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
+        let Some(flags) = flag_socket
+            .address_flags(&name, sin6)
+            .map(ipv6_flags_from_macos_in6_flags)
+        else {
+            continue;
+        };
+        if !flags.temporary && !flags.deprecated && !flags.tentative {
+            stable.push(addr);
+        }
+    }
+    // SAFETY: `head` came from a successful getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    stable
 }
 
 /// macOS-specific network interface discovery using System Configuration Framework

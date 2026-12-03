@@ -125,9 +125,11 @@ pub use relay_client::{
 };
 pub use relay_server::{
     DatagramResult, MasqueRelayConfig, MasqueRelayServer, MasqueRelayStats, OutboundDatagram,
-    SessionInfo,
+    RelayServiceQuota, SessionInfo,
 };
-pub use relay_session::{RelaySession, RelaySessionConfig, RelaySessionState, RelaySessionStats};
+pub use relay_session::{
+    GlobalRelayRateLimiter, RelaySession, RelaySessionConfig, RelaySessionState, RelaySessionStats,
+};
 pub use relay_socket::{
     APP_DATAGRAM_CONTEXT_ID, DEFAULT_MAX_COMPRESSED_TARGETS, DEFAULT_RELAY_RECV_QUEUE_CAPACITY,
     DEFAULT_RELAY_SEND_QUEUE_CAPACITY, DatagramLaneClaim, DatagramLaneError, ECN_CONTEXT_STRIDE,

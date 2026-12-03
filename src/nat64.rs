@@ -15,13 +15,16 @@
 //! candidates with RFC 6052 IPv6 socket addresses.
 //!
 //! Per ADR-021 Phase 4C:
-//! - Synthesis is opt-in via `P2pConfigBuilder::nat64_synthesis(true)` (default `false`).
+//! - Synthesis is on by default; opt out with `P2pConfigBuilder::nat64_synthesis(false)`.
+//!   Dials that cannot benefit (non-global IPv4 targets, IPv6 targets, IPv4 or
+//!   loopback binds, hosts with native IPv4) never resolve a prefix.
 //! - Synthesis is never performed when the host has native IPv4 reachability or when
 //!   the target peer already has a native IPv6 candidate.
 //! - Original candidates are always retained alongside synthesized addresses so on-link
 //!   IPv4 LAN and loopback reachability are never lost.
-//! - Automatic OS Router Advertisement socket listening and direct relay/coordinator
-//!   dial-path synthesis are staged for Phase 4C-2.
+//! - Synthesis covers multi-candidate direct dials, single-address bootstrap and
+//!   coordinator dials, and MASQUE relay dials. Automatic OS Router Advertisement
+//!   socket listening is not implemented.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -581,6 +584,8 @@ pub struct Nat64PrefixCache {
     positive_ttl: Duration,
     negative_ttl: Duration,
     state: Mutex<Nat64CacheState>,
+    #[cfg(test)]
+    discovery_attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Nat64PrefixCache {
@@ -597,7 +602,16 @@ impl Nat64PrefixCache {
             positive_ttl,
             negative_ttl,
             state: Mutex::new(Nat64CacheState::default()),
+            #[cfg(test)]
+            discovery_attempts: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Number of DNS64 discoveries this cache has started (test-only probe).
+    #[cfg(test)]
+    pub(crate) fn discovery_attempts(&self) -> usize {
+        self.discovery_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Look up the cached discovery outcome for `fingerprint` at `now`.
@@ -873,6 +887,9 @@ impl Nat64PrefixCache {
         if remaining.is_zero() {
             return None;
         }
+        #[cfg(test)]
+        self.discovery_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let discovered = match tokio::time::timeout(remaining, discover()).await {
             Ok(Ok(prefix)) => prefix,
             Ok(Err(err)) => {
@@ -1282,6 +1299,7 @@ mod tests {
             assert_eq!(h.await.expect("join"), Some(Nat64Prefix::WELL_KNOWN));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.discovery_attempts(), 1);
     }
 
     #[tokio::test]
