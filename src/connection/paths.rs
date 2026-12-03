@@ -565,10 +565,9 @@ impl PathResponses {
             remote,
             local_slot,
         };
-        let existing = self
-            .pending
-            .iter_mut()
-            .find(|x| x.remote == remote && x.local_slot == local_slot);
+        let existing = self.pending.iter_mut().find(|x| {
+            crate::shared::same_socket_addr(x.remote, remote) && x.local_slot == local_slot
+        });
         if let Some(existing) = existing {
             // Update a queued response
             if existing.packet <= packet {
@@ -591,7 +590,9 @@ impl PathResponses {
         local_slot: SocketSlotId,
     ) -> Option<(u64, SocketAddr, SocketSlotId)> {
         let response = *self.pending.last()?;
-        if response.remote == remote && response.local_slot == local_slot {
+        if crate::shared::same_socket_addr(response.remote, remote)
+            && response.local_slot == local_slot
+        {
             // We don't bother searching further because we expect that the on-path response will
             // get drained in the immediate future by a call to `pop_on_path`
             return None;
@@ -606,7 +607,9 @@ impl PathResponses {
         local_slot: SocketSlotId,
     ) -> Option<u64> {
         let response = *self.pending.last()?;
-        if response.remote != remote || response.local_slot != local_slot {
+        if !crate::shared::same_socket_addr(response.remote, remote)
+            || response.local_slot != local_slot
+        {
             // We don't bother searching further because we expect that the off-path response will
             // get drained in the immediate future by a call to `pop_off_path`
             return None;

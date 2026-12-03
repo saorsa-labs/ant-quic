@@ -245,6 +245,27 @@ pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Normalize an IP address by unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4.
+#[inline]
+pub fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Compare two socket addresses after unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+#[inline]
+pub fn same_socket_addr(a: SocketAddr, b: SocketAddr) -> bool {
+    normalize_socket_addr(a) == normalize_socket_addr(b)
+}
+
+/// Compare two IP addresses after unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+#[inline]
+pub fn same_ip(a: IpAddr, b: IpAddr) -> bool {
+    normalize_ip_addr(a) == normalize_ip_addr(b)
+}
+
 /// Return the dual-stack alternate of a socket address.
 ///
 /// For an IPv4 address, returns its IPv4-mapped IPv6 form (::ffff:a.b.c.d).
