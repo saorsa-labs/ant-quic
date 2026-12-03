@@ -190,10 +190,13 @@ mod dial_back;
 mod host_addrs;
 /// First-party mDNS discovery state and query types
 pub mod mdns;
+mod network_monitor;
 /// Unified events for P2P nodes
 pub mod node_event;
 mod peer_directory;
 mod port_mapping;
+mod relay_punch;
+mod symmetric_spray;
 
 /// Reachability scope and traversal metadata shared across APIs
 pub mod reachability;

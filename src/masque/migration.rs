@@ -153,6 +153,11 @@ pub struct MigrationStats {
     pub paths_probed: AtomicU64,
     /// Average migration time (ms)
     pub avg_migration_time_ms: AtomicU64,
+    /// `AQPM` exchanges the peer accepted (ADR-025)
+    pub relay_punch_coordinated: AtomicU64,
+    /// `AQPM` exchanges that fell back to unilateral probing (declined,
+    /// unanswered, or a peer without `AQPM`)
+    pub relay_punch_fallbacks: AtomicU64,
 }
 
 impl MigrationStats {

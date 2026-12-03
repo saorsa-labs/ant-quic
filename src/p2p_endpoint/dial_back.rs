@@ -10,6 +10,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -193,7 +194,48 @@ impl P2pEndpoint {
             %scope,
             "dial-back probe confirmed direct inbound reachability"
         );
+        if scope == ReachabilityScope::Global {
+            let flag = if verified.probed_addr.is_ipv4() {
+                &self.inbound_direct_verified_v4
+            } else {
+                &self.inbound_direct_verified_v6
+            };
+            flag.store(true, Ordering::Release);
+            self.apply_inbound_direct_verified_to_all();
+        }
         true
+    }
+
+    /// Current per-family inbound-verified flags (ADR-025 keep-alive).
+    pub(super) fn inbound_direct_verified_flags(&self) -> (bool, bool) {
+        (
+            self.inbound_direct_verified_v4.load(Ordering::Acquire),
+            self.inbound_direct_verified_v6.load(Ordering::Acquire),
+        )
+    }
+
+    /// Apply the per-family flags to one connection.
+    pub(super) fn apply_inbound_direct_verified(&self, connection: &crate::high_level::Connection) {
+        let (v4, v6) = self.inbound_direct_verified_flags();
+        connection.set_inbound_direct_verified(v4, v6);
+    }
+
+    /// Apply the per-family flags to every open connection, survivors
+    /// included.
+    pub(super) fn apply_inbound_direct_verified_to_all(&self) {
+        for (_, connection) in self.inner.all_open_connections() {
+            self.apply_inbound_direct_verified(&connection);
+        }
+    }
+
+    /// Forget proven reachability (network change) on the endpoint and on
+    /// every open connection.
+    pub(super) fn clear_inbound_direct_verified(&self) {
+        self.inbound_direct_verified_v4
+            .store(false, Ordering::Release);
+        self.inbound_direct_verified_v6
+            .store(false, Ordering::Release);
+        self.apply_inbound_direct_verified_to_all();
     }
 
     pub(super) fn spawn_dial_back_responder(
@@ -214,7 +256,7 @@ impl P2pEndpoint {
         ));
     }
 
-    fn is_loopback_only(&self) -> bool {
+    pub(super) fn is_loopback_only(&self) -> bool {
         let configured = self
             .config
             .bind_addr

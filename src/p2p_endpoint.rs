@@ -57,8 +57,10 @@ mod fallback_candidates_tests;
 #[cfg(all(test, feature = "network-discovery"))]
 mod late_direct_tests;
 mod nat64_dial;
+mod network_monitor;
 #[cfg(test)]
 mod relay_opt_out_tests;
+mod relay_punch;
 mod socket_binding;
 
 use std::collections::hash_map::DefaultHasher;
@@ -68,7 +70,7 @@ use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex as ParkingMutex, RwLock as ParkingRwLock};
@@ -1825,6 +1827,9 @@ pub struct P2pEndpoint {
     /// Loopback otherwise always connects directly (ADR-019 tests).
     #[cfg(test)]
     force_relay_stage: Arc<std::sync::atomic::AtomicBool>,
+    /// Test hook: skip `AQPM` coordination (negative controls and
+    /// topologies that hide the peer's real address behind a proxy, ADR-025).
+    disable_relay_punch: Arc<std::sync::atomic::AtomicBool>,
 
     /// #374: Happy Eyeballs v3 memory of a broken IPv6 path on the current
     /// network, shared by every direct dual-stack race of this endpoint.
@@ -1915,6 +1920,16 @@ pub struct P2pEndpoint {
 
     /// Port-mapping task; awaited on shutdown so router leases are released.
     port_mapping_task: Arc<ParkingMutex<Option<tokio::task::JoinHandle<()>>>>,
+
+    /// Wakes the port-mapping task to rediscover the gateway and renew now
+    /// (network change, ADR-025).
+    port_mapping_wake: Arc<tokio::sync::Notify>,
+
+    /// A Global dial-back proved unsolicited inbound IPv4 / IPv6
+    /// reachability; applied to every connection when its reader starts and
+    /// cleared on a network change (ADR-025 keep-alive).
+    inbound_direct_verified_v4: Arc<AtomicBool>,
+    inbound_direct_verified_v6: Arc<AtomicBool>,
 
     /// First-party mDNS runtime state.
     mdns_state: Arc<ParkingRwLock<MdnsSnapshot>>,
@@ -4592,6 +4607,7 @@ impl P2pEndpoint {
             late_direct_gate: Arc::default(),
             #[cfg(test)]
             force_relay_stage: Arc::default(),
+            disable_relay_punch: Arc::default(),
             family_health: Arc::default(),
             nat64_cache: Arc::default(),
             inner: inner_arc,
@@ -4616,6 +4632,9 @@ impl P2pEndpoint {
             manual_known_peer_udp_addrs: Arc::new(RwLock::new(Vec::new())),
             port_mapping_state: Arc::new(ParkingRwLock::new(PortMappingSnapshot::default())),
             port_mapping_task: Arc::new(ParkingMutex::new(None)),
+            port_mapping_wake: Arc::new(tokio::sync::Notify::new()),
+            inbound_direct_verified_v4: Arc::default(),
+            inbound_direct_verified_v6: Arc::default(),
             mdns_state: Arc::new(ParkingRwLock::new(MdnsSnapshot::default())),
             mdns_auto_connect_inflight: Arc::new(ParkingRwLock::new(HashSet::new())),
             direct_path_statuses,
@@ -4671,6 +4690,8 @@ impl P2pEndpoint {
         endpoint.spawn_port_mapping_task();
         endpoint.spawn_mdns_task();
         endpoint.spawn_dial_back_task();
+        endpoint.install_relay_punch_evidence_source();
+        endpoint.spawn_network_monitor_task();
         endpoint.spawn_proactive_relay_manager();
         // #368: give the inner endpoint a reader-liveness probe (we own
         // reader_handles) and start the orphan-connection janitor.
@@ -4701,6 +4722,43 @@ impl P2pEndpoint {
         self.inner
             .get_connection(peer_id)
             .map_err(EndpointError::NatTraversal)
+    }
+
+    /// Test hook: skip `AQPM` coordination so relay-to-direct migration
+    /// probes unilaterally (ADR-025 negative controls).
+    #[doc(hidden)]
+    pub fn set_relay_punch_disabled_for_testing(&self, disabled: bool) {
+        self.disable_relay_punch.store(disabled, Ordering::Relaxed);
+    }
+
+    /// Test hook: advertise exactly `candidates` in `AQPM` messages instead
+    /// of the observed, mapped and bound addresses (`None` restores them).
+    /// Lets a loopback test place a peer behind a simulated NAT.
+    #[doc(hidden)]
+    pub fn set_relay_punch_candidates_for_testing(&self, candidates: Option<Vec<SocketAddr>>) {
+        if let Some(state) = self.inner.relay_punch_state() {
+            state.set_candidate_override(candidates);
+        }
+    }
+
+    /// Test hook: MASQUE relay-socket lane counts over active relay
+    /// sessions, `(datagrams_sent, stream_frames_sent,
+    /// sessions_with_datagram_mux_v1)`.
+    #[doc(hidden)]
+    pub fn relay_lane_counts_for_testing(&self) -> (u64, u64, usize) {
+        self.inner.relay_socket_lane_counts()
+    }
+
+    /// Test hook: relay-punch opener packets `(sent, refused)` by this
+    /// endpoint's socket.
+    #[doc(hidden)]
+    pub fn relay_punch_opener_counts_for_testing(&self) -> (u64, u64) {
+        self.inner.relay_punch_state().map_or((0, 0), |state| {
+            (
+                state.openers_sent.load(Ordering::Relaxed),
+                state.openers_refused.load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// Get the local bind address
@@ -6199,6 +6257,7 @@ impl P2pEndpoint {
         let probe_timeout = config.validation_timeout.max(Duration::from_millis(100));
         let max_attempts = config.max_attempts.max(1);
         let started = Instant::now();
+        let mut last_coordination: Option<Instant> = None;
 
         if !self
             .relay_migration_wait(config.initial_delay, &relayed)
@@ -6226,7 +6285,26 @@ impl P2pEndpoint {
                 && relayed.local_slot().is_virtual()
             {
                 let mut migrations = relayed.subscribe_path_migrations();
-                let probe_targets: Vec<(SocketAddr, crate::SocketSlotId)> = candidates
+                // ADR-025: coordinate the punch over the relayed connection
+                // so the peer opens its NAT / firewall toward us first. The
+                // responder rate-limits per peer, so attempts inside its
+                // window go straight to unilateral probing.
+                let coordinate = last_coordination.is_none_or(|at| {
+                    at.elapsed() >= crate::relay_punch::RELAY_PUNCH_PER_PEER_INTERVAL
+                });
+                let coordinated = if coordinate {
+                    last_coordination = Some(Instant::now());
+                    self.coordinate_relay_punch(&relayed, peer_id, relay_addr, attempt, &candidates)
+                        .await
+                } else {
+                    None
+                };
+                if !self.relay_is_live_connection(&peer_id, &relayed) {
+                    return;
+                }
+                let probe_targets: Vec<(SocketAddr, crate::SocketSlotId)> = coordinated
+                    .as_deref()
+                    .unwrap_or(&candidates)
                     .iter()
                     .take(crate::MAX_CONCURRENT_PROBE_PATHS)
                     .map(|&addr| (addr, crate::SocketSlotId::PRIMARY))
@@ -7315,6 +7393,14 @@ impl P2pEndpoint {
                         relay_reserve,
                         caller_deadline.map(|deadline| deadline.saturating_duration_since(now)),
                     );
+                    // A zero budget must not reach `timeout(ZERO, race)`: that
+                    // still polls the race once, so whether a loopback
+                    // handshake wins depends on scheduling.
+                    if direct_timeout.is_zero() {
+                        debug!("Direct stage has no budget; advancing to the next stage");
+                        strategy.skip_direct_stages("No direct budget");
+                        continue;
+                    }
                     let handshake_timeout = self
                         .config
                         .timeouts
@@ -8987,6 +9073,15 @@ impl P2pEndpoint {
         // reason as the app magic below.
         if prefix.starts_with(crate::dial_back::DIAL_BACK_STREAM_MAGIC) {
             Self::spawn_dial_back_responder(inner, connection, peer_id, send, recv, prefix);
+            return true;
+        }
+
+        // Coordinated relay punch (ADR-025), served off the reader for the
+        // same reason as dial-back.
+        if prefix.starts_with(&crate::relay_punch::RELAY_PUNCH_MAGIC) {
+            Self::spawn_relay_punch_responder(
+                inner, connection, peer_id, send, recv, prefix, shutdown,
+            );
             return true;
         }
 
@@ -13234,6 +13329,7 @@ impl P2pEndpoint {
             internal_port,
             scope,
             self.shutdown.clone(),
+            Arc::clone(&self.port_mapping_wake),
             move |event| endpoint.apply_port_mapping_event(event),
         );
         *self.port_mapping_task.lock() = Some(task);
@@ -13574,6 +13670,14 @@ impl P2pEndpoint {
         };
 
         self.reconcile_relay_with_router_mappings();
+        if let Some(state) = self.inner.relay_punch_state() {
+            state.set_mapped_addrs(
+                effective
+                    .external_addr
+                    .into_iter()
+                    .chain(effective.ipv6_pinhole_addr),
+            );
+        }
 
         if let Some(previous_pinhole) = previous_pinhole
             && effective.ipv6_pinhole_addr != Some(previous_pinhole)
@@ -13704,6 +13808,7 @@ impl P2pEndpoint {
         connection: crate::high_level::Connection,
         mode: ReaderStartMode,
     ) -> ReaderStart {
+        self.apply_inbound_direct_verified(&connection);
         let data_tx = self.data_tx.clone();
         let data_tx_diagnostics = Arc::clone(&self.data_tx_diagnostics);
         let stream_read_errors_survived = Arc::clone(&self.stream_read_errors_survived);
@@ -14998,6 +15103,7 @@ impl Clone for P2pEndpoint {
             late_direct_gate: Arc::clone(&self.late_direct_gate),
             #[cfg(test)]
             force_relay_stage: Arc::clone(&self.force_relay_stage),
+            disable_relay_punch: Arc::clone(&self.disable_relay_punch),
             family_health: Arc::clone(&self.family_health),
             nat64_cache: Arc::clone(&self.nat64_cache),
             inner: Arc::clone(&self.inner),
@@ -15022,6 +15128,9 @@ impl Clone for P2pEndpoint {
             manual_known_peer_udp_addrs: Arc::clone(&self.manual_known_peer_udp_addrs),
             port_mapping_state: Arc::clone(&self.port_mapping_state),
             port_mapping_task: Arc::clone(&self.port_mapping_task),
+            port_mapping_wake: Arc::clone(&self.port_mapping_wake),
+            inbound_direct_verified_v4: Arc::clone(&self.inbound_direct_verified_v4),
+            inbound_direct_verified_v6: Arc::clone(&self.inbound_direct_verified_v6),
             mdns_state: Arc::clone(&self.mdns_state),
             mdns_auto_connect_inflight: Arc::clone(&self.mdns_auto_connect_inflight),
             direct_path_statuses: Arc::clone(&self.direct_path_statuses),
@@ -19666,6 +19775,7 @@ mod tests {
             let a = node(v4_loopback(), Some(fast_migration(2))).await;
             let a_addr = localhost_addr(a.local_addr().expect("a addr"));
             let (target, dropped, proxy) = filtering_proxy(b_addr, a_addr).await;
+            a.disable_relay_punch.store(true, Ordering::Relaxed);
             let pumps = [accept_pump(&b), accept_pump(&relay)];
 
             let (conn, _) = tokio::time::timeout(
@@ -19751,6 +19861,7 @@ mod tests {
             let a = node(v4_loopback(), Some(fast_migration(10_000))).await;
             let a_addr = localhost_addr(a.local_addr().expect("a addr"));
             let (target, _dropped, proxy) = filtering_proxy(b_addr, a_addr).await;
+            a.disable_relay_punch.store(true, Ordering::Relaxed);
             let pumps = [accept_pump(&b), accept_pump(&relay)];
 
             tokio::time::timeout(
@@ -19775,6 +19886,131 @@ mod tests {
             assert_eq!(a.migration_stats().successful.load(Ordering::Relaxed), 0);
 
             proxy.abort();
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            relay.shutdown().await;
+        }
+
+        /// ADR-025: the `AQPM` responder answers with its candidates and
+        /// sends opener datagrams that the initiator's socket consumes and
+        /// remembers; a request inside the responder's per-peer window is
+        /// declined and the initiator falls back to unilateral probing.
+        #[tokio::test]
+        async fn relay_punch_exchange_learns_openers_and_falls_back_when_declined() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+            let b = node(v4_loopback(), None).await;
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let a = node(v4_loopback(), None).await;
+            let pumps = [accept_pump(&b), accept_pump(&relay)];
+
+            a.connect_with_fallback(Some(b_addr), None, Some(relay_only(relay_addr)), Some(b_id))
+                .await
+                .expect("relay connect");
+            let relayed = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("relayed connection live");
+            assert!(relayed.local_slot().is_virtual());
+
+            let started = Instant::now();
+            let stale = ["127.0.0.1:9".parse().expect("addr")];
+            let targets = a
+                .coordinate_relay_punch(&relayed, b_id, relay_addr, 1, &stale)
+                .await
+                .expect("responder accepts");
+            assert!(
+                targets.contains(&b_addr),
+                "responder candidate: {targets:?}"
+            );
+            assert!(targets.len() <= crate::MAX_CONCURRENT_PROBE_PATHS);
+            assert_eq!(targets.last(), Some(&stale[0]), "stale candidates last");
+            let state = a.inner.relay_punch_state().expect("relay punch state");
+            eventually("B's openers reach A's socket", || {
+                state
+                    .openers
+                    .sources_from(started, Duration::from_secs(5), |source| source == b_addr)
+                    .contains(&b_addr)
+            })
+            .await;
+            assert!(
+                relayed.close_reason().is_none(),
+                "openers never disturb QUIC"
+            );
+
+            assert!(
+                a.coordinate_relay_punch(&relayed, b_id, relay_addr, 2, &stale)
+                    .await
+                    .is_none(),
+                "inside the per-peer window the responder declines"
+            );
+            let stats = a.migration_stats();
+            assert_eq!(stats.relay_punch_coordinated.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.relay_punch_fallbacks.load(Ordering::Relaxed), 1);
+
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            relay.shutdown().await;
+        }
+
+        /// H1: the responder sends no opener to an IP the requester names
+        /// but the responder holds no evidence for, even when the requester
+        /// claims a Symmetric NAT.
+        #[tokio::test]
+        async fn relay_punch_responder_refuses_third_party_targets() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+            let b = node(v4_loopback(), None).await;
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let a = node(v4_loopback(), None).await;
+            let pumps = [accept_pump(&b), accept_pump(&relay)];
+
+            a.connect_with_fallback(Some(b_addr), None, Some(relay_only(relay_addr)), Some(b_id))
+                .await
+                .expect("relay connect");
+            let relayed = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("relayed connection live");
+            let b_state = b.inner.relay_punch_state().expect("relay punch state");
+            let sent_before = b_state.openers_sent.load(Ordering::Relaxed);
+
+            let request = crate::relay_punch::RelayPunchRequest {
+                round: 1,
+                rtt_ms: 20,
+                local_nat_type: crate::relay_punch::nat_type_code(
+                    crate::node_status::NatType::Symmetric,
+                ),
+                candidates: vec![
+                    "203.0.113.66:443".parse().expect("victim"),
+                    "203.0.113.66:444".parse().expect("victim"),
+                ],
+            };
+            let response = crate::relay_punch::request_relay_punch(&relayed, &request)
+                .await
+                .expect("responder answers");
+            assert!(response.accepted);
+            eventually("B counts the refused candidates", || {
+                b_state.openers_refused.load(Ordering::Relaxed) >= 2
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                b_state.openers_sent.load(Ordering::Relaxed),
+                sent_before,
+                "no opener or spray reaches an unverified IP"
+            );
+
             for pump in pumps {
                 pump.abort();
             }

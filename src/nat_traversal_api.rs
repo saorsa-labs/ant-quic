@@ -8497,6 +8497,30 @@ impl NatTraversalEndpoint {
             .map(|mux| mux.dial_back_state())
     }
 
+    /// Relay-punch state of the unified socket, when one is attached.
+    pub(crate) fn relay_punch_state(&self) -> Option<Arc<crate::relay_punch::RelayPunchState>> {
+        self.multiplexed_socket
+            .read()
+            .as_ref()
+            .map(|mux| mux.relay_punch_state())
+    }
+
+    /// Actual bound physical addresses: the unified socket's slots when one
+    /// is attached, otherwise the configured bind addresses.
+    pub(crate) fn physical_local_addrs(&self) -> Vec<SocketAddr> {
+        match self.multiplexed_socket.read().as_ref() {
+            Some(mux) => mux.physical_local_addrs(),
+            None => self.bound_socket_addrs(),
+        }
+    }
+
+    /// The unified socket, when one is attached.
+    pub(crate) fn multiplexed_socket(
+        &self,
+    ) -> Option<Arc<crate::high_level::MultiplexedUdpSocket>> {
+        self.multiplexed_socket.read().clone()
+    }
+
     /// Return whether this endpoint owns a unified `MultiplexedUdpSocket`.
     #[cfg(test)]
     pub(crate) fn has_multiplexed_socket(&self) -> bool {
@@ -8993,6 +9017,27 @@ impl NatTraversalEndpoint {
     /// Get active relay sessions
     pub fn relay_sessions(&self) -> Arc<dashmap::DashMap<SocketAddr, RelaySession>> {
         self.relay_sessions.clone()
+    }
+
+    /// MASQUE relay-socket lane counts summed over active relay sessions:
+    /// `(datagrams_sent, stream_frames_sent, sessions_with_datagram_mux_v1)`.
+    pub(crate) fn relay_socket_lane_counts(&self) -> (u64, u64, usize) {
+        let mut datagrams = 0u64;
+        let mut stream_frames = 0u64;
+        let mut mux_v1 = 0usize;
+        for entry in self.relay_sessions.iter() {
+            let session = entry.value();
+            if session.connection.supports_datagram_mux_v1() {
+                mux_v1 += 1;
+            }
+            if let Some(socket) = session.relay_socket.as_ref() {
+                let stats = socket.stats();
+                datagrams = datagrams.saturating_add(stats.datagrams_sent.load(Ordering::Relaxed));
+                stream_frames =
+                    stream_frames.saturating_add(stats.stream_frames_sent.load(Ordering::Relaxed));
+            }
+        }
+        (datagrams, stream_frames, mux_v1)
     }
 
     /// Best-effort runtime metrics for the embedded relay server.
@@ -11555,6 +11600,35 @@ impl NatTraversalEndpoint {
                 peers.remove(&connection.remote_address());
             }
         }))
+    }
+
+    /// Every open tracked connection (winner and survivors) of every peer.
+    pub(crate) fn all_open_connections(&self) -> Vec<(PeerId, InnerConnection)> {
+        self.connection_lifecycle
+            .read()
+            .iter()
+            .flat_map(|(peer_id, entries)| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.is_open())
+                    .map(|entry| (*peer_id, entry.connection.clone()))
+            })
+            .collect()
+    }
+
+    /// Open tracked connections (winner and survivors) of `peer_id`.
+    pub(crate) fn open_connections_for(&self, peer_id: &PeerId) -> Vec<InnerConnection> {
+        self.connection_lifecycle
+            .read()
+            .get(peer_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.is_open())
+                    .map(|entry| entry.connection.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// List all active connections

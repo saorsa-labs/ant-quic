@@ -1050,6 +1050,22 @@ impl P2pConfigBuilder {
         self
     }
 
+    /// Opt in to the ADR-025 traversal set: [`RelayForwardMode::Hybrid`],
+    /// automatic relay-to-direct migration (`auto_migrate`) and standby relay
+    /// failover. Other migration settings already set are kept.
+    ///
+    /// The defaults stay conservative until the 1,280 B MTU soak passes.
+    pub fn phase3_traversal_defaults(self) -> Self {
+        let mut migration = self
+            .migration
+            .clone()
+            .unwrap_or_else(P2pConfig::default_migration_config);
+        migration.auto_migrate = true;
+        self.relay_forward_mode(RelayForwardMode::Hybrid)
+            .standby_relay_failover(true)
+            .migration(migration)
+    }
+
     /// Set the requested router port-mapping lease duration in seconds.
     pub fn port_mapping_lease_duration_secs(mut self, lease_duration_secs: u32) -> Self {
         let mut nat = self.nat.unwrap_or_default();
@@ -1542,6 +1558,30 @@ fn deserialize_keypair(data: &[u8]) -> Result<(MlDsaPublicKey, MlDsaSecretKey), 
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    /// ADR-025: Wave 3/4 stay opt-in; the Phase 3 builder turns them on
+    /// together and keeps other migration settings.
+    #[test]
+    fn phase3_traversal_defaults_are_opt_in() {
+        let default = P2pConfig::builder().build().expect("valid config");
+        assert_eq!(default.nat.relay_forward_mode, RelayForwardMode::Stream);
+        assert!(!default.nat.standby_relay_failover);
+        assert!(!default.migration.auto_migrate);
+
+        let custom = MigrationConfig {
+            max_attempts: 7,
+            ..P2pConfig::default_migration_config()
+        };
+        let phase3 = P2pConfig::builder()
+            .migration(custom)
+            .phase3_traversal_defaults()
+            .build()
+            .expect("valid config");
+        assert_eq!(phase3.nat.relay_forward_mode, RelayForwardMode::Hybrid);
+        assert!(phase3.nat.standby_relay_failover);
+        assert!(phase3.migration.auto_migrate);
+        assert_eq!(phase3.migration.max_attempts, 7);
+    }
 
     /// ADR-019 Validation 1: relay serving defaults on, the builder sets it,
     /// and `to_nat_config` keeps `false`.

@@ -176,6 +176,11 @@ pub struct Connection {
     /// The "real" local IP address which was was used to receive the initial packet.
     /// This is only populated for the server case, and if known
     local_ip: Option<IpAddr>,
+    /// A dial-back probe proved unsolicited inbound reachability for IPv4 /
+    /// IPv6; set by the endpoint (ADR-025 keep-alive safety). Kept per family
+    /// so the flag follows a migration to a path of the other family.
+    inbound_verified_v4: bool,
+    inbound_verified_v6: bool,
     path: PathData,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
@@ -626,6 +631,8 @@ impl Connection {
             path: PathData::new(remote, local_slot, allow_mtud, None, now, &config),
             allow_mtud,
             local_ip,
+            inbound_verified_v4: false,
+            inbound_verified_v6: false,
             prev_path: None,
             state,
             side: connection_side,
@@ -4016,10 +4023,11 @@ impl Connection {
         let class = match self.config.keep_alive_policy {
             crate::config::KeepAlivePolicy::Fixed => return self.config.keep_alive_interval,
             crate::config::KeepAlivePolicy::PathAdaptive(_) => {
-                crate::config::classify_keep_alive_path(
+                crate::config::classify_keep_alive_path_with_reachability(
                     self.path.remote,
                     self.observed_address(),
                     self.local_ip,
+                    self.inbound_direct_verified(),
                 )
             }
         };
@@ -4029,6 +4037,25 @@ impl Connection {
             class,
             self.idle_timeout,
         )
+    }
+
+    fn inbound_direct_verified(&self) -> bool {
+        let remote = crate::shared::normalize_socket_addr(self.path.remote);
+        if remote.is_ipv4() {
+            self.inbound_verified_v4
+        } else {
+            self.inbound_verified_v6
+        }
+    }
+
+    /// Record per family whether unsolicited inbound reachability was
+    /// proven, re-arming the keep-alive timer when the class may change.
+    pub fn set_inbound_direct_verified(&mut self, ipv4: bool, ipv6: bool, now: Instant) {
+        if (self.inbound_verified_v4, self.inbound_verified_v6) != (ipv4, ipv6) {
+            self.inbound_verified_v4 = ipv4;
+            self.inbound_verified_v6 = ipv6;
+            self.reset_keep_alive(now);
+        }
     }
 
     fn reset_cid_retirement(&mut self) {

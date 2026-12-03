@@ -410,6 +410,17 @@ impl ConnectionStrategy {
         }
     }
 
+    /// Record one direct-stage error and go straight to hole punching,
+    /// skipping the IPv6 stage (the direct stages have no time budget).
+    pub(crate) fn skip_direct_stages(&mut self, error: impl Into<String>) {
+        self.errors.push(ConnectionAttemptError {
+            method: AttemptedMethod::DirectIPv4,
+            error: error.into(),
+            timestamp: Instant::now(),
+        });
+        self.transition_to_holepunch_internal();
+    }
+
     /// Record an error and transition to hole-punching stage
     pub fn transition_to_holepunch(&mut self, error: impl Into<String>) {
         self.errors.push(ConnectionAttemptError {
@@ -616,6 +627,33 @@ mod tests {
         assert_eq!(config.ipv4_timeout, Duration::from_secs(3));
         assert_eq!(config.max_holepunch_rounds, 5);
         assert!(!config.ipv6_enabled);
+    }
+
+    /// Low #2: a zero direct budget makes one clean transition, with one
+    /// error and no spurious `DirectIPv6` entry, whether IPv6 is on or off.
+    #[test]
+    fn skip_direct_stages_makes_one_transition() {
+        let coordinator: SocketAddr = "203.0.113.1:9000".parse().expect("addr");
+        for ipv6 in [true, false] {
+            let mut strategy = ConnectionStrategy::new(
+                StrategyConfig::default()
+                    .with_ipv6_enabled(ipv6)
+                    .with_coordinator(coordinator),
+            );
+            strategy.skip_direct_stages("No direct budget");
+            assert!(
+                matches!(
+                    strategy.current_stage(),
+                    ConnectionStage::HolePunching { round: 1, .. }
+                ),
+                "ipv6={ipv6}"
+            );
+            assert_eq!(strategy.errors().len(), 1);
+            assert!(matches!(
+                strategy.errors()[0].method,
+                AttemptedMethod::DirectIPv4
+            ));
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod natpmp;
 mod pcp;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -386,6 +387,7 @@ pub(crate) fn spawn_best_effort_port_mapping<F>(
     internal_port: u16,
     scope: PortMappingScope,
     shutdown: CancellationToken,
+    wake: Arc<tokio::sync::Notify>,
     on_update: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -404,6 +406,7 @@ where
             config,
             internal_port,
             shutdown,
+            Some(wake),
             on_update,
         )
         .await;
@@ -492,7 +495,7 @@ async fn run_port_mapping_lifecycle<D, F>(
         ipv6_pinhole: None,
         timeouts: ProbeTimeouts::default(),
     };
-    run_mapping_plan(plan, None, config, internal_port, shutdown, on_update).await;
+    run_mapping_plan(plan, None, config, internal_port, shutdown, None, on_update).await;
 }
 
 async fn run_mapping_plan<D, F>(
@@ -501,6 +504,7 @@ async fn run_mapping_plan<D, F>(
     config: PortMappingConfig,
     internal_port: u16,
     shutdown: CancellationToken,
+    wake: Option<Arc<tokio::sync::Notify>>,
     on_update: F,
 ) where
     D: GatewayDiscoverer,
@@ -543,22 +547,40 @@ async fn run_mapping_plan<D, F>(
             }
             continue;
         }
-        let Some(next) = [lifecycle.ipv4_due, lifecycle.pinhole_due]
+        let next = [lifecycle.ipv4_due, lifecycle.pinhole_due]
             .into_iter()
             .flatten()
-            .min()
-        else {
-            shutdown.cancelled().await;
-            break;
-        };
-        tokio::select! {
+            .min();
+        let woken = tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep_until(next) => {}
+            _ = sleep_until_opt(next) => false,
+            _ = notified_opt(wake.as_deref()) => true,
+        };
+        if woken {
+            lifecycle.refresh_now(&shutdown).await;
         }
     }
 
     lifecycle.release_all().await;
 }
+
+async fn sleep_until_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn notified_opt(wake: Option<&tokio::sync::Notify>) {
+    match wake {
+        Some(wake) => wake.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Bound on releasing a lease held on a previous gateway after a network
+/// change; that router may already be unreachable.
+const LEASE_RELEASE_ON_CHANGE_BUDGET: Duration = Duration::from_secs(1);
 
 /// True once per `PLAN_REBUILD_AFTER_FAILURES` consecutive failures.
 fn rebuild_due(consecutive_failures: u32) -> bool {
@@ -826,6 +848,71 @@ where
             let keep = self.pinhole_due.filter(|_| !pinhole_changed);
             self.pinhole_due = self.plan.ipv6_pinhole.map(|_| keep.unwrap_or(now));
         }
+    }
+
+    /// Network change: rediscover the gateway and make both families due
+    /// now, so a held lease is renewed and a missing one is retried. A lease
+    /// held on a gateway that is no longer in the plan is released first
+    /// (best effort, bounded), so the old router does not keep it.
+    async fn refresh_now(&mut self, shutdown: &CancellationToken) {
+        let gateway = |plan: &MappingPlan<D>| plan.ipv4.as_ref().map(|ipv4| ipv4.gateway);
+        let old_gateway = gateway(&self.plan);
+        let old_pinhole = self.plan.ipv6_pinhole;
+        self.rebuild_plan(shutdown).await;
+        if gateway(&self.plan) != old_gateway {
+            self.release_ipv4(shutdown, "gateway changed").await;
+        }
+        if self.plan.ipv6_pinhole != old_pinhole {
+            self.release_pinhole(shutdown, "pinhole gateway changed")
+                .await;
+        }
+        let now = Instant::now();
+        self.ipv4_failures = 0;
+        self.pinhole_failures = 0;
+        self.ipv4_due = self.plan.ipv4.as_ref().map(|_| now);
+        self.pinhole_due = self.plan.ipv6_pinhole.map(|_| now);
+    }
+
+    /// Release the IPv4 lease within [`LEASE_RELEASE_ON_CHANGE_BUDGET`].
+    async fn release_ipv4(&mut self, shutdown: &CancellationToken, reason: &'static str) {
+        let Some(lease) = self.ipv4.take() else {
+            return;
+        };
+        let timeouts = self.plan.timeouts;
+        let released = tokio::select! {
+            _ = shutdown.cancelled() => None,
+            result = tokio::time::timeout(LEASE_RELEASE_ON_CHANGE_BUDGET, lease.release(timeouts)) => Some(result),
+        };
+        if !matches!(released, Some(Ok(Ok(())))) {
+            debug!(
+                reason,
+                external_addr = %lease.external_addr(),
+                "Best-effort release of the previous router lease did not complete"
+            );
+        }
+        (self.on_update)(PortMappingEvent::Removed {
+            external_addr: Some(lease.external_addr()),
+        });
+    }
+
+    /// Release the IPv6 pinhole within [`LEASE_RELEASE_ON_CHANGE_BUDGET`].
+    async fn release_pinhole(&mut self, shutdown: &CancellationToken, reason: &'static str) {
+        let Some(lease) = self.pinhole.take() else {
+            return;
+        };
+        let timeouts = self.plan.timeouts;
+        let released = tokio::select! {
+            _ = shutdown.cancelled() => None,
+            result = tokio::time::timeout(LEASE_RELEASE_ON_CHANGE_BUDGET, lease.release(timeouts)) => Some(result),
+        };
+        if !matches!(released, Some(Ok(Ok(())))) {
+            debug!(
+                reason,
+                "Best-effort release of the previous IPv6 pinhole did not complete"
+            );
+        }
+        let snapshot = self.snapshot();
+        (self.on_update)(PortMappingEvent::PinholeChanged { snapshot });
     }
 
     /// Graceful shutdown: lifetime-0 deletes for PCP/NAT-PMP,
@@ -1992,6 +2079,7 @@ mod tests {
             PortMappingConfig::default(),
             31010,
             shutdown.clone(),
+            None,
             on_update,
         ));
 
@@ -2013,6 +2101,113 @@ mod tests {
             established.external_addr,
             Some("203.0.113.77:31010".parse().expect("valid mapped addr")),
             "the rebuilt plan's gateway produced the mapping"
+        );
+        shutdown.cancel();
+        task.await.expect("port-mapping task should exit cleanly");
+    }
+
+    /// ADR-025: a network-change wake rebuilds the plan and retries now
+    /// instead of waiting out the failure backoff.
+    #[tokio::test(start_paused = true)]
+    async fn test_wake_rebuilds_plan_and_retries_immediately() {
+        let rebuilds = Arc::new(AtomicUsize::new(0));
+        let rebuild_count = Arc::clone(&rebuilds);
+        let rebuild: PlanBuilder<TestDiscoverer> = Box::new(move || {
+            rebuild_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { failing_upnp_plan(0, "203.0.113.78") })
+        });
+        let shutdown = CancellationToken::new();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (events, on_update) = collect_events();
+        let task = tokio::spawn(run_mapping_plan(
+            failing_upnp_plan(usize::MAX, "203.0.113.1"),
+            Some(rebuild),
+            PortMappingConfig::default(),
+            31011,
+            shutdown.clone(),
+            Some(Arc::clone(&wake)),
+            on_update,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
+        wake.notify_one();
+
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let established = loop {
+            assert!(Instant::now() < deadline, "wake did not retry promptly");
+            let snapshot = events.lock().expect("lock events").clone();
+            if let Some(PortMappingEvent::Established { snapshot }) = snapshot
+                .iter()
+                .find(|event| matches!(event, PortMappingEvent::Established { .. }))
+            {
+                break *snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            established.external_addr,
+            Some("203.0.113.78:31011".parse().expect("valid mapped addr"))
+        );
+        shutdown.cancel();
+        task.await.expect("port-mapping task should exit cleanly");
+    }
+
+    /// Low #9: when a network change moves us to a new gateway, the lease
+    /// held on the old one is released before the new plan is used.
+    #[tokio::test(start_paused = true)]
+    async fn test_wake_releases_lease_held_on_previous_gateway() {
+        let rebuild: PlanBuilder<TestDiscoverer> = Box::new(move || {
+            Box::pin(async {
+                let mut plan = failing_upnp_plan(0, "203.0.113.79");
+                if let Some(ipv4) = plan.ipv4.as_mut() {
+                    ipv4.gateway = Some("127.0.0.1:9".parse().expect("gateway"));
+                }
+                plan
+            })
+        });
+        let shutdown = CancellationToken::new();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (events, on_update) = collect_events();
+        let task = tokio::spawn(run_mapping_plan(
+            failing_upnp_plan(0, "203.0.113.2"),
+            Some(rebuild),
+            PortMappingConfig::default(),
+            31012,
+            shutdown.clone(),
+            Some(Arc::clone(&wake)),
+            on_update,
+        ));
+        let old: SocketAddr = "203.0.113.2:31012".parse().expect("old mapping");
+        let established = |events: &[PortMappingEvent], addr: SocketAddr| {
+            events.iter().any(|event| {
+                matches!(event, PortMappingEvent::Established { snapshot }
+                    if snapshot.external_addr == Some(addr))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !established(&events.lock().expect("lock events"), old) {
+            assert!(Instant::now() < deadline, "first lease not established");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        wake.notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let released = loop {
+            assert!(Instant::now() < deadline, "old lease never released");
+            let snapshot = events.lock().expect("lock events").clone();
+            if let Some(index) = snapshot.iter().position(|event| {
+                matches!(event, PortMappingEvent::Removed { external_addr } if *external_addr == Some(old))
+            }) {
+                break index;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let snapshot = events.lock().expect("lock events").clone();
+        let new: SocketAddr = "203.0.113.79:31012".parse().expect("new mapping");
+        assert!(
+            !established(&snapshot[..released], new),
+            "the old lease is released before the new one is used"
         );
         shutdown.cancel();
         task.await.expect("port-mapping task should exit cleanly");
