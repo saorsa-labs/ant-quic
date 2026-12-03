@@ -167,11 +167,14 @@ scheduler.
   starts. A connection keeps both flags, so a migration to the other family
   uses that family's flag.
 - The defaults stay as they are: `RelayForwardMode::Stream`,
-  `auto_migrate = false`, `standby_relay_failover = false`.
+  `auto_migrate = false`, `standby_relay_failover = false`,
+  `KeepAlivePolicy::Fixed`.
   `P2pConfigBuilder::phase3_traversal_defaults()` and
   `NodeConfigBuilder::phase3_traversal_defaults()` turn on `Hybrid`,
-  `auto_migrate` and standby failover together. The defaults change after the
-  Phase 4 1,280 B MTU soak passes.
+  `auto_migrate`, standby failover and `KeepAlivePolicy::PathAdaptive`
+  together, and `NodeConfigBuilder::keep_alive_policy` exposes the keep-alive
+  policy directly. The defaults change after the Phase 4 1,280 B MTU soak
+  passes.
 
 ## Consequences
 

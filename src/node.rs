@@ -207,6 +207,9 @@ fn node_config_to_p2p_config(config: NodeConfig) -> Result<P2pConfig, NodeError>
     if let Some(enabled) = config.nat64_synthesis {
         p2p_config.nat.nat64_synthesis = enabled;
     }
+    if let Some(policy) = config.keep_alive_policy {
+        p2p_config.nat.keep_alive_policy = policy;
+    }
     if config.extra_bind_slots.len() >= crate::MAX_PHYSICAL_SLOTS {
         return Err(NodeError::Creation(format!(
             "extra_bind_slots ({}) must be fewer than MAX_PHYSICAL_SLOTS ({})",
@@ -1609,6 +1612,7 @@ mod tests {
         assert!(!p2p.migration.auto_migrate);
         assert!(!p2p.nat.standby_relay_failover);
         assert!(p2p.nat.nat64_synthesis);
+        assert_eq!(p2p.nat.keep_alive_policy, crate::KeepAlivePolicy::Fixed);
     }
 
     #[test]
@@ -1618,6 +1622,7 @@ mod tests {
             .auto_migrate(true)
             .standby_relay_failover(true)
             .nat64_synthesis(true)
+            .keep_alive_policy(crate::KeepAlivePolicy::path_adaptive())
             .build();
         let p2p = node_config_to_p2p_config(config).unwrap();
         assert!(matches!(
@@ -1627,6 +1632,26 @@ mod tests {
         assert!(p2p.migration.auto_migrate);
         assert!(p2p.nat.standby_relay_failover);
         assert!(p2p.nat.nat64_synthesis);
+        assert_eq!(
+            p2p.nat.keep_alive_policy,
+            crate::KeepAlivePolicy::path_adaptive()
+        );
+    }
+
+    #[test]
+    fn test_phase3_traversal_defaults_propagate_to_p2p_config() {
+        let config = NodeConfig::builder().phase3_traversal_defaults().build();
+        let p2p = node_config_to_p2p_config(config).unwrap();
+        assert!(matches!(
+            p2p.nat.relay_forward_mode,
+            crate::masque::RelayForwardMode::Hybrid
+        ));
+        assert!(p2p.migration.auto_migrate);
+        assert!(p2p.nat.standby_relay_failover);
+        assert_eq!(
+            p2p.nat.keep_alive_policy,
+            crate::KeepAlivePolicy::path_adaptive()
+        );
     }
 
     #[test]
