@@ -1,9 +1,9 @@
 // Copyright 2024 Saorsa Labs Ltd.
 //
-// This Saorsa Network Software is licensed under the General Public License (GPL), version 3.
-// Please see the file LICENSE-GPL, or visit <http://www.gnu.org/licenses/> for the full text.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Full details available at https://saorsalabs.com/licenses
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
 
 //! Minimal configuration for zero-config P2P nodes
 //!
@@ -169,6 +169,10 @@ pub struct NodeConfig {
     /// Opt-in additional physical UDP bind slots alongside the primary bind
     /// (ADR-021 §1.5). At most `MAX_PHYSICAL_SLOTS - 1` (3). Default: empty.
     pub extra_bind_slots: Vec<SocketAddr>,
+
+    /// Keep-alive interval policy (#374, ADR-025).
+    /// When `None`, the ant-quic default applies ([`crate::KeepAlivePolicy::Fixed`]).
+    pub keep_alive_policy: Option<crate::KeepAlivePolicy>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -183,6 +187,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("standby_relay_failover", &self.standby_relay_failover)
             .field("nat64_synthesis", &self.nat64_synthesis)
             .field("extra_bind_slots", &self.extra_bind_slots)
+            .field("keep_alive_policy", &self.keep_alive_policy)
             .finish()
     }
 }
@@ -243,6 +248,7 @@ pub struct NodeConfigBuilder {
     standby_relay_failover: Option<bool>,
     nat64_synthesis: Option<bool>,
     extra_bind_slots: Vec<SocketAddr>,
+    keep_alive_policy: Option<crate::KeepAlivePolicy>,
 }
 
 impl NodeConfigBuilder {
@@ -497,14 +503,24 @@ impl NodeConfigBuilder {
         self
     }
 
+    /// Set the keep-alive interval policy (#374, ADR-025).
+    ///
+    /// When unset, defaults to [`crate::KeepAlivePolicy::Fixed`].
+    pub fn keep_alive_policy(mut self, policy: crate::KeepAlivePolicy) -> Self {
+        self.keep_alive_policy = Some(policy);
+        self
+    }
+
     /// Opt in to the ADR-025 traversal set: `Hybrid` relay forwarding,
-    /// automatic relay-to-direct migration and standby relay failover.
+    /// automatic relay-to-direct migration, standby relay failover and
+    /// firewall-safe [`crate::KeepAlivePolicy::PathAdaptive`].
     ///
     /// The defaults stay conservative until the 1,280 B MTU soak passes.
     pub fn phase3_traversal_defaults(self) -> Self {
         self.relay_forward_mode(crate::masque::RelayForwardMode::Hybrid)
             .auto_migrate(true)
             .standby_relay_failover(true)
+            .keep_alive_policy(crate::KeepAlivePolicy::path_adaptive())
     }
 
     /// Enable or disable PREF64/NAT64 synthesis (ADR-021 Phase 4C).
@@ -546,6 +562,7 @@ impl NodeConfigBuilder {
             standby_relay_failover: self.standby_relay_failover,
             nat64_synthesis: self.nat64_synthesis,
             extra_bind_slots: self.extra_bind_slots,
+            keep_alive_policy: self.keep_alive_policy,
         }
     }
 }

@@ -1,9 +1,9 @@
 // Copyright 2024 Saorsa Labs Ltd.
 //
-// This Saorsa Network Software is licensed under the General Public License (GPL), version 3.
-// Please see the file LICENSE-GPL, or visit <http://www.gnu.org/licenses/gpl-3.0.html>
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Full details available at https://saorsalabs.com/licenses
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
 
 //! Regression tests for ant-quic#270 (x0x#505): PQC handshakes must not rely on IP
 //! fragmentation.

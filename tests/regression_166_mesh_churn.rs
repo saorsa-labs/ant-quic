@@ -1,7 +1,9 @@
 // Copyright 2024 Saorsa Labs Ltd.
 //
-// This Saorsa Network Software is licensed under the General Public License (GPL), version 3.
-// Please see the file LICENSE-GPL, or visit <http://www.gnu.org/licenses/> for the full text.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
 
 //! Regression for saorsa-labs/ant-quic#166 at the multi-peer mesh layer.
 //!

@@ -1,9 +1,9 @@
 // Copyright 2024 Saorsa Labs Ltd.
 //
-// This Saorsa Network Software is licensed under the General Public License (GPL), version 3.
-// Please see the file LICENSE-GPL, or visit <http://www.gnu.org/licenses/> for the full text.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Full details available at https://saorsalabs.com/licenses
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
 
 //! Configuration for ant-quic P2P endpoints
 //!
@@ -1051,8 +1051,9 @@ impl P2pConfigBuilder {
     }
 
     /// Opt in to the ADR-025 traversal set: [`RelayForwardMode::Hybrid`],
-    /// automatic relay-to-direct migration (`auto_migrate`) and standby relay
-    /// failover. Other migration settings already set are kept.
+    /// automatic relay-to-direct migration (`auto_migrate`), standby relay
+    /// failover and firewall-safe [`crate::KeepAlivePolicy::PathAdaptive`].
+    /// Other migration settings already set are kept.
     ///
     /// The defaults stay conservative until the 1,280 B MTU soak passes.
     pub fn phase3_traversal_defaults(self) -> Self {
@@ -1063,6 +1064,7 @@ impl P2pConfigBuilder {
         migration.auto_migrate = true;
         self.relay_forward_mode(RelayForwardMode::Hybrid)
             .standby_relay_failover(true)
+            .keep_alive_policy(crate::KeepAlivePolicy::path_adaptive())
             .migration(migration)
     }
 
@@ -1567,6 +1569,7 @@ mod tests {
         assert_eq!(default.nat.relay_forward_mode, RelayForwardMode::Stream);
         assert!(!default.nat.standby_relay_failover);
         assert!(!default.migration.auto_migrate);
+        assert_eq!(default.nat.keep_alive_policy, crate::KeepAlivePolicy::Fixed);
 
         let custom = MigrationConfig {
             max_attempts: 7,
@@ -1580,6 +1583,10 @@ mod tests {
         assert_eq!(phase3.nat.relay_forward_mode, RelayForwardMode::Hybrid);
         assert!(phase3.nat.standby_relay_failover);
         assert!(phase3.migration.auto_migrate);
+        assert_eq!(
+            phase3.nat.keep_alive_policy,
+            crate::KeepAlivePolicy::path_adaptive()
+        );
         assert_eq!(phase3.migration.max_attempts, 7);
     }
 
