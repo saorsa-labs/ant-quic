@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-03
+
+### Added
+
+- **Runtime-toggleable `MasqueRelayServer` & bounded quota tiering (#401, ADR-024).**
+  - Adds `RelayServiceQuota` (including `RelayServiceQuota::community()` preset) and lock-free `GlobalRelayRateLimiter` (checked before per-session limiters with refund on per-session drop).
+  - Adds `MasqueRelayServer::{apply_quota, drain_all_sessions, set_accepting}` and runtime `set_relay_service_enabled`, `set_relay_service_enabled_with_quota`, and `relay_service_quota` across `NatTraversalEndpoint`, `P2pEndpoint`, and `Node` so public nodes can enable bounded community relaying on promotion and drain/refuse on demotion without restarting.
+  - Preserves router-mapped IPv4/IPv6 pinhole addresses across background `OBSERVED_ADDRESS` reconciliations.
+- **Zero-STUN AutoNAT-v2 peer `DIAL_BACK_PROBE` (#401, ADR-024).**
+  - Adds `AQDB` v1 bidirectional control stream and 20-byte UDP probe intercepted strictly on physical `MultiplexedUdpSocket` slots (`< 1.0x` amplification, target IP locked to authenticated connection remote IP, global & per-peer rate limits, and on-link `/64` IPv6 / `/24` IPv4 scope cap).
+  - Exposes `probe_direct_reachability() -> DialBackReport` on `P2pEndpoint` and `Node` plus bounded automatic probing on global peer arrival and new port mappings.
+- **Unified pure-Rust port mapping: PCP (RFC 6887) + NAT-PMP (RFC 6886) + IPv6 pinholes + UPnP IGD (#401, ADR-024).**
+  - Cascades `PCP -> NAT-PMP -> UPnP IGD` for IPv4 and PCP IPv6 `MAP` pinholes for IPv6, rejecting non-globally-routable WAN IPs on establish and renewal, rebuilding gateway plans after repeated failures, and awaiting bounded 1 s lease cleanup on shutdown.
+  - Exposes `NodeStatus.port_mapping_ipv6_pinhole`, `P2pEndpoint::port_mapping_ipv6_pinhole_addr()`, and `P2pEndpoint::port_mapping_protocol()`.
+- **Always-on `PREF64` / NAT64 synthesis across all dial paths (#401, ADR-024).**
+  - Wires RFC 7050 / PREF64 NAT64 synthesis into bootstrap, direct, coordinator, and MASQUE relay dials while short-circuiting loopback, non-global IPv4, IPv4-only binds, and dual-stack hosts with native IPv4.
+
+### Changed
+
+- **Default `nat64_synthesis` flipped to `true` (#401, ADR-024).**
+  - `NatConfig::default().nat64_synthesis` now defaults to `true` (opt-out preserved).
+- **Source-compatibility notes for downstream crates (`saorsa-gossip`, `x0x`):**
+  - `NodeStatus` adds public field `port_mapping_ipv6_pinhole: Option<SocketAddr>`.
+
 ## [0.35.0] - 2026-12-02
 
 ### Added
