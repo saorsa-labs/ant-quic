@@ -252,7 +252,29 @@ pub(crate) fn plan_easy_hard_spray_with_rng(
         .map(|addr| normalize_socket_addr(*addr))
         .filter(|addr| socket_addr_scope(*addr) == Some(ReachabilityScope::Global))
         .collect();
-    let target_ip = observed.first()?.ip();
+    // Prefer the IP with the most distinct observed ports (the family actually
+    // exhibiting endpoint-dependent mapping on dual-stack peers), breaking ties
+    // by first-seen order.
+    let mut distinct_by_ip: HashMap<IpAddr, HashSet<u16>> = HashMap::new();
+    let mut ip_order: Vec<IpAddr> = Vec::new();
+    for addr in &observed {
+        if addr.port() == 0 {
+            continue;
+        }
+        let entry = distinct_by_ip.entry(addr.ip()).or_insert_with(|| {
+            ip_order.push(addr.ip());
+            HashSet::new()
+        });
+        entry.insert(addr.port());
+    }
+    let mut best_ip: Option<(IpAddr, usize)> = None;
+    for ip in ip_order {
+        let count = distinct_by_ip.get(&ip).map_or(0, HashSet::len);
+        if best_ip.is_none_or(|(_, best)| count > best) {
+            best_ip = Some((ip, count));
+        }
+    }
+    let target_ip = best_ip?.0;
     let ports: Vec<u16> = observed
         .iter()
         .filter(|addr| addr.ip() == target_ip && addr.port() != 0)
@@ -263,6 +285,29 @@ pub(crate) fn plan_easy_hard_spray_with_rng(
     if let Some(&base) = ports.last() {
         if stride.is_some() || distinct < MIN_BIRTHDAY_EVIDENCE_PORTS {
             let planned = plan_linear_delta_ports(base, stride, config.linear_radius);
+            if !planned.is_empty() {
+                return Some(SprayPlan::LinearDelta {
+                    target_ip,
+                    ports: planned,
+                });
+            }
+        }
+    }
+    // `get_all_observed_external_addresses` can collect ports out of
+    // allocation order (e.g. from a hash map) or miss an intermediate flow.
+    // Check sorted distinct ports for a linear stride or tight linear cluster
+    // before falling back to random birthday-paradox probing.
+    let mut sorted = ports.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() >= 2 {
+        let sorted_stride = detect_linear_stride(&sorted).or_else(|| {
+            let span = i32::from(*sorted.last()?) - i32::from(*sorted.first()?);
+            let max_span = MAX_LINEAR_STRIDE.saturating_mul(sorted.len() as i32);
+            (span <= max_span).then_some(1)
+        });
+        if let (Some(stride), Some(&base)) = (sorted_stride, sorted.last()) {
+            let planned = plan_linear_delta_ports(base, Some(stride), config.linear_radius);
             if !planned.is_empty() {
                 return Some(SprayPlan::LinearDelta {
                     target_ip,
@@ -506,5 +551,105 @@ mod tests {
             "a rotated target IP still waits for the global gate"
         );
         assert!(cooldown.try_acquire(second, now + SPRAY_GLOBAL_INTERVAL));
+    }
+
+    #[test]
+    fn unordered_and_gapped_linear_ports_choose_linear_delta() {
+        let mut rng = StdRng::seed_from_u64(99);
+        let unordered = [
+            addr("198.52.5.10:20004"),
+            addr("198.52.5.10:20002"),
+            addr("198.52.5.10:20003"),
+        ];
+        let plan = plan_easy_hard_spray_with_rng(
+            NatType::PortRestricted,
+            NatType::Symmetric,
+            &unordered,
+            &SymmetricSprayConfig::default(),
+            &mut rng,
+        )
+        .expect("linear plan for unordered ports");
+        match plan {
+            SprayPlan::LinearDelta { ports, .. } => {
+                assert_eq!(ports[0], 20005);
+                assert!(ports.contains(&20006));
+            }
+            other => panic!("expected LinearDelta for unordered ports, got {other:?}"),
+        }
+
+        let gapped = [
+            addr("198.52.5.10:20005"),
+            addr("198.52.5.10:20002"),
+            addr("198.52.5.10:20003"),
+        ];
+        let plan2 = plan_easy_hard_spray_with_rng(
+            NatType::PortRestricted,
+            NatType::Symmetric,
+            &gapped,
+            &SymmetricSprayConfig::default(),
+            &mut rng,
+        )
+        .expect("linear plan for gapped cluster");
+        match plan2 {
+            SprayPlan::LinearDelta { ports, .. } => {
+                assert_eq!(ports[0], 20006);
+            }
+            other => panic!("expected LinearDelta for gapped cluster, got {other:?}"),
+        }
+
+        // Exact boundary `span == max_span` stays linear, while `span == max_span + 1`
+        // falls back to random birthday probing.
+        let at_bound = [
+            addr("198.52.5.10:20000"),
+            addr("198.52.5.10:20010"),
+            addr("198.52.5.10:20048"),
+        ];
+        assert!(matches!(
+            plan_easy_hard_spray_with_rng(
+                NatType::PortRestricted,
+                NatType::Symmetric,
+                &at_bound,
+                &SymmetricSprayConfig::default(),
+                &mut rng,
+            ),
+            Some(SprayPlan::LinearDelta { .. })
+        ));
+        let over_bound = [
+            addr("198.52.5.10:20000"),
+            addr("198.52.5.10:20010"),
+            addr("198.52.5.10:20049"),
+        ];
+        assert!(matches!(
+            plan_easy_hard_spray_with_rng(
+                NatType::PortRestricted,
+                NatType::Symmetric,
+                &over_bound,
+                &SymmetricSprayConfig::default(),
+                &mut rng,
+            ),
+            Some(SprayPlan::BirthdayParadox { .. })
+        ));
+
+        // Descending allocator preserves negative stride when observed in order.
+        let descending = [
+            addr("198.52.5.10:30010"),
+            addr("198.52.5.10:30009"),
+            addr("198.52.5.10:30008"),
+        ];
+        match plan_easy_hard_spray_with_rng(
+            NatType::PortRestricted,
+            NatType::Symmetric,
+            &descending,
+            &SymmetricSprayConfig::default(),
+            &mut rng,
+        )
+        .expect("descending linear plan")
+        {
+            SprayPlan::LinearDelta { ports, .. } => {
+                assert_eq!(ports[0], 30007);
+                assert_eq!(ports[1], 30006);
+            }
+            other => panic!("expected descending LinearDelta, got {other:?}"),
+        }
     }
 }
