@@ -76,10 +76,11 @@ fn local_nat_type(inner: &NatTraversalEndpoint, state: &RelayPunchState) -> NatT
     }
 }
 
-/// Our candidates for the peer: observed external addresses, router
-/// mappings, then interface addresses on our bound ports, filtered to
-/// `permitted` and ranked (a stable sort, so observation order holds within
-/// one IP).
+/// Our candidates for the peer: observed external addresses (excluding our own
+/// active relay IP), router mappings, then interface addresses on our bound
+/// ports, filtered to `permitted` and capped to [`crate::relay_punch::MAX_RELAY_PUNCH_CANDIDATES`].
+/// When behind a symmetric NAT with more than 8 observed ports, the highest
+/// ports are kept first so truncation never drops the newest linear mappings.
 fn local_punch_candidates(
     inner: &NatTraversalEndpoint,
     state: &RelayPunchState,
@@ -88,9 +89,22 @@ fn local_punch_candidates(
     if let Some(candidates) = state.candidate_override() {
         return sanitize_candidates(candidates, permitted);
     }
+    let relay_ip = inner
+        .relay_public_addr()
+        .map(|a| normalize_socket_addr(a).ip());
     let mut out: Vec<SocketAddr> = inner
         .get_all_observed_external_addresses()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(normalize_socket_addr)
+        .filter(|addr| relay_ip.is_none_or(|rip| addr.ip() != rip))
+        .collect();
+    if inner.symmetric_nat_families().any()
+        && out.len() > crate::relay_punch::MAX_RELAY_PUNCH_CANDIDATES
+    {
+        // Keep the newest/highest ports per IP within the 8-candidate wire cap.
+        out.sort_by_key(|a| std::cmp::Reverse(a.port()));
+    }
     out.extend(state.mapped_addrs());
     let mut interface_ips: Option<Vec<IpAddr>> = None;
     for bound in inner.physical_local_addrs() {
@@ -240,10 +254,15 @@ impl P2pEndpoint {
         }
 
         // Low #3 / H1: the responder names the spray IP, so spray only
-        // toward an IP we already hold evidence for.
+        // toward an IP we already hold evidence for (and never the relay IP).
         let remote_nat = nat_type_from_code(response.remote_nat_type);
         let config = SymmetricSprayConfig::default();
-        let spray_input = evidence.filter(ordered_remote, permitted);
+        let relay_ip = normalize_socket_addr(relay_addr).ip();
+        let spray_input: Vec<SocketAddr> = evidence
+            .filter(ordered_remote, permitted)
+            .into_iter()
+            .filter(|addr| normalize_socket_addr(*addr).ip() != relay_ip)
+            .collect();
         if let Some(plan) = plan_easy_hard_spray(local_nat, remote_nat, &spray_input, &config)
             && evidence.contains(plan.target_ip())
             && state
@@ -331,9 +350,19 @@ impl P2pEndpoint {
                 let _ = write_response(&mut send, &RelayPunchResponse::rejected(nat_code)).await;
                 return;
             }
-            // H1: openers go only to IPs we hold evidence for.
+            // H1: openers go only to IPs we hold evidence for (never our own relay IP).
             let evidence = state.evidence_for(peer_id).await;
-            let (targets, refused) = responder_targets(request.candidates, &evidence, permitted);
+            let local_relay_ip = inner
+                .relay_public_addr()
+                .map(|a| normalize_socket_addr(a).ip());
+            let filtered_candidates: Vec<SocketAddr> = request
+                .candidates
+                .into_iter()
+                .filter(|addr| {
+                    local_relay_ip.is_none_or(|rip| normalize_socket_addr(*addr).ip() != rip)
+                })
+                .collect();
+            let (targets, refused) = responder_targets(filtered_candidates, &evidence, permitted);
             if refused > 0 {
                 state
                     .openers_refused

@@ -11701,8 +11701,9 @@ impl NatTraversalEndpoint {
         for entry in self.connections.iter() {
             let connection = entry.value();
             for addr in connection.all_observed_addresses() {
-                if !addrs.contains(&addr) {
-                    addrs.push(addr);
+                let norm = crate::shared::normalize_socket_addr(addr);
+                if !addrs.contains(&norm) {
+                    addrs.push(norm);
                 }
             }
         }

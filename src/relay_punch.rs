@@ -88,7 +88,9 @@ pub(crate) const MAX_IN_FLIGHT_PER_PEER: usize = 2;
 
 /// Opener and spray packets per destination IP per
 /// [`TARGET_IP_BUDGET_WINDOW`], across all peers.
-pub(crate) const TARGET_IP_OPENER_BUDGET: u32 = 16;
+/// Sized to accommodate opener waves plus a full [`crate::symmetric_spray::MAX_LINEAR_DELTA_PORTS`]
+/// linear spray (~2.3 KiB / 30 s per destination IP).
+pub(crate) const TARGET_IP_OPENER_BUDGET: u32 = 48;
 
 /// Window of [`TARGET_IP_OPENER_BUDGET`].
 pub(crate) const TARGET_IP_BUDGET_WINDOW: Duration = Duration::from_secs(30);
@@ -787,9 +789,11 @@ pub(crate) struct OpenerPlan {
     pub(crate) loopback_exempt: bool,
 }
 
-/// Send opener waves to `plan.targets`, then the paced `plan.spray`, from
-/// physical `slot` of `socket`. Every packet is charged to its destination
-/// IP's budget in `state`. Stops early on `shutdown`.
+/// Send opener waves to `plan.targets` and paced `plan.spray` from physical
+/// `slot` of `socket`. When `plan.spray` is non-empty, it fires immediately
+/// after wave 0 while reserving enough per-IP budget for remaining opener
+/// waves so late waves are never starved. Every packet is charged to its
+/// destination IP's budget in `state`. Stops early on `shutdown`.
 pub(crate) async fn send_openers(
     socket: Arc<crate::high_level::MultiplexedUdpSocket>,
     state: Arc<RelayPunchState>,
@@ -819,8 +823,36 @@ pub(crate) async fn send_openers(
             }
         }
     };
+    let reserved_opener_pkts = targets.len().saturating_mul(plan.waves.len());
+    let spray_cap = if plan.loopback_exempt {
+        crate::symmetric_spray::MAX_SPRAY_PACKETS_PER_PEER
+    } else {
+        (TARGET_IP_OPENER_BUDGET as usize)
+            .saturating_sub(reserved_opener_pkts)
+            .min(crate::symmetric_spray::MAX_SPRAY_PACKETS_PER_PEER)
+    };
+    let spray = &plan.spray[..plan.spray.len().min(spray_cap)];
+    let mut spray_sent = false;
+    let send_spray = async |sent: &mut usize| {
+        for target in spray {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            match send_one(*target).await {
+                Some(true) => *sent += 1,
+                Some(false) => {}
+                None => break,
+            }
+            if !plan.spray_pacing.is_zero() {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(plan.spray_pacing) => {}
+                }
+            }
+        }
+    };
     if !targets.is_empty() {
-        for offset in &plan.waves {
+        for (wave_idx, offset) in plan.waves.iter().enumerate() {
             tokio::select! {
                 _ = shutdown.cancelled() => return sent,
                 _ = tokio::time::sleep_until(started + *offset) => {}
@@ -830,27 +862,14 @@ pub(crate) async fn send_openers(
                     sent += 1;
                 }
             }
-        }
-    }
-    let spray = &plan.spray[..plan
-        .spray
-        .len()
-        .min(crate::symmetric_spray::MAX_SPRAY_PACKETS_PER_PEER)];
-    for target in spray {
-        if shutdown.is_cancelled() {
-            return sent;
-        }
-        match send_one(*target).await {
-            Some(true) => sent += 1,
-            Some(false) => {}
-            None => break,
-        }
-        if !plan.spray_pacing.is_zero() {
-            tokio::select! {
-                _ = shutdown.cancelled() => return sent,
-                _ = tokio::time::sleep(plan.spray_pacing) => {}
+            if wave_idx == 0 && !spray.is_empty() {
+                send_spray(&mut sent).await;
+                spray_sent = true;
             }
         }
+    }
+    if !spray_sent && !spray.is_empty() {
+        send_spray(&mut sent).await;
     }
     sent
 }

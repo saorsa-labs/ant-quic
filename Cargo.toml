@@ -248,6 +248,11 @@ path = "src/bin/e2e-test-node.rs"
 name = "validate-bootstrap-nodes"
 path = "src/bin/validate_bootstrap_nodes.rs"
 
+# Automated Linux netns NAT-matrix test driver
+[[bin]]
+name = "nat-matrix-node"
+path = "src/bin/nat-matrix-node.rs"
+
 # Benchmarks
 [[bench]]
 name = "quic_benchmarks"
