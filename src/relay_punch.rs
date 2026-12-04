@@ -367,7 +367,7 @@ pub(crate) fn is_candidate_allowed(addr: SocketAddr, permitted: ReachabilityScop
     }
 }
 
-fn rank(addr: &SocketAddr) -> u8 {
+pub(crate) fn candidate_rank(addr: &SocketAddr) -> u8 {
     match (socket_addr_scope(*addr), addr.is_ipv6()) {
         (Some(ReachabilityScope::Global), true) => 0,
         (Some(ReachabilityScope::Global), false) => 1,
@@ -389,7 +389,7 @@ pub(crate) fn sanitize_candidates(
             out.push(addr);
         }
     }
-    out.sort_by_key(rank);
+    out.sort_by_key(candidate_rank);
     out.truncate(MAX_RELAY_PUNCH_CANDIDATES);
     out
 }

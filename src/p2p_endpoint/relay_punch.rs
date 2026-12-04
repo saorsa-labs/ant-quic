@@ -76,11 +76,54 @@ fn local_nat_type(inner: &NatTraversalEndpoint, state: &RelayPunchState) -> NatT
     }
 }
 
+/// Prepare observed external candidates for `AQPM` punch coordination.
+///
+/// Drops our active relay IP (so peers never spray the relay instead of our
+/// NAT) and filters/deduplicates within `permitted`. When behind a symmetric
+/// NAT with more than [`crate::relay_punch::MAX_RELAY_PUNCH_CANDIDATES`]
+/// observed ports, keeps the highest (newest) ports of whichever per-IP group
+/// overflows the cap in ascending port order so the receiver's linear-stride
+/// detector observes `+d` rather than an inverted `-d`.
+fn prepare_observed_punch_candidates(
+    observed: impl IntoIterator<Item = SocketAddr>,
+    relay_ip: Option<IpAddr>,
+    symmetric: bool,
+    permitted: ReachabilityScope,
+) -> Vec<SocketAddr> {
+    let mut allowed: Vec<SocketAddr> = Vec::new();
+    for addr in observed {
+        let addr = normalize_socket_addr(addr);
+        if relay_ip.is_some_and(|rip| addr.ip() == rip) {
+            continue;
+        }
+        if crate::relay_punch::is_candidate_allowed(addr, permitted) && !allowed.contains(&addr) {
+            allowed.push(addr);
+        }
+    }
+    let cap = crate::relay_punch::MAX_RELAY_PUNCH_CANDIDATES;
+    if !symmetric || allowed.len() <= cap {
+        return allowed;
+    }
+    allowed.sort_by_key(|a| (crate::relay_punch::candidate_rank(a), a.ip(), a.port()));
+    let mut selected = Vec::with_capacity(cap);
+    let mut i = 0;
+    while i < allowed.len() && selected.len() < cap {
+        let ip = allowed[i].ip();
+        let start = i;
+        while i < allowed.len() && allowed[i].ip() == ip {
+            i += 1;
+        }
+        let group = &allowed[start..i];
+        let remaining = cap - selected.len();
+        let take_from = group.len().saturating_sub(remaining);
+        selected.extend_from_slice(&group[take_from..]);
+    }
+    selected
+}
+
 /// Our candidates for the peer: observed external addresses (excluding our own
 /// active relay IP), router mappings, then interface addresses on our bound
 /// ports, filtered to `permitted` and capped to [`crate::relay_punch::MAX_RELAY_PUNCH_CANDIDATES`].
-/// When behind a symmetric NAT with more than 8 observed ports, the highest
-/// ports are kept first so truncation never drops the newest linear mappings.
 fn local_punch_candidates(
     inner: &NatTraversalEndpoint,
     state: &RelayPunchState,
@@ -92,19 +135,14 @@ fn local_punch_candidates(
     let relay_ip = inner
         .relay_public_addr()
         .map(|a| normalize_socket_addr(a).ip());
-    let mut out: Vec<SocketAddr> = inner
-        .get_all_observed_external_addresses()
-        .unwrap_or_default()
-        .into_iter()
-        .map(normalize_socket_addr)
-        .filter(|addr| relay_ip.is_none_or(|rip| addr.ip() != rip))
-        .collect();
-    if inner.symmetric_nat_families().any()
-        && out.len() > crate::relay_punch::MAX_RELAY_PUNCH_CANDIDATES
-    {
-        // Keep the newest/highest ports per IP within the 8-candidate wire cap.
-        out.sort_by_key(|a| std::cmp::Reverse(a.port()));
-    }
+    let mut out = prepare_observed_punch_candidates(
+        inner
+            .get_all_observed_external_addresses()
+            .unwrap_or_default(),
+        relay_ip,
+        inner.symmetric_nat_families().any(),
+        permitted,
+    );
     out.extend(state.mapped_addrs());
     let mut interface_ips: Option<Vec<IpAddr>> = None;
     for bound in inner.physical_local_addrs() {
@@ -480,5 +518,80 @@ mod tests {
         .collect();
         assert!(evidence.contains("198.51.100.20".parse().expect("ip")));
         assert!(!evidence.contains("fd00:53a0:5251::9".parse().expect("ip")));
+    }
+
+    #[test]
+    fn symmetric_over_eight_observed_ports_keeps_newest_ascending_for_linear_spray() {
+        let relay_ip: IpAddr = "198.52.1.10".parse().expect("relay ip");
+        let mut observed: Vec<SocketAddr> = (40001u16..=40012)
+            .map(|p| SocketAddr::new("198.52.3.10".parse().expect("ip"), p))
+            .collect();
+        observed.push(SocketAddr::new(relay_ip, 5483));
+
+        let prepared = prepare_observed_punch_candidates(
+            observed,
+            Some(relay_ip),
+            true,
+            ReachabilityScope::Global,
+        );
+        let wire = sanitize_candidates(prepared, ReachabilityScope::Global);
+        let expected: Vec<SocketAddr> = (40005u16..=40012)
+            .map(|p| SocketAddr::new("198.52.3.10".parse().expect("ip"), p))
+            .collect();
+        assert_eq!(wire, expected);
+
+        let targets = ordered_candidates(wire, ReachabilityScope::Global);
+        let plan = plan_easy_hard_spray(
+            NatType::PortRestricted,
+            NatType::Symmetric,
+            &targets,
+            &SymmetricSprayConfig::default(),
+        )
+        .expect("linear spray plan");
+        match plan {
+            crate::symmetric_spray::SprayPlan::LinearDelta { target_ip, ports } => {
+                assert_eq!(target_ip, "198.52.3.10".parse::<IpAddr>().expect("ip"));
+                assert_eq!(
+                    ports.first().copied(),
+                    Some(40013),
+                    "first sprayed port must be top + 1, got {ports:?}"
+                );
+            }
+            other => panic!("expected LinearDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn symmetric_dual_stack_overflow_preserves_ipv6_and_newest_v4_ascending() {
+        let v6 = addr("[2001:db8:3::10]:5483");
+        let mut observed = vec![v6, addr("10.10.3.2:5483")];
+        observed.extend(
+            (40001u16..=40010).map(|p| SocketAddr::new("198.52.3.10".parse().expect("ip"), p)),
+        );
+
+        let prepared =
+            prepare_observed_punch_candidates(observed, None, true, ReachabilityScope::Global);
+        let wire = sanitize_candidates(prepared, ReachabilityScope::Global);
+        let mut expected = vec![v6];
+        expected.extend(
+            (40004u16..=40010).map(|p| SocketAddr::new("198.52.3.10".parse().expect("ip"), p)),
+        );
+        assert_eq!(wire, expected);
+
+        let targets = ordered_candidates(wire, ReachabilityScope::Global);
+        let plan = plan_easy_hard_spray(
+            NatType::PortRestricted,
+            NatType::Symmetric,
+            &targets,
+            &SymmetricSprayConfig::default(),
+        )
+        .expect("linear spray plan");
+        match plan {
+            crate::symmetric_spray::SprayPlan::LinearDelta { target_ip, ports } => {
+                assert_eq!(target_ip, "198.52.3.10".parse::<IpAddr>().expect("ip"));
+                assert_eq!(ports.first().copied(), Some(40011));
+            }
+            other => panic!("expected LinearDelta, got {other:?}"),
+        }
     }
 }

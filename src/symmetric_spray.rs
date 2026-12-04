@@ -252,7 +252,29 @@ pub(crate) fn plan_easy_hard_spray_with_rng(
         .map(|addr| normalize_socket_addr(*addr))
         .filter(|addr| socket_addr_scope(*addr) == Some(ReachabilityScope::Global))
         .collect();
-    let target_ip = observed.first()?.ip();
+    // Prefer the IP with the most distinct observed ports (the family actually
+    // exhibiting endpoint-dependent mapping on dual-stack peers), breaking ties
+    // by first-seen order.
+    let mut distinct_by_ip: HashMap<IpAddr, HashSet<u16>> = HashMap::new();
+    let mut ip_order: Vec<IpAddr> = Vec::new();
+    for addr in &observed {
+        if addr.port() == 0 {
+            continue;
+        }
+        let entry = distinct_by_ip.entry(addr.ip()).or_insert_with(|| {
+            ip_order.push(addr.ip());
+            HashSet::new()
+        });
+        entry.insert(addr.port());
+    }
+    let mut best_ip: Option<(IpAddr, usize)> = None;
+    for ip in ip_order {
+        let count = distinct_by_ip.get(&ip).map_or(0, HashSet::len);
+        if best_ip.is_none_or(|(_, best)| count > best) {
+            best_ip = Some((ip, count));
+        }
+    }
+    let target_ip = best_ip?.0;
     let ports: Vec<u16> = observed
         .iter()
         .filter(|addr| addr.ip() == target_ip && addr.port() != 0)

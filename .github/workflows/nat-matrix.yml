@@ -51,6 +51,39 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  plan-shards:
+    name: Plan NAT Matrix Shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SCENARIOS: ${{ github.event.inputs.scenarios }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          custom = os.environ.get("INPUT_SCENARIOS", "").strip()
+          if event_name == "workflow_dispatch" and custom and custom != "all":
+              if not re.fullmatch(r"t[1-9](,t[1-9])*", custom):
+                  sys.exit(f"invalid scenarios input: {custom!r}")
+              shards = [{"name": "custom", "scenarios": custom}]
+          else:
+              shards = [
+                  {"name": "core-dualstack-t1-t2-t3-t9", "scenarios": "t1,t2,t3,t9"},
+                  {"name": "ipv6-and-symmetric-t4-t5", "scenarios": "t4,t5"},
+                  {"name": "relay-nat64-migration-t6-t7-t8", "scenarios": "t6,t7,t8"},
+              ]
+          out = json.dumps({"shard": shards}, separators=(",", ":"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={out}\n")
+          print(f"Planned NAT matrix shards: {out}")
+          PY
+
   helper-unit-tests:
     name: NAT Matrix Helper Unit Tests
     runs-on: ubuntu-24.04
@@ -78,27 +111,12 @@ jobs:
 
   nat-matrix:
     name: NAT Matrix (${{ matrix.shard.name }})
-    needs: [helper-unit-tests, build-driver]
+    needs: [plan-shards, helper-unit-tests, build-driver]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        shard:
-          - name: core-dualstack-t1-t2-t3-t9
-            scenarios: t1,t2,t3,t9
-            is_primary: true
-          - name: ipv6-and-symmetric-t4-t5
-            scenarios: t4,t5
-            is_primary: false
-          - name: relay-nat64-migration-t6-t7-t8
-            scenarios: t6,t7,t8
-            is_primary: false
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      github.event.inputs.scenarios == '' ||
-      github.event.inputs.scenarios == 'all' ||
-      matrix.shard.is_primary
+      matrix: ${{ fromJson(needs.plan-shards.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
       - name: Download nat-matrix-node binary
@@ -120,18 +138,14 @@ jobs:
           sudo modprobe nf_conntrack || true
       - name: Run NAT matrix shard
         env:
-          INPUT_SCENARIOS: ${{ github.event.inputs.scenarios }}
           SHARD_SCENARIOS: ${{ matrix.shard.scenarios }}
+          SHARD_NAME: ${{ matrix.shard.name }}
         run: |
-          SCENARIOS="${SHARD_SCENARIOS}"
-          if [[ -n "${INPUT_SCENARIOS}" && "${INPUT_SCENARIOS}" != "all" ]]; then
-            SCENARIOS="${INPUT_SCENARIOS}"
-          fi
           sudo python3 -B scripts/nat-matrix/run_nat_matrix.py \
             --binary target/release/nat-matrix-node \
-            --scenarios "${SCENARIOS}" \
-            --artifacts-dir "nat-matrix-artifacts-${{ matrix.shard.name }}" \
-            --json-report "nat-matrix-artifacts-${{ matrix.shard.name }}/report.json"
+            --scenarios "${SHARD_SCENARIOS}" \
+            --artifacts-dir "nat-matrix-artifacts-${SHARD_NAME}" \
+            --json-report "nat-matrix-artifacts-${SHARD_NAME}/report.json"
       - name: Upload NAT matrix artifacts
         if: always()
         uses: actions/upload-artifact@v4
