@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.2] - 2026-12-04
+
+### Added
+
+- **Automated 9-topology Linux `netns` + `nftables` + `tc netem` + `tayga`/DNS64 NAT-matrix harness (`T1`–`T9`, #407).**
+  - Adds `src/bin/nat-matrix-node.rs`, `scripts/nat-matrix/` (`run_nat_matrix.py`, `dns64_responder.py`, `test_nat_matrix_helpers.py`), and `.github/workflows/nat-matrix.yml` running all 9 real Linux kernel NAT/firewall/dual-stack topologies across 3 sharded `ubuntu-24.04` runners.
+
+### Fixed
+
+- **Easy ↔ Hard linear-delta symmetric port spray reliability (#407, caught by live Linux 6.8 `T5` testing):**
+  - Sorted `get_all_observed_external_addresses()` deterministically by `(ip, port)` instead of random `DashMap` hash order, and made `detect_linear_stride` resilient to out-of-order observations and small gaps.
+  - Raised `TARGET_IP_OPENER_BUDGET` from `16` to `48` packets / 30 s per evidence-gated target IP (~2.3 KiB/30 s) and fired Easy ↔ Hard spray concurrently with opener waves so the 32-port linear spray is never starved.
+  - Excluded the endpoint's own active `relay_public_addr()` from `local_punch_candidates()` and added `prepare_observed_punch_candidates` to retain the highest ports per IP in ascending order when symmetric observations exceed the 8-candidate wire cap.
+  - Updated `plan_easy_hard_spray_with_rng` to select the global IP with the most distinct observed ports so dual-stack peers with single-port IPv6 and symmetric IPv4 spray the symmetric family.
+
 ## [0.37.1] - 2026-12-03
 
 ### Fixed
