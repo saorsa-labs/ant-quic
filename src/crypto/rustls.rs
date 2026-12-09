@@ -680,8 +680,10 @@ pub(crate) fn initial_suite_from_provider(
 }
 
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let provider =
+        Arc::new(crate::crypto::pqc::pqc_crypto_provider::create_pqc_key_exchange_provider());
     DEBUG_KEM_ONLY.store(true, Ordering::Relaxed);
-    Arc::new(crate::crypto::pqc::pqc_crypto_provider::create_pqc_key_exchange_provider())
+    provider
 }
 
 /// Create a CryptoProvider with PQC support
@@ -697,9 +699,10 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub fn configured_provider_with_pqc(
     config: Option<&PqcConfig>,
 ) -> Result<Arc<rustls::crypto::CryptoProvider>, crate::crypto::pqc::PqcError> {
-    DEBUG_KEM_ONLY.store(true, Ordering::Relaxed);
     let default_config = PqcConfig::default();
-    crate::crypto::pqc::create_crypto_provider(config.unwrap_or(&default_config))
+    let provider = crate::crypto::pqc::create_crypto_provider(config.unwrap_or(&default_config))?;
+    DEBUG_KEM_ONLY.store(true, Ordering::Relaxed);
+    Ok(provider)
 }
 
 /// Validate that a connection used PQC algorithms

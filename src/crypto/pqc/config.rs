@@ -34,7 +34,7 @@ pub struct PqcConfig {
 /// Error type for PQC configuration
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigError {
-    /// No PQC algorithms enabled
+    /// ML-KEM or ML-DSA is disabled; pure PQC requires both
     NoPqcAlgorithmsEnabled,
     /// Invalid memory pool size
     InvalidMemoryPoolSize(usize),
@@ -48,7 +48,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::NoPqcAlgorithmsEnabled => {
-                write!(f, "At least one PQC algorithm must be enabled")
+                write!(f, "Pure PQC requires both ML-KEM and ML-DSA to be enabled")
             }
             ConfigError::InvalidMemoryPoolSize(size) => {
                 write!(
@@ -98,8 +98,7 @@ impl PqcConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
-        // At least one PQC algorithm must be enabled
-        if !self.ml_kem_enabled && !self.ml_dsa_enabled {
+        if !self.ml_kem_enabled || !self.ml_dsa_enabled {
             return Err(ConfigError::NoPqcAlgorithmsEnabled);
         }
 
@@ -224,6 +223,23 @@ mod tests {
 
         assert!(config.ml_kem_enabled);
         assert!(config.ml_dsa_enabled);
+    }
+
+    #[test]
+    fn validate_rejects_config_missing_either_algorithm() {
+        for (ml_kem_enabled, ml_dsa_enabled) in [(false, true), (true, false), (false, false)] {
+            let config = PqcConfig {
+                ml_kem_enabled,
+                ml_dsa_enabled,
+                ..PqcConfig::default()
+            };
+            assert_eq!(
+                config.validate(),
+                Err(ConfigError::NoPqcAlgorithmsEnabled),
+                "ml_kem={ml_kem_enabled} ml_dsa={ml_dsa_enabled}"
+            );
+        }
+        assert_eq!(PqcConfig::default().validate(), Ok(()));
     }
 
     #[test]

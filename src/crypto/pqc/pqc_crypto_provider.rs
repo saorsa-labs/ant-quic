@@ -135,12 +135,7 @@ fn create_pqc_provider(config: &PqcConfig) -> Result<Arc<CryptoProvider>, PqcErr
     Ok(Arc::new(provider))
 }
 
-/// Create an aws-lc-rs provider whose key exchange groups are restricted to pure ML-KEM.
-///
-/// Signature verification algorithms are left at the aws-lc-rs defaults so that the
-/// X.509 configuration paths (`ServerConfig::with_single_cert`,
-/// `ClientConfig::with_root_certificates`, platform verifier) can still verify
-/// classical certificates while key exchange is post-quantum only.
+/// aws-lc-rs provider with pure ML-KEM key exchange and default signature verification.
 pub(crate) fn create_pqc_key_exchange_provider() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![
@@ -263,10 +258,15 @@ mod tests {
             crate::crypto::raw_public_keys::pqc::generate_ml_dsa_keypair().expect("keypair");
         let spki = crate::crypto::raw_public_keys::pqc::create_subject_public_key_info(&public_key)
             .expect("spki");
-        assert_eq!(&spki[..2], &[0x30, 0x82]);
-        assert_eq!(spki[4], 0x30);
-        let algorithm_id_len = usize::from(spki[5]);
-        let spki_algorithm_id = &spki[6..6 + algorithm_id_len];
+        assert_eq!(spki.len(), 1974);
+        assert_eq!(
+            &spki[..22],
+            &[
+                0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+                0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00
+            ]
+        );
+        let spki_algorithm_id = &spki[6..17];
 
         let verifier = MlDsa65Verifier;
         assert_eq!(verifier.public_key_alg_id().as_ref(), spki_algorithm_id);
