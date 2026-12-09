@@ -2307,6 +2307,50 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test]
+    async fn bind_for_quinn_sockets_wrap_as_primary_slot() {
+        let mut requests: Vec<SocketAddr> = vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        ];
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            requests.push(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
+            requests.push(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
+        }
+        for requested in requests {
+            let (_transport, socket) = crate::transport::UdpTransport::bind_for_quinn(requested)
+                .await
+                .unwrap_or_else(|e| panic!("bind {requested}: {e}"));
+            let bound = socket.local_addr().expect("bound address");
+            assert_eq!(bound.ip(), requested.ip());
+            assert_ne!(bound.port(), 0);
+            if requested.is_ipv6() {
+                let only_v6 = socket2_test::SockRef::from(&socket)
+                    .only_v6()
+                    .expect("read IPV6_V6ONLY");
+                if requested.ip().is_unspecified() {
+                    assert!(!only_v6, "{requested} must be dual-stack");
+                } else if cfg!(target_os = "windows") {
+                    assert!(
+                        only_v6,
+                        "{requested} must keep the Windows IPv6-only default"
+                    );
+                }
+            }
+            let slot = PhysicalBindSlot::from_std(SocketSlotId::PRIMARY, socket)
+                .unwrap_or_else(|e| panic!("wrap primary slot for {requested}: {e}"));
+            if is_loopback_ip(requested.ip()) {
+                assert!(slot.abstract_socket.is_some(), "{requested}");
+            }
+            if bound.is_ipv4() {
+                assert_eq!(slot.local_addr_v4(), Some(bound));
+            } else {
+                assert_eq!(slot.local_addr_v6(), Some(bound));
+            }
+        }
+    }
+
     #[test]
     fn standby_virtual_routes_enforce_cap_and_evict_before_active_clients() {
         let mut table = VirtualRouteTable::new();
