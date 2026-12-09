@@ -76,7 +76,7 @@ echo "===================="
 
 check "Memory pool for secure allocation" "test -f src/crypto/pqc/memory_pool.rs"
 check "Configuration keeps PQC always enabled" "grep -q 'PQC is always enabled' src/crypto/pqc/config.rs"
-check "rustls PQC provider exists" "test -f src/crypto/pqc/rustls_provider.rs"
+check "rustls PQC provider exists" "test -f src/crypto/pqc/pqc_crypto_provider.rs"
 warn "Security validation module" "test -f src/crypto/pqc/security_validation.rs"
 
 echo
@@ -119,7 +119,7 @@ echo "7. Integration Status"
 echo "===================="
 
 check "PQC integrated with QUIC" "grep -q 'pqc::' src/connection/mod.rs"
-check "rustls provider updated" "test -f src/crypto/pqc/rustls_provider.rs"
+check "rustls provider fails closed" "! grep -q 'falling back to default' src/crypto/rustls.rs"
 check "Packet handling for larger handshakes" "grep -q 'pqc' src/connection/packet_builder.rs"
 
 echo

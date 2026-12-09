@@ -130,12 +130,12 @@ pub fn derive_peer_id_from_public_key(public_key: &MlDsa65PublicKey) -> PeerId {
 
 For TLS integration, the ML-DSA-65 key is encoded as DER-encoded SubjectPublicKeyInfo:
 
-**ML-DSA-65 (variable, ~1960 bytes):**
+**ML-DSA-65 (1974 bytes):**
 ```
-30 82 07 a4 30 0b 06 09 60 86 48 01 65 03 04 03 11 03 82 07 93 00 [1952-byte ML-DSA-65 public key]
+30 82 07 b2 30 0b 06 09 60 86 48 01 65 03 04 03 12 03 82 07 a1 00 [1952-byte ML-DSA-65 public key]
 ```
 
-OID for ML-DSA-65: `2.16.840.1.101.3.4.3.17` (NIST assignment)
+OID for ML-DSA-65: `2.16.840.1.101.3.4.3.18` (NIST CSOR, FIPS 204). `2.16.840.1.101.3.4.3.17` is ML-DSA-44 and is not used.
 
 ### 2.5 Trust Model
 

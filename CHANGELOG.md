@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **PQC provider construction fails closed.** If the PQC crypto provider cannot be built, `configured_provider_with_pqc` now returns an error instead of logging a warning and falling back to the classical aws-lc-rs default provider. `create_crypto_provider` and `PqcConfig::validate` reject any config without both ML-KEM and ML-DSA; previously `ml_kem_enabled = false` kept classical key exchange groups. Raw-public-key client/server config builders propagate the error as `rustls::Error`.
+- **ML-DSA-65 OID.** The rustls signature verifier's algorithm identifier used `2.16.840.1.101.3.4.3.17` (ML-DSA-44). It now uses `2.16.840.1.101.3.4.3.18`, from one constant shared with the raw-public-key SPKI encoder, which already used `.18`. The handshake does not read this identifier, so nothing changes on the wire and 0.37.x peers remain compatible. The OID and example SPKI in `docs/rfcs/ant-quic-pqc-authentication.md` are corrected to match.
+
+### Changed
+
+- **Breaking:** `ant_quic::crypto::rustls::configured_provider_with_pqc` now returns `Result<Arc<CryptoProvider>, PqcError>`.
+- **Breaking (behaviour):** the X.509 builders (`ClientConfig::try_with_platform_verifier`, `ClientConfig::with_root_certificates`, `ServerConfig::with_single_cert`) and `CertificateManager` now offer only ML-KEM-768/ML-KEM-1024 key exchange. They no longer interoperate with X25519-only or hybrid-only (for example `X25519MLKEM768`) peers, including most public QUIC servers. The compliance validator and the interop/endpoint-testing binaries are affected when they use these builders. Certificate signature verification is unchanged.
+
+### Removed
+
+- **Breaking:** the public module `crypto::pqc::rustls_provider` (`PqcCryptoProvider`, `RustlsPqcConfig`, `PqcConfigExt`, `CryptoInfo`, `with_pqc_support`, `with_pqc_support_server`). It held only unused stubs; `with_pqc_support` was a no-op and `has_pqc_support()` always returned `true`. Use `configured_provider_with_pqc` or `create_crypto_provider` instead.
+
 ## [0.37.2] - 2026-12-04
 
 ### Added

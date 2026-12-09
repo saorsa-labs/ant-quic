@@ -129,7 +129,7 @@ fn build_server_config(
     max_early_data_size: u32,
     transport: TransportConfig,
 ) -> Arc<ServerConfig> {
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -153,7 +153,7 @@ fn build_client_config(
     client_store: Arc<dyn rustls::client::ClientSessionStore>,
     transport: TransportConfig,
 ) -> ClientConfig {
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

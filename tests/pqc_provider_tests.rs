@@ -144,8 +144,7 @@ fn test_provider_only_has_pqc_groups() {
 fn test_configured_provider_with_pqc() {
     use ant_quic::crypto::rustls::configured_provider_with_pqc;
 
-    // Without config, should return default provider with PQC support
-    let provider = configured_provider_with_pqc(None);
+    let provider = configured_provider_with_pqc(None).expect("default PQC provider");
     assert_provider_only_has_pure_ml_kem_groups(&provider);
 
     // With PQC config
@@ -155,8 +154,26 @@ fn test_configured_provider_with_pqc() {
         .build()
         .expect("Failed to build PqcConfig");
 
-    let provider = configured_provider_with_pqc(Some(&config));
+    let provider = configured_provider_with_pqc(Some(&config)).expect("configured PQC provider");
     assert_provider_only_has_pure_ml_kem_groups(&provider);
+}
+
+#[test]
+fn configured_provider_with_pqc_fails_closed_on_invalid_config() {
+    use ant_quic::crypto::rustls::configured_provider_with_pqc;
+
+    let without_ml_kem = PqcConfig {
+        ml_kem_enabled: false,
+        ..PqcConfig::default()
+    };
+    assert!(configured_provider_with_pqc(Some(&without_ml_kem)).is_err());
+
+    let without_any = PqcConfig {
+        ml_kem_enabled: false,
+        ml_dsa_enabled: false,
+        ..PqcConfig::default()
+    };
+    assert!(configured_provider_with_pqc(Some(&without_any)).is_err());
 }
 
 /// Test validate_pqc_connection function (v0.2: ML-KEM required)

@@ -566,7 +566,7 @@ impl RawPublicKeyConfigBuilder {
             RawPublicKeyVerifier::new(self.trusted_keys)
         };
 
-        let provider = super::rustls::configured_provider_with_pqc(self.pqc.as_ref());
+        let provider = pqc_provider(self.pqc.as_ref())?;
 
         let config = if let Some((public_key, secret_key)) = self.client_key {
             // Mutual authentication - present client certificate
@@ -602,7 +602,7 @@ impl RawPublicKeyConfigBuilder {
 
         let resolver = RawPublicKeyResolver::new(public_key, secret_key)?;
 
-        let provider = super::rustls::configured_provider_with_pqc(self.pqc.as_ref());
+        let provider = pqc_provider(self.pqc.as_ref())?;
 
         // Create client cert verifier for mutual authentication
         let client_verifier = if self.allow_any {
@@ -638,6 +638,13 @@ impl RawPublicKeyConfigBuilder {
 
         Ok(Rfc7250ServerConfig::new(base_config, preferences))
     }
+}
+
+fn pqc_provider(
+    config: Option<&super::pqc::PqcConfig>,
+) -> Result<Arc<rustls::crypto::CryptoProvider>, TlsError> {
+    super::rustls::configured_provider_with_pqc(config)
+        .map_err(|e| TlsError::General(format!("PQC crypto provider unavailable: {e}")))
 }
 
 /// Utility functions for key generation and conversion
@@ -794,6 +801,116 @@ mod tests {
             .with_server_key(public_key, secret_key)
             .build_server_config();
         assert!(server_config.is_ok());
+    }
+
+    #[test]
+    fn build_configs_fail_closed_when_pqc_provider_cannot_be_built() {
+        let (public_key, secret_key) = generate_ml_dsa_keypair().unwrap();
+        let invalid = crate::crypto::pqc::PqcConfig {
+            ml_kem_enabled: false,
+            ..crate::crypto::pqc::PqcConfig::default()
+        };
+
+        assert!(
+            RawPublicKeyConfigBuilder::new()
+                .allow_any_key()
+                .with_pqc(invalid.clone())
+                .build_client_config()
+                .is_err()
+        );
+        assert!(
+            RawPublicKeyConfigBuilder::new()
+                .with_server_key(public_key, secret_key)
+                .with_pqc(invalid)
+                .build_server_config()
+                .is_err()
+        );
+    }
+
+    fn client_config_with_provider(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Arc<ClientConfig> {
+        let (public_key, secret_key) = generate_ml_dsa_keypair().unwrap();
+        let resolver = RawPublicKeyClientResolver::new(public_key, secret_key).unwrap();
+        Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(RawPublicKeyVerifier::allow_any()))
+                .with_client_cert_resolver(Arc::new(resolver)),
+        )
+    }
+
+    fn transfer(
+        from: &mut rustls::Connection,
+        to: &mut rustls::Connection,
+    ) -> Result<bool, TlsError> {
+        let mut bytes = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut bytes)
+                .map_err(|e| TlsError::General(e.to_string()))?;
+        }
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            to.read_tls(&mut remaining)
+                .map_err(|e| TlsError::General(e.to_string()))?;
+            to.process_new_packets()?;
+        }
+        Ok(!bytes.is_empty())
+    }
+
+    fn handshake(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> Result<(), TlsError> {
+        let mut client = rustls::Connection::from(rustls::ClientConnection::new(
+            client,
+            ServerName::try_from("peer").unwrap(),
+        )?);
+        let mut server = rustls::Connection::from(rustls::ServerConnection::new(server)?);
+        while client.is_handshaking() || server.is_handshaking() {
+            let to_server = transfer(&mut client, &mut server)?;
+            let to_client = transfer(&mut server, &mut client)?;
+            if !to_server && !to_client {
+                return Err(TlsError::General("handshake stalled".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn rpk_server_config() -> Arc<ServerConfig> {
+        let (public_key, secret_key) = generate_ml_dsa_keypair().unwrap();
+        Arc::new(
+            RawPublicKeyConfigBuilder::new()
+                .allow_any_key()
+                .with_server_key(public_key, secret_key)
+                .build_server_config()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn pqc_client_completes_handshake_with_rpk_server() {
+        let provider = super::super::rustls::configured_provider_with_pqc(None).unwrap();
+        let result = handshake(client_config_with_provider(provider), rpk_server_config());
+        assert!(result.is_ok(), "PQC handshake failed: {result:?}");
+    }
+
+    #[test]
+    fn classical_only_client_cannot_handshake_with_rpk_server() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let result = handshake(
+            client_config_with_provider(Arc::new(provider)),
+            rpk_server_config(),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(TlsError::PeerIncompatible(
+                    rustls::PeerIncompatible::NoKxGroupsInCommon
+                ))
+            ),
+            "classical-only client must be rejected, got {result:?}"
+        );
     }
 
     #[test]
