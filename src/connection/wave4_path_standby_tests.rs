@@ -780,3 +780,204 @@ fn wave4_path_standby_retire_prior_to_reconciles_cid_and_eviction_drains_cleanly
     assert_eq!(server.conn().standby_relay_remote(), None);
     assert!(server.drained_virtual_routes.contains(&VIRTUAL_CLIENT_ADDR));
 }
+
+struct InFlightDatagram {
+    deliver_at: crate::Instant,
+    to_server: bool,
+    via_virtual: bool,
+    data: Vec<u8>,
+}
+
+struct LatencyNet {
+    direct_one_way: Duration,
+    virtual_one_way: Duration,
+    drop_direct: bool,
+    queue: Vec<InFlightDatagram>,
+}
+
+impl LatencyNet {
+    fn pump(&mut self, t: crate::Instant, client: &mut Peer, server: &mut Peer) {
+        for (tx, data) in client.collect_transmits(t) {
+            self.enqueue(t, true, tx.local_slot.is_virtual(), data);
+        }
+        for (tx, data) in server.collect_transmits(t) {
+            self.enqueue(t, false, tx.local_slot.is_virtual(), data);
+        }
+    }
+
+    fn enqueue(&mut self, t: crate::Instant, to_server: bool, via_virtual: bool, data: Vec<u8>) {
+        if !via_virtual && self.drop_direct {
+            return;
+        }
+        let delay = if via_virtual {
+            self.virtual_one_way
+        } else {
+            self.direct_one_way
+        };
+        self.queue.push(InFlightDatagram {
+            deliver_at: t + delay,
+            to_server,
+            via_virtual,
+            data,
+        });
+    }
+
+    fn step(
+        &mut self,
+        t: crate::Instant,
+        limit: crate::Instant,
+        client: &mut Peer,
+        server: &mut Peer,
+    ) -> crate::Instant {
+        self.pump(t, client, server);
+        let next = self
+            .queue
+            .iter()
+            .map(|d| d.deliver_at)
+            .chain(client.conn_mut().poll_timeout())
+            .chain(server.conn_mut().poll_timeout())
+            .min()
+            .unwrap_or(limit)
+            .min(limit)
+            .max(t);
+        let (due, pending): (Vec<_>, Vec<_>) =
+            self.queue.drain(..).partition(|d| d.deliver_at <= next);
+        self.queue = pending;
+        for d in due {
+            match (d.to_server, d.via_virtual) {
+                (true, true) => {
+                    server.deliver(next, VIRTUAL_CLIENT_ADDR, SocketSlotId::VIRTUAL, d.data)
+                }
+                (true, false) => {
+                    server.deliver(next, DIRECT_CLIENT_ADDR, SocketSlotId::PRIMARY, d.data)
+                }
+                (false, true) => {
+                    client.deliver(next, VIRTUAL_SERVER_ADDR, SocketSlotId::VIRTUAL, d.data)
+                }
+                (false, false) => {
+                    client.deliver(next, DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY, d.data)
+                }
+            }
+        }
+        client.conn_mut().handle_timeout(next);
+        server.conn_mut().handle_timeout(next);
+        client.drain_events();
+        server.drain_events();
+        self.pump(next, client, server);
+        next
+    }
+}
+
+fn send_uni(peer: &mut Peer, payload: &[u8]) {
+    let id = peer
+        .conn_mut()
+        .streams()
+        .open(crate::Dir::Uni)
+        .expect("open uni stream");
+    peer.conn_mut()
+        .send_stream(id)
+        .write(payload)
+        .expect("write");
+    peer.conn_mut().send_stream(id).finish().expect("finish");
+}
+
+fn recv_uni(peer: &mut Peer) -> Option<Vec<u8>> {
+    let id = peer.conn_mut().streams().accept(crate::Dir::Uni)?;
+    let mut recv = peer.conn_mut().recv_stream(id);
+    let mut chunks = recv.read(true).ok()?;
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = chunks.next(4096) {
+        out.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    Some(out)
+}
+
+fn ping_pong(
+    net: &mut LatencyNet,
+    mut t: crate::Instant,
+    client: &mut Peer,
+    server: &mut Peer,
+    deadline: Duration,
+) -> (crate::Instant, Option<Duration>) {
+    let start = t;
+    send_uni(client, b"PING");
+    let mut ponged = false;
+    while t < start + deadline {
+        t = net.step(t, start + deadline, client, server);
+        if recv_uni(server).is_some() {
+            send_uni(server, b"PONG");
+        }
+        if recv_uni(client).is_some() {
+            ponged = true;
+            break;
+        }
+    }
+    (t, ponged.then(|| t - start))
+}
+
+#[test]
+fn wave4_path_standby_blackhole_during_drain_grace_fails_over_promptly() {
+    for direct_pings in 0..4usize {
+        let now = crate::Instant::now();
+        let (mut client, mut server, t) = build_standby_pair(
+            now,
+            Some(Duration::from_secs(120)),
+            Some(Duration::from_secs(120)),
+            3,
+            Duration::from_secs(25),
+        );
+        let mut net = LatencyNet {
+            direct_one_way: Duration::from_millis(15),
+            virtual_one_way: Duration::from_millis(20),
+            drop_direct: false,
+            queue: Vec::new(),
+        };
+        let queued = client
+            .conn_mut()
+            .probe_direct_candidates(t, &[(DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY)]);
+        assert_eq!(queued, 1);
+        let mut t = t;
+        let migrate_deadline = t + Duration::from_secs(5);
+        while client.conn().remote_address() != DIRECT_SERVER_ADDR && t < migrate_deadline {
+            t = net.step(t, t + Duration::from_secs(1), &mut client, &mut server);
+        }
+        assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+        for _ in 0..direct_pings {
+            let (t2, rtt) = ping_pong(
+                &mut net,
+                t,
+                &mut client,
+                &mut server,
+                Duration::from_secs(5),
+            );
+            assert!(rtt.is_some(), "direct ping before blackhole must succeed");
+            t = t2;
+        }
+        assert!(client.conn().in_connection_migration.is_some());
+        assert_eq!(client.conn().standby_relay_remote(), None);
+
+        let migrations_before = client.migrations.len();
+        net.drop_direct = true;
+        let (_, failover) = ping_pong(
+            &mut net,
+            t,
+            &mut client,
+            &mut server,
+            Duration::from_secs(10),
+        );
+        let failover = failover.expect("ping must survive direct blackhole during drain grace");
+        assert!(
+            failover < Duration::from_millis(1500),
+            "direct_pings={direct_pings}: failover ping took {failover:?}"
+        );
+        assert_eq!(client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
+        assert_eq!(server.conn().remote_address(), VIRTUAL_CLIENT_ADDR);
+        assert!(
+            client.migrations[migrations_before..]
+                .iter()
+                .any(|m| m.via_relay && m.rolled_back)
+        );
+        assert!(client.drained_virtual_routes.is_empty());
+    }
+}
