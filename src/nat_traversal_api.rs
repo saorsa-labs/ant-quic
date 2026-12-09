@@ -6126,49 +6126,28 @@ impl NatTraversalEndpoint {
                     self.traversal_event_notify.notify_waiters();
                     // #305: tracked so shutdown joins the dial and the session
                     // handle it stores before releasing the socket.
-                    let spawned = self.spawn_shutdown_tracked_worker(async move {
-                        let mut last_error = None;
-                        for addr in candidate_addrs {
-                            match Self::establish_connection_to_validated_candidate_inner(
-                                endpoint.clone(),
-                                Arc::clone(&active_sessions),
-                                Arc::clone(&connections),
-                                Arc::clone(&emitted_established_events),
-                                observed_address_tx.clone(),
-                                Arc::clone(&traversal_event_notify),
-                                Arc::clone(&incoming_notify),
-                                event_tx.clone(),
-                                event_callback.clone(),
-                                Arc::clone(&shutdown_flag),
-                                Arc::clone(&sweep_lock_source),
-                                reader_adoption_tx.clone(),
-                                local_peer_id,
-                                Arc::clone(&next_connection_generation),
-                                connection_timeout,
-                                target_peer,
-                                baseline,
-                                addr,
-                            )
-                            .await
-                            {
-                                Ok(()) => return,
-                                Err(error) => {
-                                    debug!(
-                                        "Background validated connection attempt to {} for peer {:?} failed: {}",
-                                        addr, target_peer, error
-                                    );
-                                    last_error = Some(error);
-                                }
-                            }
-                        }
-
-                        if let Some(error) = last_error {
-                            warn!(
-                                "Failed to establish any accepted direct path for peer {:?}: {}",
-                                target_peer, error
-                            );
-                        }
-                    });
+                    let spawned = self.spawn_shutdown_tracked_worker(
+                        Self::dial_accepted_coordination_candidates(
+                            endpoint,
+                            active_sessions,
+                            connections,
+                            emitted_established_events,
+                            observed_address_tx,
+                            traversal_event_notify,
+                            incoming_notify,
+                            event_tx,
+                            event_callback,
+                            shutdown_flag,
+                            sweep_lock_source,
+                            reader_adoption_tx,
+                            local_peer_id,
+                            next_connection_generation,
+                            connection_timeout,
+                            target_peer,
+                            baseline,
+                            candidate_addrs,
+                        ),
+                    );
                     if let Err(error) = spawned {
                         debug!(
                             "coordinator control accepted request_id={} not dialled: {}",
@@ -6254,49 +6233,28 @@ impl NatTraversalEndpoint {
 
                         // #305: tracked so shutdown joins the dial and the
                         // session handle it stores before releasing the socket.
-                        let spawned = self.spawn_shutdown_tracked_worker(async move {
-                            let mut last_error = None;
-                            for addr in normalized_initiator_addrs {
-                                match Self::establish_connection_to_validated_candidate_inner(
-                                    endpoint.clone(),
-                                    Arc::clone(&active_sessions),
-                                    Arc::clone(&connections),
-                                    Arc::clone(&emitted_established_events),
-                                    observed_address_tx.clone(),
-                                    Arc::clone(&traversal_event_notify),
-                                    Arc::clone(&incoming_notify),
-                                    event_tx.clone(),
-                                    event_callback.clone(),
-                                    Arc::clone(&shutdown_flag),
-                                    Arc::clone(&sweep_lock_source),
-                                    reader_adoption_tx.clone(),
-                                    local_peer_id,
-                                    Arc::clone(&next_connection_generation),
-                                    connection_timeout,
-                                    initiator_peer,
-                                    baseline,
-                                    addr,
-                                )
-                                .await
-                                {
-                                    Ok(()) => return,
-                                    Err(error) => {
-                                        debug!(
-                                            "Background inbound accepted connection attempt to {} for peer {:?} failed: {}",
-                                            addr, initiator_peer, error
-                                        );
-                                        last_error = Some(error);
-                                    }
-                                }
-                            }
-
-                            if let Some(error) = last_error {
-                                warn!(
-                                    "Failed to establish any inbound accepted direct path for peer {:?}: {}",
-                                    initiator_peer, error
-                                );
-                            }
-                        });
+                        let spawned = self.spawn_shutdown_tracked_worker(
+                            Self::dial_accepted_coordination_candidates(
+                                endpoint,
+                                active_sessions,
+                                connections,
+                                emitted_established_events,
+                                observed_address_tx,
+                                traversal_event_notify,
+                                incoming_notify,
+                                event_tx,
+                                event_callback,
+                                shutdown_flag,
+                                sweep_lock_source,
+                                reader_adoption_tx,
+                                local_peer_id,
+                                next_connection_generation,
+                                connection_timeout,
+                                initiator_peer,
+                                baseline,
+                                normalized_initiator_addrs,
+                            ),
+                        );
                         if let Err(error) = spawned {
                             debug!(
                                 "coordinator control accepted inbound request_id={} not dialled: {}",
@@ -15086,6 +15044,76 @@ impl NatTraversalEndpoint {
         }
     }
 
+    async fn dial_accepted_coordination_candidates(
+        endpoint: InnerEndpoint,
+        active_sessions: Arc<dashmap::DashMap<PeerId, NatTraversalSession>>,
+        connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
+        emitted_established_events: Arc<dashmap::DashSet<PeerId>>,
+        observed_address_tx: mpsc::UnboundedSender<ObservedAddressReport>,
+        traversal_event_notify: Arc<tokio::sync::Notify>,
+        incoming_notify: Arc<tokio::sync::Notify>,
+        event_tx: Option<PollEventQueue>,
+        event_callback: Option<Arc<dyn Fn(NatTraversalEvent) + Send + Sync>>,
+        shutdown_flag: Arc<AtomicBool>,
+        sweep_lock_source: Arc<ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>>,
+        reader_adoption_tx: Option<mpsc::UnboundedSender<ReaderAdoption>>,
+        local_peer_id: PeerId,
+        next_connection_generation: Arc<AtomicU64>,
+        connection_timeout: Duration,
+        peer_id: PeerId,
+        baseline: Option<usize>,
+        candidate_addrs: Vec<SocketAddr>,
+    ) {
+        let mut last_error = None;
+        for addr in candidate_addrs {
+            if Self::is_newer_open_winner(&connections, &peer_id, baseline, None) {
+                debug!(
+                    peer_id = ?peer_id,
+                    "abandoning remaining accepted-coordination candidates: another connection to the peer is live"
+                );
+                return;
+            }
+            match Self::establish_connection_to_validated_candidate_inner(
+                endpoint.clone(),
+                Arc::clone(&active_sessions),
+                Arc::clone(&connections),
+                Arc::clone(&emitted_established_events),
+                observed_address_tx.clone(),
+                Arc::clone(&traversal_event_notify),
+                Arc::clone(&incoming_notify),
+                event_tx.clone(),
+                event_callback.clone(),
+                Arc::clone(&shutdown_flag),
+                Arc::clone(&sweep_lock_source),
+                reader_adoption_tx.clone(),
+                local_peer_id,
+                Arc::clone(&next_connection_generation),
+                connection_timeout,
+                peer_id,
+                baseline,
+                addr,
+            )
+            .await
+            {
+                Ok(()) => return,
+                Err(error) => {
+                    debug!(
+                        "Background accepted-coordination connection attempt to {} for peer {:?} failed: {}",
+                        addr, peer_id, error
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        if let Some(error) = last_error {
+            warn!(
+                "Failed to establish any accepted direct path for peer {:?}: {}",
+                peer_id, error
+            );
+        }
+    }
+
     /// Establish connection to a validated candidate address
     #[allow(dead_code)]
     async fn establish_connection_to_validated_candidate(
@@ -15153,6 +15181,17 @@ impl NatTraversalEndpoint {
             candidate_address, peer_id
         );
 
+        if Self::is_newer_open_winner(&connections, &peer_id, baseline, None) {
+            debug!(
+                peer_id = ?peer_id,
+                candidate_address = %candidate_address,
+                "skipping accepted-coordination dial: another connection to the peer is live"
+            );
+            return Err(NatTraversalError::ConnectionFailed(
+                "another connection to the peer became live before the dial".to_string(),
+            ));
+        }
+
         // Attempt connection to the validated address
         let connecting = endpoint
             .connect(candidate_address, "nat-traversal-peer")
@@ -15177,6 +15216,46 @@ impl NatTraversalEndpoint {
             }
         };
 
+        Self::publish_accepted_coordination_dial(
+            active_sessions,
+            connections,
+            emitted_established_events,
+            observed_address_tx,
+            traversal_event_notify,
+            incoming_notify,
+            event_tx,
+            event_callback,
+            shutdown_flag,
+            sweep_lock_source,
+            reader_adoption_tx,
+            local_peer_id,
+            next_connection_generation,
+            peer_id,
+            baseline,
+            candidate_address,
+            connection,
+        )
+    }
+
+    fn publish_accepted_coordination_dial(
+        active_sessions: Arc<dashmap::DashMap<PeerId, NatTraversalSession>>,
+        connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
+        emitted_established_events: Arc<dashmap::DashSet<PeerId>>,
+        observed_address_tx: mpsc::UnboundedSender<ObservedAddressReport>,
+        traversal_event_notify: Arc<tokio::sync::Notify>,
+        incoming_notify: Arc<tokio::sync::Notify>,
+        event_tx: Option<PollEventQueue>,
+        event_callback: Option<Arc<dyn Fn(NatTraversalEvent) + Send + Sync>>,
+        shutdown_flag: Arc<AtomicBool>,
+        sweep_lock_source: Arc<ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>>,
+        reader_adoption_tx: Option<mpsc::UnboundedSender<ReaderAdoption>>,
+        local_peer_id: PeerId,
+        next_connection_generation: Arc<AtomicU64>,
+        peer_id: PeerId,
+        baseline: Option<usize>,
+        candidate_address: SocketAddr,
+        connection: InnerConnection,
+    ) -> Result<(), NatTraversalError> {
         // #313 R1 (Q6): bind the authenticated identity before anything is
         // published. A connection that is not the coordination target is
         // closed; it was never inserted, so the target's winner and session
@@ -15193,23 +15272,6 @@ impl NatTraversalEndpoint {
             ));
         }
 
-        // CRITICAL: Lock ordering fix for deadlock prevention
-        // Always access active_sessions BEFORE connections to prevent A-B vs B-A deadlock.
-        // Pattern in poll(): active_sessions.iter_mut() -> connections access
-        // Pattern here must match: active_sessions access -> connections.insert()
-        //
-        // Step 1: Update session state first (acquires active_sessions lock)
-        if let Some(mut session) = active_sessions.get_mut(&peer_id) {
-            Self::set_session_phase(
-                session.value_mut(),
-                std::time::Instant::now(),
-                TraversalPhase::Connected,
-            );
-        }
-        // Step 2: Drop the active_sessions ref before accessing connections
-        // (ref is dropped when session goes out of scope at end of if block)
-
-        // Step 3: Now safe to register the winner.
         // #313 R1: the lifecycle tracks this winner. Master's policy is kept:
         // the coordinator connection always takes the slot, and the
         // connection it displaces becomes Superseded. Nothing is closed: the
@@ -15253,7 +15315,13 @@ impl NatTraversalEndpoint {
         // layer for its reader; the displaced winner keeps its own.
         Self::signal_reader_adoption(reader_adoption_tx.as_ref(), peer_id, &connection);
         if let Some(mut entry) = active_sessions.get_mut(&peer_id) {
-            entry.value_mut().session_state.connection = Some(connection.clone());
+            let session = entry.value_mut();
+            Self::set_session_phase(
+                session,
+                std::time::Instant::now(),
+                TraversalPhase::Connected,
+            );
+            session.session_state.connection = Some(connection.clone());
         }
 
         let event_tx = event_tx.ok_or_else(|| {
@@ -21748,6 +21816,150 @@ mod tests {
             )));
 
             drop(previous);
+            shutdown_all(&[&endpoint, &target]).await;
+        }
+
+        fn outgoing_handshakes(endpoint: &NatTraversalEndpoint) -> u64 {
+            endpoint
+                .get_endpoint()
+                .expect("quic endpoint")
+                .stats()
+                .outgoing_handshakes
+        }
+
+        #[tokio::test]
+        async fn abandoned_candidate_dial_does_not_dial_the_remaining_candidates() {
+            let target_id = identity();
+            let target = endpoint_with(Some(&target_id)).await;
+            let target_addr = target
+                .shutdown_socket_address_for_test()
+                .expect("target address");
+            let endpoint = endpoint_with(None).await;
+            let peer = target_id.peer_id;
+            let mut first = UdpGate::new(target_addr).await;
+            let second = UdpGate::new(target_addr).await;
+
+            let before = outgoing_handshakes(&endpoint);
+            let dial = tokio::spawn(NatTraversalEndpoint::dial_accepted_coordination_candidates(
+                endpoint.inner_endpoint.clone().expect("quic endpoint"),
+                Arc::clone(&endpoint.active_sessions),
+                Arc::clone(&endpoint.connections),
+                Arc::clone(&endpoint.emitted_established_events),
+                endpoint.observed_address_tx.clone(),
+                Arc::clone(&endpoint.traversal_event_notify),
+                Arc::clone(&endpoint.incoming_notify),
+                endpoint.event_tx.clone(),
+                endpoint.event_callback.clone(),
+                Arc::clone(&endpoint.shutdown),
+                Arc::clone(&endpoint.connection_lifecycle),
+                endpoint.reader_adoption_sender(),
+                endpoint.local_peer_id,
+                Arc::clone(&endpoint.next_connection_generation),
+                Duration::from_secs(30),
+                peer,
+                None,
+                vec![first.addr, second.addr],
+            ));
+            first.wait_for_dropped_packet().await;
+            assert_eq!(outgoing_handshakes(&endpoint) - before, 1);
+
+            let (_, relayed) = endpoint
+                .materialize_connection_for_test(raw_dial(&endpoint, &target).await)
+                .expect("the stand-in relayed connection registers");
+            tokio::time::timeout(Duration::from_secs(20), dial)
+                .await
+                .expect("the abandoned dial ends")
+                .expect("dial task");
+
+            assert_eq!(
+                outgoing_handshakes(&endpoint) - before,
+                2,
+                "only the first candidate and the stand-in connection were dialled"
+            );
+            assert_eq!(*second.seen.borrow(), 0);
+            assert_eq!(winner_id(&endpoint, &peer), Some(relayed.stable_id()));
+            assert!(is_live(state_of(&endpoint, &peer, relayed.stable_id())));
+
+            drop(relayed);
+            drop(first);
+            drop(second);
+            shutdown_all(&[&endpoint, &target]).await;
+        }
+
+        #[tokio::test]
+        async fn rejected_accepted_coordination_registration_leaves_the_session_unconnected() {
+            let target_id = identity();
+            let target = endpoint_with(Some(&target_id)).await;
+            let target_addr = target
+                .shutdown_socket_address_for_test()
+                .expect("target address");
+            let endpoint = endpoint_with(None).await;
+            let peer = target_id.peer_id;
+
+            let (_, relayed) = endpoint
+                .materialize_connection_for_test(raw_dial(&endpoint, &target).await)
+                .expect("the live connection registers");
+            let stale = raw_dial(&endpoint, &target).await;
+
+            let now = std::time::Instant::now();
+            endpoint.active_sessions.insert(
+                peer,
+                NatTraversalSession {
+                    peer_id: peer,
+                    coordinator: target_addr,
+                    attempt: 1,
+                    started_at: now,
+                    phase_started_at: now,
+                    phase: TraversalPhase::Validation,
+                    candidates: Vec::new(),
+                    last_progress_at: now,
+                    next_deadline: None,
+                    retry_at: None,
+                    last_failure: None,
+                    session_state: SessionState {
+                        state: ConnectionState::Connecting,
+                        last_transition: now,
+                        connection: None,
+                        active_attempts: Vec::new(),
+                        metrics: ConnectionMetrics::default(),
+                    },
+                },
+            );
+
+            let outcome = NatTraversalEndpoint::publish_accepted_coordination_dial(
+                Arc::clone(&endpoint.active_sessions),
+                Arc::clone(&endpoint.connections),
+                Arc::clone(&endpoint.emitted_established_events),
+                endpoint.observed_address_tx.clone(),
+                Arc::clone(&endpoint.traversal_event_notify),
+                Arc::clone(&endpoint.incoming_notify),
+                endpoint.event_tx.clone(),
+                endpoint.event_callback.clone(),
+                Arc::clone(&endpoint.shutdown),
+                Arc::clone(&endpoint.connection_lifecycle),
+                endpoint.reader_adoption_sender(),
+                endpoint.local_peer_id,
+                Arc::clone(&endpoint.next_connection_generation),
+                peer,
+                None,
+                target_addr,
+                stale.clone(),
+            );
+
+            assert!(
+                outcome.is_err(),
+                "a stale dial behind a newer live connection is rejected"
+            );
+            {
+                let session = endpoint.active_sessions.get(&peer).expect("session kept");
+                assert_ne!(session.phase, TraversalPhase::Connected);
+                assert!(session.session_state.connection.is_none());
+            }
+            assert_eq!(winner_id(&endpoint, &peer), Some(relayed.stable_id()));
+            assert!(is_live(state_of(&endpoint, &peer, relayed.stable_id())));
+
+            drop(stale);
+            drop(relayed);
             shutdown_all(&[&endpoint, &target]).await;
         }
     }
