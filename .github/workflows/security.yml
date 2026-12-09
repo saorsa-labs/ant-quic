@@ -13,16 +13,8 @@ on:
   workflow_dispatch:
   push:
     branches: [master, main]
-    paths:
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
-      - '.github/workflows/security.yml'
-      - 'deny.toml'
   pull_request:
     branches: [master, main]
-    paths:
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
   schedule:
     # Run daily at 2 AM UTC
     - cron: '0 2 * * *'
@@ -32,9 +24,41 @@ permissions:
   pull-requests: write
 
 jobs:
+  changes:
+    name: Check Security Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            python3 scripts/ci/check_paths.py \
+              '**/Cargo.toml' \
+              '**/Cargo.lock'
+          else
+            python3 scripts/ci/check_paths.py \
+              '**/Cargo.toml' \
+              '**/Cargo.lock' \
+              '.github/workflows/security.yml' \
+              'deny.toml'
+          fi
+
   # Vulnerability scanning with cargo-audit
   vulnerability-scan:
     name: Vulnerability Scan
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,6 +126,8 @@ jobs:
   # License and dependency policy enforcement with cargo-deny
   policy-check:
     name: Policy Check
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -149,6 +175,8 @@ jobs:
   # Supply chain security (informational, non-blocking)
   supply-chain:
     name: Supply Chain Security
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true  # Don't block builds on supply chain failures
     steps:
@@ -188,6 +216,8 @@ jobs:
   # SBOM generation
   sbom-generation:
     name: Generate SBOM
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -220,8 +250,8 @@ jobs:
   # Security metrics and reporting
   security-report:
     name: Security Report
-    needs: [vulnerability-scan, policy-check, supply-chain]
-    if: always()
+    needs: [changes, vulnerability-scan, policy-check, supply-chain]
+    if: always() && needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -264,8 +294,9 @@ jobs:
   # Dependency review for PRs (GitHub's dependency review action)
   dependency-review:
     name: Dependency Review
+    needs: changes
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.changed == 'true'
     steps:
       - uses: actions/checkout@v5
 
@@ -287,8 +318,8 @@ jobs:
   # Fail the workflow if critical vulnerabilities are found
   security-gate:
     name: Security Gate
-    needs: [vulnerability-scan, policy-check, dependency-review]
-    if: github.event_name == 'pull_request'
+    needs: [changes, vulnerability-scan, policy-check, dependency-review]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check security status
@@ -309,3 +340,53 @@ jobs:
           fi
 
           echo "All security checks passed!"
+
+  security-policy-gate:
+    name: Security Policy Gate
+    needs: [changes, vulnerability-scan, policy-check, supply-chain, sbom-generation, dependency-review, security-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate security policy gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          VULN_RESULT: ${{ needs.vulnerability-scan.result }}
+          POLICY_RESULT: ${{ needs.policy-check.result }}
+          SBOM_RESULT: ${{ needs.sbom-generation.result }}
+          DEP_REVIEW_RESULT: ${{ needs.dependency-review.result }}
+          SEC_GATE_RESULT: ${{ needs.security-gate.result }}
+        run: |
+          {
+            echo "### Security Policy Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check Security Paths | ${CHANGES_RESULT} |"
+            echo "| Vulnerability Scan | ${VULN_RESULT} |"
+            echo "| Policy Check | ${POLICY_RESULT} |"
+            echo "| Generate SBOM | ${SBOM_RESULT} |"
+            echo "| Dependency Review | ${DEP_REVIEW_RESULT} |"
+            echo "| Security Gate | ${SEC_GATE_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          cancelled=0
+          for result in "$CHANGES_RESULT" "$VULN_RESULT" "$POLICY_RESULT" "$SBOM_RESULT" "$DEP_REVIEW_RESULT" "$SEC_GATE_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              cancelled) cancelled=1 ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Security Policy Gate failed (changes=${CHANGES_RESULT}, vuln=${VULN_RESULT}, policy=${POLICY_RESULT}, sbom=${SBOM_RESULT}, dep-review=${DEP_REVIEW_RESULT}, security-gate=${SEC_GATE_RESULT})"
+            exit 1
+          fi
+
+          if [ "$cancelled" -ne 0 ]; then
+            echo "::notice::Security run was cancelled; treating gate as neutral."
+            exit 0
+          fi
+
+          echo "Security Policy Gate passed."

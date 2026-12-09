@@ -7,24 +7,8 @@ name: Benchmarks
 on:
   push:
     branches: [master, main]
-    paths:
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "benches/**"
-      - "scripts/ci/bench_gate.py"
-      - "scripts/ci/test_bench_gate.py"
-      - ".github/workflows/benchmarks.yml"
   pull_request:
     branches: [master, main]
-    paths:
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "benches/**"
-      - "scripts/ci/bench_gate.py"
-      - "scripts/ci/test_bench_gate.py"
-      - ".github/workflows/benchmarks.yml"
   workflow_dispatch:
     inputs:
       baseline:
@@ -51,8 +35,37 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Check Benchmark Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 scripts/ci/check_paths.py \
+            'src/**' \
+            'Cargo.toml' \
+            'Cargo.lock' \
+            'benches/**' \
+            'scripts/ci/bench_gate.py' \
+            'scripts/ci/test_bench_gate.py' \
+            '.github/workflows/benchmarks.yml'
+
   benchmark:
     name: Run Benchmarks
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     # Comment on PR calls POST /issues/{n}/comments. Run 40476287761 was
     # rejected with x-accepted-github-permissions: issues=write; pull_requests=write.
@@ -481,8 +494,8 @@ jobs:
       contents: write
     # Allow this job to fail - benchmark history is optional and may fail on forks
     continue-on-error: true
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
-    needs: benchmark
+    if: needs.changes.outputs.changed == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    needs: [changes, benchmark]
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -520,3 +533,49 @@ jobs:
           branch: benchmark-history
           create_branch: true
           push_options: '--force'
+
+  benchmarks-gate:
+    name: Benchmarks Gate
+    needs: [changes, benchmark, profile, memory-analysis, benchmark-history]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate benchmarks gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BENCHMARK_RESULT: ${{ needs.benchmark.result }}
+          PROFILE_RESULT: ${{ needs.profile.result }}
+          MEMORY_RESULT: ${{ needs.memory-analysis.result }}
+        run: |
+          {
+            echo "### Benchmarks Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check Benchmark Paths | ${CHANGES_RESULT} |"
+            echo "| Run Benchmarks | ${BENCHMARK_RESULT} |"
+            echo "| CPU Profiling | ${PROFILE_RESULT} |"
+            echo "| Memory Analysis | ${MEMORY_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          cancelled=0
+          for result in "$CHANGES_RESULT" "$BENCHMARK_RESULT" "$PROFILE_RESULT" "$MEMORY_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              cancelled) cancelled=1 ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Benchmarks Gate failed (changes=${CHANGES_RESULT}, benchmark=${BENCHMARK_RESULT}, profile=${PROFILE_RESULT}, memory=${MEMORY_RESULT})"
+            exit 1
+          fi
+
+          if [ "$cancelled" -ne 0 ]; then
+            echo "::notice::Benchmarks run was cancelled; treating gate as neutral."
+            exit 0
+          fi
+
+          echo "Benchmarks Gate passed."

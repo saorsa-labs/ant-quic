@@ -2,14 +2,10 @@ name: Registration fixture proof
 
 on:
   workflow_dispatch:
+  push:
+    branches: [master, main]
   pull_request:
     branches: [master, main]
-    paths:
-      - 'src/nat_traversal_api.rs'
-      - 'src/p2p_endpoint.rs'
-      - 'scripts/registration-fixture-proof.py'
-      - 'Cargo.lock'
-      - '.github/workflows/registration-fixture-proof.yml'
 
 permissions:
   contents: read
@@ -24,7 +20,34 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  changes:
+    name: Check Registration Fixture Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 scripts/ci/check_paths.py \
+            'src/nat_traversal_api.rs' \
+            'src/p2p_endpoint.rs' \
+            'scripts/registration-fixture-proof.py' \
+            'Cargo.lock' \
+            '.github/workflows/registration-fixture-proof.yml'
+
   proof:
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -133,3 +156,45 @@ jobs:
           name: registration-fixture-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: registration-fixture-logs/
           if-no-files-found: error
+
+  registration-fixture-gate:
+    name: Registration Fixture Gate
+    needs: [changes, proof]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate registration fixture gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          PROOF_RESULT: ${{ needs.proof.result }}
+        run: |
+          {
+            echo "### Registration Fixture Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check Registration Fixture Paths | ${CHANGES_RESULT} |"
+            echo "| Proof | ${PROOF_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          cancelled=0
+          for result in "$CHANGES_RESULT" "$PROOF_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              cancelled) cancelled=1 ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Registration Fixture Gate failed (changes=${CHANGES_RESULT}, proof=${PROOF_RESULT})"
+            exit 1
+          fi
+
+          if [ "$cancelled" -ne 0 ]; then
+            echo "::notice::Registration Fixture run was cancelled; treating gate as neutral."
+            exit 0
+          fi
+
+          echo "Registration Fixture Gate passed."
