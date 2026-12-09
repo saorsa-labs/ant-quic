@@ -698,6 +698,11 @@ class NetnsLab:
 # ---------------------------------------------------------------------------
 
 
+UDP_PROBE_SCRIPT = Path(__file__).resolve().parent / "udp_probe.py"
+UDP_PROBE_TRIES = 5
+UDP_PROBE_PER_TRY_TIMEOUT_S = 0.5
+
+
 def udp_echo_probe(
     sender_ns: str,
     targets: list[tuple[str, str, int]],
@@ -705,24 +710,27 @@ def udp_echo_probe(
     ipv6: bool = False,
     local_port: int = 44555,
 ) -> list[tuple[str, int]]:
-    """Run a tiny UDP echo responder in each target ns, send from one socket in sender_ns.
+    """Run a UDP echo responder in each target ns, probe them in order from one socket in sender_ns.
 
     `targets`: list of (target_ns, target_ip, target_port).
     Returns list of observed `(src_ip, src_port)` as seen by each target.
+
+    Probes are retransmitted (see `udp_probe.py`) because some topologies put
+    `netem loss` on the router's WAN egress; a single lost datagram must not be
+    reported as an infrastructure failure. All targets are probed from the same
+    client socket, so EIM/EDM mapping comparisons are unchanged.
     """
-    fam = "socket.AF_INET6" if ipv6 else "socket.AF_INET"
-    server_code = (
-        f"import socket, json; s=socket.socket({fam}, socket.SOCK_DGRAM); "
-        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
-        "s.bind((%r, %d)); print('READY', flush=True); s.settimeout(4.0); "
-        "data, addr = s.recvfrom(2048); s.sendto(json.dumps([addr[0], addr[1]]).encode(), addr)"
-    )
     prefix = ["sudo", "-n"] if os.geteuid() != 0 else []
+    v6_flag = ["--ipv6"] if ipv6 else []
+    budget_s = len(targets) * UDP_PROBE_TRIES * UDP_PROBE_PER_TRY_TIMEOUT_S + 5.0
     servers: list[subprocess.Popen[str]] = []
     try:
         for t_ns, t_ip, t_port in targets:
             p = subprocess.Popen(
-                prefix + ["ip", "netns", "exec", t_ns, "python3", "-c", server_code % (t_ip, t_port)],
+                prefix
+                + ["ip", "netns", "exec", t_ns, "python3", "-B", str(UDP_PROBE_SCRIPT), "server"]
+                + ["--bind", t_ip, "--port", str(t_port), "--lifetime", str(budget_s + 5.0)]
+                + v6_flag,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -733,24 +741,25 @@ def udp_echo_probe(
             assert p.stdout is not None
             if "READY" not in p.stdout.readline():
                 raise InfraError(f"udp_echo_probe server failed to become ready: {p.stderr.read() if p.stderr else ''}")
-        client_code = (
-            f"import socket, json; s=socket.socket({fam}, socket.SOCK_DGRAM); "
-            f"s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
-            f"s.bind(('::' if {ipv6} else '0.0.0.0', {local_port})); s.settimeout(3.0); "
-            f"out=[];\n"
-            f"for ip, port in {[(ip, p) for _, ip, p in targets]!r}:\n"
-            f"    s.sendto(b'probe', (ip, port))\n"
-            f"    data, _ = s.recvfrom(2048)\n"
-            f"    out.append(json.loads(data.decode()))\n"
-            f"print(json.dumps(out))"
-        )
-        res = netns_exec(sender_ns, ["python3", "-c", client_code], timeout=10.0)
+        client_cmd = ["python3", "-B", str(UDP_PROBE_SCRIPT), "client", "--local-port", str(local_port)]
+        client_cmd += ["--tries", str(UDP_PROBE_TRIES), "--per-try-timeout", str(UDP_PROBE_PER_TRY_TIMEOUT_S)]
+        client_cmd += v6_flag
+        for _, ip, port in targets:
+            client_cmd += ["--target", f"{ip},{port}"]
+        res = netns_exec(sender_ns, client_cmd, timeout=budget_s)
         return [(row[0], int(row[1])) for row in json.loads(res.stdout.strip())]
     finally:
+        # SIGTERM (not SIGKILL) so `sudo` relays it to the looping responder;
+        # `--lifetime` bounds any responder that still escapes.
         for p in servers:
             if p.poll() is None:
+                p.terminate()
+        for p in servers:
+            try:
+                p.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
                 p.kill()
-            p.wait()
+                p.wait()
 
 
 def udp_unsolicited_arrives(
