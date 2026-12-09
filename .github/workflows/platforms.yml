@@ -237,11 +237,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$DEFINE_MATRIX_RESULT" "$TEST_RESULT" "$MSRV_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -249,11 +247,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::Platforms Gate failed (define-matrix=${DEFINE_MATRIX_RESULT}, test=${TEST_RESULT}, msrv=${MSRV_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::Platforms run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "Platforms Gate passed."
