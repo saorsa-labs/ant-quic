@@ -163,7 +163,8 @@ pub struct StrategyConfig {
     pub holepunch_timeout: Duration,
     /// Budget for relay connection attempts.
     pub relay_timeout: Duration,
-    /// Maximum number of hole-punch rounds before falling back to relay
+    /// Maximum number of hole-punch rounds before falling back to relay;
+    /// `0` skips hole-punching entirely, even when a coordinator is set
     pub max_holepunch_rounds: u32,
     /// Whether to attempt IPv6 connections
     pub ipv6_enabled: bool,
@@ -432,7 +433,11 @@ impl ConnectionStrategy {
     }
 
     fn transition_to_holepunch_internal(&mut self) {
-        if let Some(coordinator) = self.config.coordinator {
+        if let Some(coordinator) = self
+            .config
+            .coordinator
+            .filter(|_| self.config.max_holepunch_rounds > 0)
+        {
             self.stage = ConnectionStage::HolePunching {
                 coordinator,
                 round: 1,
@@ -773,6 +778,59 @@ mod tests {
         } else {
             panic!("Expected Relay stage");
         }
+    }
+
+    #[test]
+    fn zero_holepunch_rounds_skips_punching_despite_coordinator() {
+        let config = StrategyConfig::new()
+            .with_coordinator("127.0.0.1:9000".parse().unwrap())
+            .with_relay("127.0.0.1:9001".parse().unwrap())
+            .with_max_holepunch_rounds(0);
+
+        let mut via_ipv6 = ConnectionStrategy::new(config.clone());
+        via_ipv6.transition_to_ipv6("IPv4 failed");
+        via_ipv6.transition_to_holepunch("IPv6 failed");
+
+        let mut via_skip = ConnectionStrategy::new(config.clone());
+        via_skip.skip_direct_stages("Handled by Happy Eyeballs");
+
+        let mut via_ipv4_only = ConnectionStrategy::new(config.with_ipv6_enabled(false));
+        via_ipv4_only.transition_to_ipv6("IPv4 failed");
+
+        for strategy in [&via_ipv6, &via_skip, &via_ipv4_only] {
+            assert!(
+                matches!(
+                    strategy.current_stage(),
+                    ConnectionStage::Relay { relay_addr, relay_index: 0, .. }
+                        if relay_addr.port() == 9001
+                ),
+                "expected Relay stage, got {:?}",
+                strategy.current_stage()
+            );
+            assert!(
+                !strategy
+                    .errors()
+                    .iter()
+                    .any(|e| matches!(e.method, AttemptedMethod::HolePunch { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn zero_holepunch_rounds_without_relay_fails_instead_of_punching() {
+        let config = StrategyConfig::new()
+            .with_coordinator("127.0.0.1:9000".parse().unwrap())
+            .with_relay_enabled(false)
+            .with_max_holepunch_rounds(0);
+        let mut strategy = ConnectionStrategy::new(config);
+
+        strategy.transition_to_ipv6("IPv4 failed");
+        strategy.transition_to_holepunch("IPv6 failed");
+
+        assert!(matches!(
+            strategy.current_stage(),
+            ConnectionStage::Failed { .. }
+        ));
     }
 
     #[test]
