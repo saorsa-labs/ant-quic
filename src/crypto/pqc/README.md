@@ -62,10 +62,8 @@ The PQC module is ready with placeholder implementations:
 - ✅ Ed25519 for 32-byte PeerId compact identifier ONLY
 
 ### rustls Integration (v0.2: Pure PQC)
-- ✅ PqcCryptoProvider structure defined
-- ✅ Pure PQC cipher suites (TLS13_AES_128_GCM_SHA256 with ML-KEM-768)
-- ✅ Extension trait PqcConfigExt for ClientConfig/ServerConfig
-- ✅ Functions to add PQC support: with_pqc_support(), with_pqc_support_server()
+- ✅ `create_crypto_provider()` builds a pure PQC provider (ML-KEM key exchange, ML-DSA-65 verification)
+- ✅ Provider construction fails closed: no classical fallback
 - ✅ Comprehensive test suite
 - ✅ rustls-post-quantum integration for ML-KEM support
 
@@ -191,22 +189,10 @@ let mut verifier = PqcRawPublicKeyVerifier::new(vec![]);
 verifier.add_trusted_key(extended_key);
 verifier.add_trusted_key(pqc_key);
 
-// rustls Integration (placeholder)
-use ant_quic::{ClientConfig, ServerConfig};
-use ant_quic::crypto::pqc::rustls_provider::{with_pqc_support, with_pqc_support_server};
+// rustls Integration: errors instead of falling back to classical crypto
+use ant_quic::crypto::rustls::configured_provider_with_pqc;
 
-// Client with PQC support
-let client_config = ClientConfig::try_with_platform_verifier()?;
-let pqc_client = with_pqc_support(client_config)?;
-
-// Server with PQC support  
-let server_config = ServerConfig::with_single_cert(certs, key)?;
-let pqc_server = with_pqc_support_server(server_config)?;
-
-// Check PQC support
-use ant_quic::crypto::pqc::rustls_provider::PqcConfigExt;
-assert!(pqc_client.has_pqc_support());
-assert!(pqc_server.has_pqc_support());
+let provider = configured_provider_with_pqc(None)?;
 ```
 
 ## Testing

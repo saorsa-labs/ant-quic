@@ -235,10 +235,13 @@ impl CertificateManager {
 
         self.validate_certificate(bundle)?;
 
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(bundle.cert_chain.clone(), bundle.private_key.clone_key())
-            .map_err(|e| CertificateError::ValidationFailed(e.to_string()))?;
+        let server_config =
+            ServerConfig::builder_with_provider(crate::crypto::rustls::configured_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| CertificateError::ValidationFailed(e.to_string()))?
+                .with_no_client_auth()
+                .with_single_cert(bundle.cert_chain.clone(), bundle.private_key.clone_key())
+                .map_err(|e| CertificateError::ValidationFailed(e.to_string()))?;
 
         Ok(Arc::new(server_config))
     }
@@ -247,9 +250,13 @@ impl CertificateManager {
     pub fn create_client_config(&self) -> Result<Arc<rustls::ClientConfig>, CertificateError> {
         use rustls::ClientConfig;
 
+        let builder =
+            ClientConfig::builder_with_provider(crate::crypto::rustls::configured_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| CertificateError::ValidationFailed(e.to_string()))?;
         let config = if self.ca_certs.is_empty() {
             // For development/testing - accept any certificate
-            ClientConfig::builder()
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoCertificateVerifier))
                 .with_no_client_auth()
@@ -262,7 +269,7 @@ impl CertificateManager {
                 })?;
             }
 
-            ClientConfig::builder()
+            builder
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         };

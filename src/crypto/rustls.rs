@@ -680,41 +680,29 @@ pub(crate) fn initial_suite_from_provider(
 }
 
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    // Mark KEM-only intent for tests; group restriction wiring follows.
+    let provider =
+        Arc::new(crate::crypto::pqc::pqc_crypto_provider::create_pqc_key_exchange_provider());
     DEBUG_KEM_ONLY.store(true, Ordering::Relaxed);
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    Arc::new(provider)
+    provider
 }
 
 /// Create a CryptoProvider with PQC support
 ///
-/// v0.13.0+: PQC is always enabled. This function creates a provider that uses
-/// PQC key exchange groups (pure ML-KEM only).
-/// Classical algorithms like X25519 are excluded.
+/// The provider offers only pure ML-KEM key exchange groups and only ML-DSA-65
+/// signature verification. If no `PqcConfig` is provided, the default
+/// configuration is used.
 ///
-/// If no `PqcConfig` is provided, a default configuration with both ML-KEM and
-/// ML-DSA enabled is used.
+/// # Errors
+///
+/// Returns an error if the PQC provider cannot be built. There is no classical
+/// fallback.
 pub fn configured_provider_with_pqc(
     config: Option<&PqcConfig>,
-) -> Arc<rustls::crypto::CryptoProvider> {
-    // v0.13.0+: Always use PQC
-    DEBUG_KEM_ONLY.store(true, Ordering::Relaxed);
-
-    // Use provided config or create default PQC config
+) -> Result<Arc<rustls::crypto::CryptoProvider>, crate::crypto::pqc::PqcError> {
     let default_config = PqcConfig::default();
-    let pqc_config = config.unwrap_or(&default_config);
-
-    // Use the PQC crypto provider factory
-    match crate::crypto::pqc::create_crypto_provider(pqc_config) {
-        Ok(provider) => provider,
-        Err(e) => {
-            tracing::warn!(
-                "Failed to create PQC provider: {:?}, falling back to default",
-                e
-            );
-            configured_provider()
-        }
-    }
+    let provider = crate::crypto::pqc::create_crypto_provider(config.unwrap_or(&default_config))?;
+    DEBUG_KEM_ONLY.store(true, Ordering::Relaxed);
+    Ok(provider)
 }
 
 /// Validate that a connection used PQC algorithms
@@ -804,5 +792,52 @@ fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
         0xff00_001d..=0xff00_0020 => Ok(Version::V1Draft),
         0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
         _ => Err(UnsupportedVersion),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_pure_ml_kem(provider: &rustls::crypto::CryptoProvider) {
+        assert!(!provider.kx_groups.is_empty());
+        for group in &provider.kx_groups {
+            assert!(
+                crate::crypto::pqc::is_pqc_group(group.name()),
+                "classical key exchange group offered: {:?}",
+                group.name()
+            );
+        }
+    }
+
+    #[test]
+    fn x509_configs_offer_only_ml_kem_key_exchange() {
+        assert_pure_ml_kem(&configured_provider());
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let chain = vec![CertificateDer::from(cert.cert)];
+        let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server = QuicServerConfig::inner(chain.clone(), key).unwrap();
+        assert_pure_ml_kem(server.crypto_provider());
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(chain[0].clone()).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            roots.into(),
+            configured_provider(),
+        )
+        .build()
+        .unwrap();
+        let client = QuicClientConfig::inner(verifier).unwrap();
+        assert_pure_ml_kem(client.crypto_provider());
+    }
+
+    #[test]
+    fn configured_provider_with_pqc_errors_instead_of_falling_back() {
+        let invalid = PqcConfig {
+            ml_kem_enabled: false,
+            ..PqcConfig::default()
+        };
+        assert!(configured_provider_with_pqc(Some(&invalid)).is_err());
     }
 }

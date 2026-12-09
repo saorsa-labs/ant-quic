@@ -214,7 +214,7 @@ fn build_pair(
     let cert_der = cert.cert.into();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

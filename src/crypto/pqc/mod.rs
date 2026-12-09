@@ -27,7 +27,6 @@ pub mod ml_kem;
 pub mod negotiation;
 pub mod packet_handler;
 pub mod pqc_crypto_provider;
-pub mod rustls_provider;
 pub mod security_validation;
 pub mod tls;
 pub mod tls_extensions;

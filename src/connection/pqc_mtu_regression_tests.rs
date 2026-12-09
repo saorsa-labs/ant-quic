@@ -116,7 +116,7 @@ fn generate_test_cert() -> (
 
 fn server_config() -> Arc<ServerConfig> {
     let (cert, key) = generate_test_cert();
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
 
     let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -134,7 +134,7 @@ fn server_config() -> Arc<ServerConfig> {
 }
 
 fn client_config() -> ClientConfig {
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

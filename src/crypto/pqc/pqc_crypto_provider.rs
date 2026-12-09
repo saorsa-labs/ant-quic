@@ -26,11 +26,20 @@ use super::config::PqcConfig;
 use super::ml_dsa::MlDsa65;
 use super::types::PqcError;
 
-/// ML-DSA-65 OID: 2.16.840.1.101.3.4.3.17
-const ML_DSA_65_OID: &[u8] = &[
-    0x06, 0x09, // OBJECT IDENTIFIER, 9 bytes
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
-];
+/// DER content octets of the ML-DSA-65 OID 2.16.840.1.101.3.4.3.18 (FIPS 204, NIST CSOR).
+pub(crate) const ML_DSA_65_OID: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+
+const ML_DSA_65_ALGORITHM_ID: [u8; 2 + ML_DSA_65_OID.len()] = {
+    let mut der = [0u8; 2 + ML_DSA_65_OID.len()];
+    der[0] = 0x06;
+    der[1] = ML_DSA_65_OID.len() as u8;
+    let mut i = 0;
+    while i < ML_DSA_65_OID.len() {
+        der[2 + i] = ML_DSA_65_OID[i];
+        i += 1;
+    }
+    der
+};
 
 /// ML-DSA-65 signature verification algorithm for rustls
 #[derive(Debug)]
@@ -60,13 +69,11 @@ impl SignatureVerificationAlgorithm for MlDsa65Verifier {
     }
 
     fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        // ML-DSA-65 public key algorithm
-        AlgorithmIdentifier::from_slice(ML_DSA_65_OID)
+        AlgorithmIdentifier::from_slice(&ML_DSA_65_ALGORITHM_ID)
     }
 
     fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        // ML-DSA-65 signature algorithm (same OID)
-        AlgorithmIdentifier::from_slice(ML_DSA_65_OID)
+        AlgorithmIdentifier::from_slice(&ML_DSA_65_ALGORITHM_ID)
     }
 
     fn fips(&self) -> bool {
@@ -113,37 +120,29 @@ pub fn create_crypto_provider(config: &PqcConfig) -> Result<Arc<CryptoProvider>,
 /// - Key Exchange: Pure ML-KEM groups (0x0200, 0x0201, 0x0202) ONLY
 /// - Signatures: ML-DSA-65 (IANA 0x0905) ONLY
 fn create_pqc_provider(config: &PqcConfig) -> Result<Arc<CryptoProvider>, PqcError> {
-    // Validate that at least one PQC algorithm is enabled
-    if !config.ml_kem_enabled && !config.ml_dsa_enabled {
+    if !config.ml_kem_enabled || !config.ml_dsa_enabled {
         return Err(PqcError::CryptoError(
-            "At least one PQC algorithm must be enabled".to_string(),
+            "Pure PQC requires both ML-KEM and ML-DSA to be enabled".to_string(),
         ));
     }
 
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-
-    if config.ml_kem_enabled {
-        provider.kx_groups = vec![
-            rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
-            rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
-        ];
-    }
-
-    // Add ML-DSA-65 to signature verification algorithms
-    // Note: We use a static slice with ML-DSA-65 added to the existing algorithms
-    if config.ml_dsa_enabled {
-        // Create a combined algorithm list including ML-DSA-65
-        // The mapping includes ML-DSA-65 scheme to verifier
-        provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
-            all: ML_DSA_65_ALGORITHMS,
-            mapping: ML_DSA_65_MAPPINGS,
-        };
-    }
-
-    // TLS 1.3 cipher suites use symmetric encryption (AES-GCM, ChaCha20-Poly1305)
-    // which is already quantum-resistant.
+    let mut provider = create_pqc_key_exchange_provider();
+    provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
+        all: ML_DSA_65_ALGORITHMS,
+        mapping: ML_DSA_65_MAPPINGS,
+    };
 
     Ok(Arc::new(provider))
+}
+
+/// aws-lc-rs provider with pure ML-KEM key exchange and default signature verification.
+pub(crate) fn create_pqc_key_exchange_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+    ];
+    provider
 }
 
 /// Check if a NamedGroup is a pure ML-KEM group (FIPS 203)
@@ -210,6 +209,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn provider_rejects_config_without_ml_kem() {
+        let config = PqcConfig {
+            ml_kem_enabled: false,
+            ..PqcConfig::default()
+        };
+        assert!(create_pqc_provider(&config).is_err());
+    }
+
+    #[test]
+    fn provider_rejects_config_without_ml_dsa() {
+        let config = PqcConfig {
+            ml_dsa_enabled: false,
+            ..PqcConfig::default()
+        };
+        assert!(create_pqc_provider(&config).is_err());
+    }
+
+    #[test]
+    fn key_exchange_provider_offers_only_pure_ml_kem() {
+        let provider = create_pqc_key_exchange_provider();
+        assert!(!provider.kx_groups.is_empty());
+        for group in provider.kx_groups.iter() {
+            assert!(
+                is_pure_pqc_kx_group(group.name()),
+                "unexpected key exchange group {:?}",
+                group.name()
+            );
+        }
+    }
+
+    #[test]
+    fn ml_dsa_65_oid_is_2_16_840_1_101_3_4_3_18() {
+        assert_eq!(
+            ML_DSA_65_ALGORITHM_ID,
+            [
+                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12
+            ]
+        );
+    }
+
+    #[test]
+    fn verifier_algorithm_ids_match_raw_public_key_spki() {
+        let (public_key, _) =
+            crate::crypto::raw_public_keys::pqc::generate_ml_dsa_keypair().expect("keypair");
+        let spki = crate::crypto::raw_public_keys::pqc::create_subject_public_key_info(&public_key)
+            .expect("spki");
+        assert_eq!(spki.len(), 1974);
+        assert_eq!(
+            &spki[..22],
+            &[
+                0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+                0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00
+            ]
+        );
+        let spki_algorithm_id = &spki[6..17];
+
+        let verifier = MlDsa65Verifier;
+        assert_eq!(verifier.public_key_alg_id().as_ref(), spki_algorithm_id);
+        assert_eq!(verifier.signature_alg_id().as_ref(), spki_algorithm_id);
     }
 
     #[test]

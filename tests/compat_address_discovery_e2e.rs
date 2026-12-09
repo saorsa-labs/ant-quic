@@ -82,7 +82,7 @@ fn create_server_endpoint() -> Endpoint {
 
 fn create_server_endpoint_with_address_discovery(address_discovery_enabled: bool) -> Endpoint {
     let (cert, key) = generate_test_cert();
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
 
     let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -142,7 +142,7 @@ fn create_client_endpoint() -> Endpoint {
 }
 
 fn test_client_config(address_discovery_enabled: bool) -> ClientConfig {
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -399,7 +399,8 @@ async fn test_concurrent_connections_address_discovery() {
     for i in 0..3 {
         let mut client = create_client_endpoint();
 
-        let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+        let provider =
+            configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
         let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -490,7 +491,7 @@ async fn test_address_discovery_during_migration() {
     // Client connects and potentially migrates
     let mut client = create_client_endpoint();
 
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -562,7 +563,7 @@ async fn test_address_discovery_with_data_transfer() {
     // Client sends data
     let mut client = create_client_endpoint();
 
-    let provider = configured_provider_with_pqc(Some(&PqcConfig::default()));
+    let provider = configured_provider_with_pqc(Some(&PqcConfig::default())).expect("PQC provider");
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

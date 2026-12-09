@@ -60,32 +60,17 @@ jobs:
 
           # Minimal matrix for PRs and pushes
           if [ "$EVENT" = "push" ] || [ "$EVENT" = "pull_request" ]; then
-            echo 'matrix={"include":[
-              {"os":"ubuntu-latest","rust":"stable","target":"x86_64-unknown-linux-gnu"},
-              {"os":"macos-latest","rust":"stable","target":"x86_64-apple-darwin"}
-            ]}' | tr -d '\n' >> $GITHUB_OUTPUT
+            printf '%s\n' 'matrix={"include":[{"os":"ubuntu-latest","rust":"stable","target":"x86_64-unknown-linux-gnu"},{"os":"macos-latest","rust":"stable","target":"x86_64-apple-darwin"}]}' >> "$GITHUB_OUTPUT"
           # Minimal on request
           elif [ "$PLAT_INPUT" = "minimal" ]; then
-            echo 'matrix={"include":[
-              {"os":"ubuntu-latest","rust":"stable","target":"x86_64-unknown-linux-gnu"},
-              {"os":"windows-latest","rust":"stable","target":"x86_64-pc-windows-msvc"},
-              {"os":"macos-latest","rust":"stable","target":"x86_64-apple-darwin"}
-            ]}' | tr -d '\n' >> $GITHUB_OUTPUT
+            printf '%s\n' 'matrix={"include":[{"os":"ubuntu-latest","rust":"stable","target":"x86_64-unknown-linux-gnu"},{"os":"windows-latest","rust":"stable","target":"x86_64-pc-windows-msvc"},{"os":"macos-latest","rust":"stable","target":"x86_64-apple-darwin"}]}' >> "$GITHUB_OUTPUT"
           # Full matrix for schedule/manual
           else
-            echo 'matrix={"include":[
-              {"os":"ubuntu-latest","rust":"stable","target":"x86_64-unknown-linux-gnu"},
-              {"os":"ubuntu-latest","rust":"beta","target":"x86_64-unknown-linux-gnu"},
-              {"os":"ubuntu-latest","rust":"1.88.0","target":"x86_64-unknown-linux-gnu"},
-              {"os":"ubuntu-latest","rust":"stable","target":"aarch64-unknown-linux-gnu","cross":true},
-              {"os":"macos-latest","rust":"stable","target":"x86_64-apple-darwin"},
-              {"os":"macos-15","rust":"stable","target":"aarch64-apple-darwin"},
-              {"os":"windows-latest","rust":"stable","target":"x86_64-pc-windows-msvc"}
-            ]}' | tr -d '\n' >> $GITHUB_OUTPUT
+            printf '%s\n' 'matrix={"include":[{"os":"ubuntu-latest","rust":"stable","target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-latest","rust":"beta","target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-latest","rust":"1.88.0","target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-latest","rust":"stable","target":"aarch64-unknown-linux-gnu","cross":true},{"os":"macos-latest","rust":"stable","target":"x86_64-apple-darwin"},{"os":"macos-15","rust":"stable","target":"aarch64-apple-darwin"},{"os":"windows-latest","rust":"stable","target":"x86_64-pc-windows-msvc"}]}' >> "$GITHUB_OUTPUT"
           fi
 
   test:
-    name: ${{ matrix.target }} / ${{ matrix.rust }}
+    name: Platforms (${{ matrix.target }} / ${{ matrix.rust }})
     needs: define-matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -169,7 +154,7 @@ jobs:
           path: test-results/
 
   msrv:
-    name: MSRV (1.88.0)
+    name: Platforms MSRV (1.88.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -256,3 +241,40 @@ jobs:
             echo "::error::Platforms Summary failed (define-matrix=${DEFINE_MATRIX_RESULT}, test=${TEST_RESULT})"
             exit 1
           fi
+
+  platforms-gate:
+    name: Platforms Gate
+    needs: [define-matrix, test, msrv]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate platform gate
+        env:
+          DEFINE_MATRIX_RESULT: ${{ needs.define-matrix.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+        run: |
+          {
+            echo "### Platforms Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Define Matrix | ${DEFINE_MATRIX_RESULT} |"
+            echo "| Platform Tests | ${TEST_RESULT} |"
+            echo "| MSRV | ${MSRV_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for result in "$DEFINE_MATRIX_RESULT" "$TEST_RESULT" "$MSRV_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Platforms Gate failed (define-matrix=${DEFINE_MATRIX_RESULT}, test=${TEST_RESULT}, msrv=${MSRV_RESULT})"
+            exit 1
+          fi
+
+          echo "Platforms Gate passed."
