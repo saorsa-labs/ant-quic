@@ -5,7 +5,7 @@
 [![Documentation](https://docs.rs/ant-quic/badge.svg)](https://docs.rs/ant-quic/)
 [![Crates.io](https://img.shields.io/crates/v/ant-quic.svg)](https://crates.io/crates/ant-quic)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE-MIT)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE-APACHE)
 
 [![CI Status](https://github.com/saorsa-labs/ant-quic/actions/workflows/ci.yml/badge.svg)](https://github.com/saorsa-labs/ant-quic/actions/workflows/ci.yml)
 [![Security Audit](https://github.com/saorsa-labs/ant-quic/actions/workflows/security.yml/badge.svg)](https://github.com/saorsa-labs/ant-quic/actions/workflows/security.yml)
