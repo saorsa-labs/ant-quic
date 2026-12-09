@@ -592,12 +592,39 @@ mod tests {
     // Windows default dual-stack behaviour differs for IPv4-mapped addresses;
     // the functional dual-stack tests (receive_from_ipv4_sender, communicate_ipv6)
     // cover Windows adequately.
+    async fn bind_dual_stack_on_ipv4_free_port() -> (UdpTransport, std::net::UdpSocket) {
+        for _ in 0..64 {
+            let port = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                .and_then(|probe| probe.local_addr())
+                .expect("IPv4 ephemeral port")
+                .port();
+            let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+            match UdpTransport::bind_for_quinn(addr).await {
+                Ok(bound) => return bound,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("dual-stack bind on {addr} failed: {e}"),
+            }
+        }
+        panic!("no port was free in both address families");
+    }
+
+    fn recv_within(socket: &std::net::UdpSocket, buf: &mut [u8]) -> (usize, SocketAddr) {
+        socket.set_nonblocking(false).expect("blocking mode");
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("read timeout");
+        socket
+            .recv_from(buf)
+            .expect("datagram within the read timeout")
+    }
+
+    // Windows default dual-stack behaviour differs for IPv4-mapped addresses;
+    // the functional dual-stack tests (receive_from_ipv4_sender, communicate_ipv6)
+    // cover Windows adequately.
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn test_dual_stack_socket_can_send_to_ipv4_mapped() {
-        // Bind a dual-stack receiver on [::]:0
-        let receiver = std::net::UdpSocket::bind("[::]:0").unwrap();
-        receiver.set_nonblocking(true).unwrap();
+        let (_receiver_transport, receiver) = bind_dual_stack_on_ipv4_free_port().await;
         let recv_port = receiver.local_addr().unwrap().port();
 
         // Bind a dual-stack sender via bind_for_quinn
@@ -609,68 +636,36 @@ mod tests {
         let dest = TransportAddr::Udp(ipv4_mapped);
         transport.send(b"dual-stack-test", &dest).await.unwrap();
 
-        // Verify the datagram arrived
         let mut buf = [0u8; 64];
-        // Give it a moment — non-blocking so we retry briefly
-        let mut received = false;
-        for _ in 0..50 {
-            match receiver.recv_from(&mut buf) {
-                Ok((len, _src)) => {
-                    assert_eq!(&buf[..len], b"dual-stack-test");
-                    received = true;
-                    break;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => panic!("unexpected recv error: {e}"),
-            }
-        }
-        assert!(received, "receiver did not get the dual-stack datagram");
+        let (len, _src) = recv_within(&receiver, &mut buf);
+        assert_eq!(&buf[..len], b"dual-stack-test");
     }
 
     #[tokio::test]
     async fn test_dual_stack_socket_can_receive_from_ipv4_sender() {
-        // Bind a dual-stack socket via bind_for_quinn
-        let addr: SocketAddr = "[::]:0".parse().unwrap();
-        let (_transport, quinn_socket) = UdpTransport::bind_for_quinn(addr).await.unwrap();
+        let (_transport, quinn_socket) = bind_dual_stack_on_ipv4_free_port().await;
         let recv_port = quinn_socket.local_addr().unwrap().port();
-        quinn_socket.set_nonblocking(true).unwrap();
 
         // Send from a plain IPv4 socket
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let dest: SocketAddr = format!("127.0.0.1:{recv_port}").parse().unwrap();
         sender.send_to(b"from-ipv4", dest).unwrap();
 
-        // The dual-stack socket should receive it
         let mut buf = [0u8; 64];
-        let mut received = false;
-        for _ in 0..50 {
-            match quinn_socket.recv_from(&mut buf) {
-                Ok((len, src)) => {
-                    assert_eq!(&buf[..len], b"from-ipv4");
-                    // Source should be IPv4-mapped IPv6 or plain IPv4 depending on OS
-                    let src_ip = src.ip();
-                    let is_loopback = match src_ip {
-                        std::net::IpAddr::V4(v4) => v4.is_loopback(),
-                        std::net::IpAddr::V6(v6) => {
-                            // IPv4-mapped: ::ffff:127.0.0.1
-                            v6.to_ipv4_mapped()
-                                .map(|v4| v4.is_loopback())
-                                .unwrap_or(false)
-                        }
-                    };
-                    assert!(is_loopback, "source should be loopback, got {src_ip}");
-                    received = true;
-                    break;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => panic!("unexpected recv error: {e}"),
+        let (len, src) = recv_within(&quinn_socket, &mut buf);
+        assert_eq!(&buf[..len], b"from-ipv4");
+        // Source should be IPv4-mapped IPv6 or plain IPv4 depending on OS
+        let src_ip = src.ip();
+        let is_loopback = match src_ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                // IPv4-mapped: ::ffff:127.0.0.1
+                v6.to_ipv4_mapped()
+                    .map(|v4| v4.is_loopback())
+                    .unwrap_or(false)
             }
-        }
-        assert!(received, "dual-stack socket did not receive IPv4 datagram");
+        };
+        assert!(is_loopback, "source should be loopback, got {src_ip}");
     }
 
     #[tokio::test]
