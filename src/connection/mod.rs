@@ -2108,19 +2108,34 @@ impl Connection {
         false
     }
 
+    fn can_retain_prev_path_as_standby(&self, mig: &InConnectionMigrationState) -> bool {
+        (mig.old_local_slot.is_virtual() || is_synthetic_virtual_addr(mig.old_remote))
+            && self.prev_path.is_some()
+            && self.supports_path_standby_relay_v1()
+            && self.config.standby_relay_ttl.is_some_and(|d| !d.is_zero())
+            && (self.side.is_server()
+                || self.rem_cids.is_leased_valid(mig.old_cid_seq)
+                || self.rem_cids.spare_count() > 0)
+    }
+
     fn retain_prev_path_as_standby(
         &mut self,
         now: Instant,
         mig: &InConnectionMigrationState,
+        announce: bool,
     ) -> bool {
-        let is_virtual_prev =
-            mig.old_local_slot.is_virtual() || is_synthetic_virtual_addr(mig.old_remote);
-        if !is_virtual_prev
-            || !self.supports_path_standby_relay_v1()
-            || !self.config.standby_relay_ttl.is_some_and(|d| !d.is_zero())
-        {
+        if !self.can_retain_prev_path_as_standby(mig) {
             return false;
         }
+        let needs_spare = self.side.is_client() && !self.rem_cids.is_leased_valid(mig.old_cid_seq);
+        let spare_cid = if needs_spare {
+            let Some(spare) = self.rem_cids.lease_spare() else {
+                return false;
+            };
+            Some(spare)
+        } else {
+            None
+        };
         let Some((prev_cid, prev_path)) = self.prev_path.take() else {
             return false;
         };
@@ -2135,12 +2150,9 @@ impl Connection {
             let keepalive_interval = self.standby_keepalive_interval(ttl);
             let next_ka =
                 (now + keepalive_interval < expires_at).then_some(now + keepalive_interval);
-            (
-                Some(prev_cid),
-                Some(mig.old_cid_seq),
-                mig.old_reset_token,
-                next_ka,
-            )
+            let (seq, cid, token) =
+                spare_cid.unwrap_or((mig.old_cid_seq, prev_cid, mig.old_reset_token));
+            (Some(cid), Some(seq), token, next_ka)
         } else {
             if self.rem_cids.retire_previous_active(mig.old_cid_seq) {
                 self.spaces[SpaceId::Data]
@@ -2163,30 +2175,50 @@ impl Connection {
             challenge_transmit_pending: false,
         });
         self.arm_standby_relay_timer();
-        self.events.push_back(Event::VirtualRouteStandby {
-            remote: standby_remote,
-            standby: true,
-        });
+        if announce {
+            self.events.push_back(Event::VirtualRouteStandby {
+                remote: standby_remote,
+                standby: true,
+            });
+        }
         true
     }
 
+    fn take_drain_grace_for_standby(&mut self) -> Option<InConnectionMigrationState> {
+        if !self
+            .in_connection_migration
+            .as_ref()
+            .is_some_and(|m| m.promoted_acked && self.can_retain_prev_path_as_standby(m))
+        {
+            return None;
+        }
+        let mig = self.in_connection_migration.take()?;
+        self.timers.stop(Timer::PathValidation);
+        Some(mig)
+    }
+
     fn end_drain_grace_into_standby(&mut self, now: Instant) -> bool {
-        let ready = self.side.is_client()
-            && self.prev_path.is_some()
-            && self.in_connection_migration.as_ref().is_some_and(|m| {
-                m.promoted_acked
-                    && (m.old_local_slot.is_virtual() || is_synthetic_virtual_addr(m.old_remote))
-            })
-            && self.supports_path_standby_relay_v1()
-            && self.config.standby_relay_ttl.is_some_and(|d| !d.is_zero());
-        if !ready {
+        if !self.side.is_client() || !matches!(self.state, State::Established) {
             return false;
         }
-        let Some(mig) = self.in_connection_migration.take() else {
+        let Some(mig) = self.take_drain_grace_for_standby() else {
             return false;
         };
-        self.timers.stop(Timer::PathValidation);
-        self.retain_prev_path_as_standby(now, &mig)
+        self.retain_prev_path_as_standby(now, &mig, false)
+    }
+
+    fn promote_server_prev_relay_path(&mut self, now: Instant) -> bool {
+        if !self.side.is_server() {
+            return false;
+        }
+        let Some(mig) = self.take_drain_grace_for_standby() else {
+            return false;
+        };
+        if !self.retain_prev_path_as_standby(now, &mig, false) {
+            return false;
+        }
+        self.promote_server_standby_relay_path();
+        true
     }
 
     fn activate_standby_relay_failover(&mut self, now: Instant) -> bool {
@@ -3018,7 +3050,7 @@ impl Connection {
                         if mig.promoted_acked {
                             let is_virtual_prev = mig.old_local_slot.is_virtual()
                                 || is_synthetic_virtual_addr(mig.old_remote);
-                            if !self.retain_prev_path_as_standby(now, &mig) {
+                            if !self.retain_prev_path_as_standby(now, &mig, true) {
                                 // ADR-021 §4.3: drain grace completed after the promoted
                                 // direct path received a 1-RTT ACK. Drop `prev_path`, retire
                                 // its old CID, and notify upper layers to reclaim any virtual route.
@@ -3639,6 +3671,11 @@ impl Connection {
             return;
         }
 
+        if self.path.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation() {
+            self.set_loss_detection_timer(now);
+            return;
+        }
+
         let (_, space) = match self.pto_time_and_space(now) {
             Some(x) => x,
             None => {
@@ -3665,16 +3702,21 @@ impl Connection {
         };
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
-        if space == SpaceId::Data
-            && self.pto_count >= self.config.standby_failover_pto_threshold
-            && (self.standby_relay_path.is_some() || self.end_drain_grace_into_standby(now))
-            && self.activate_standby_relay_failover(now)
-        {
-            debug!(
-                remote = %self.path.remote,
-                local_slot = ?self.path.local_slot,
-                "failed over to validated standby relay path after consecutive PTOs"
-            );
+        if space == SpaceId::Data && self.pto_count >= self.config.standby_failover_pto_threshold {
+            let ended_grace =
+                self.standby_relay_path.is_none() && self.end_drain_grace_into_standby(now);
+            if self.activate_standby_relay_failover(now) {
+                debug!(
+                    remote = %self.path.remote,
+                    local_slot = ?self.path.local_slot,
+                    "failed over to validated standby relay path after consecutive PTOs"
+                );
+            } else if ended_grace && let Some(remote) = self.standby_relay_remote() {
+                self.events.push_back(Event::VirtualRouteStandby {
+                    remote,
+                    standby: true,
+                });
+            }
         }
         self.set_loss_detection_timer(now);
     }
@@ -5438,6 +5480,13 @@ impl Connection {
         }
 
         if matches_prev_path {
+            if self.side.is_server()
+                && is_off_path
+                && !is_probing_packet
+                && number == self.spaces[SpaceId::Data].rx_packet
+            {
+                self.promote_server_prev_relay_path(now);
+            }
             return Ok(());
         }
 

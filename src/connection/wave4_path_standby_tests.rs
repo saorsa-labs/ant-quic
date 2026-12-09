@@ -916,68 +916,246 @@ fn ping_pong(
     (t, ponged.then(|| t - start))
 }
 
-#[test]
-fn wave4_path_standby_blackhole_during_drain_grace_fails_over_promptly() {
-    for direct_pings in 0..4usize {
-        let now = crate::Instant::now();
-        let (mut client, mut server, t) = build_standby_pair(
-            now,
-            Some(Duration::from_secs(120)),
-            Some(Duration::from_secs(120)),
-            3,
-            Duration::from_secs(25),
-        );
-        let mut net = LatencyNet {
-            direct_one_way: Duration::from_millis(15),
-            virtual_one_way: Duration::from_millis(20),
-            drop_direct: false,
-            queue: Vec::new(),
-        };
-        let queued = client
-            .conn_mut()
-            .probe_direct_candidates(t, &[(DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY)]);
-        assert_eq!(queued, 1);
-        let mut t = t;
-        let migrate_deadline = t + Duration::from_secs(5);
-        while client.conn().remote_address() != DIRECT_SERVER_ADDR && t < migrate_deadline {
-            t = net.step(t, t + Duration::from_secs(1), &mut client, &mut server);
-        }
-        assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
-        for _ in 0..direct_pings {
-            let (t2, rtt) = ping_pong(
-                &mut net,
-                t,
-                &mut client,
-                &mut server,
-                Duration::from_secs(5),
-            );
-            assert!(rtt.is_some(), "direct ping before blackhole must succeed");
-            t = t2;
-        }
-        assert!(client.conn().in_connection_migration.is_some());
-        assert_eq!(client.conn().standby_relay_remote(), None);
+#[derive(Clone, Copy, PartialEq)]
+enum GraceCidRotation {
+    None,
+    RetireOldWithSpares,
+    RetireOldNoSpares,
+}
 
-        let migrations_before = client.migrations.len();
-        net.drop_direct = true;
-        let (_, failover) = ping_pong(
+struct GraceBlackhole {
+    client: Peer,
+    server: Peer,
+    failover: Option<Duration>,
+    client_migrations_before: usize,
+    server_migrations_before: usize,
+    client_standby_before: usize,
+    server_standby_before: usize,
+}
+
+fn blackhole_during_drain_grace(
+    direct_pings: usize,
+    server_probes: bool,
+    rotation: GraceCidRotation,
+) -> GraceBlackhole {
+    let now = crate::Instant::now();
+    let (mut client, mut server, t) = build_standby_pair(
+        now,
+        Some(Duration::from_secs(120)),
+        Some(Duration::from_secs(120)),
+        3,
+        Duration::from_secs(25),
+    );
+    let mut net = LatencyNet {
+        direct_one_way: Duration::from_millis(15),
+        virtual_one_way: Duration::from_millis(20),
+        drop_direct: false,
+        queue: Vec::new(),
+    };
+    let queued = client
+        .conn_mut()
+        .probe_direct_candidates(t, &[(DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY)]);
+    assert_eq!(queued, 1);
+    if server_probes {
+        let queued = server
+            .conn_mut()
+            .probe_direct_candidates(t, &[(DIRECT_CLIENT_ADDR, SocketSlotId::PRIMARY)]);
+        assert_eq!(queued, 1);
+    }
+    let mut t = t;
+    let migrate_deadline = t + Duration::from_secs(5);
+    let migrated = |c: &Peer, s: &Peer| {
+        c.conn().remote_address() == DIRECT_SERVER_ADDR
+            && (!server_probes || s.conn().remote_address() == DIRECT_CLIENT_ADDR)
+    };
+    while !migrated(&client, &server) && t < migrate_deadline {
+        t = net.step(t, t + Duration::from_secs(1), &mut client, &mut server);
+    }
+    assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+    for _ in 0..direct_pings {
+        let (t2, rtt) = ping_pong(
             &mut net,
             t,
             &mut client,
             &mut server,
-            Duration::from_secs(10),
+            Duration::from_secs(5),
         );
-        let failover = failover.expect("ping must survive direct blackhole during drain grace");
-        assert!(
-            failover < Duration::from_millis(1500),
-            "direct_pings={direct_pings}: failover ping took {failover:?}"
-        );
-        assert_eq!(client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
-        assert_eq!(server.conn().remote_address(), VIRTUAL_CLIENT_ADDR);
-        assert!(
-            client.migrations[migrations_before..]
-                .iter()
-                .any(|m| m.via_relay && m.rolled_back)
-        );
-        assert!(client.drained_virtual_routes.is_empty());
+        assert!(rtt.is_some(), "direct ping before blackhole must succeed");
+        t = t2;
     }
+    assert!(client.conn().in_connection_migration.is_some());
+    assert_eq!(client.conn().standby_relay_remote(), None);
+    if server_probes {
+        assert_eq!(server.conn().remote_address(), DIRECT_CLIENT_ADDR);
+        assert!(server.conn().in_connection_migration.is_some());
+        assert_eq!(server.conn().standby_relay_remote(), None);
+    } else {
+        assert!(server.conn().in_connection_migration.is_none());
+        if direct_pings < 2 {
+            assert_eq!(server.conn().remote_address(), VIRTUAL_CLIENT_ADDR);
+            assert_eq!(server.conn().standby_relay_remote(), None);
+        } else {
+            assert_eq!(server.conn().remote_address(), DIRECT_CLIENT_ADDR);
+            assert_eq!(
+                server.conn().standby_relay_remote(),
+                Some(VIRTUAL_CLIENT_ADDR)
+            );
+        }
+    }
+
+    if rotation != GraceCidRotation::None {
+        let old_cid_seq = client
+            .conn()
+            .in_connection_migration
+            .as_ref()
+            .map(|m| m.old_cid_seq)
+            .expect("client drain grace");
+        assert!(client.conn().rem_cids.is_leased_valid(old_cid_seq));
+        let frame = crate::frame::NewConnectionId {
+            sequence: old_cid_seq + 16,
+            retire_prior_to: old_cid_seq + 1,
+            id: crate::ConnectionId::new(&[0xAB; 8]),
+            reset_token: crate::ResetToken::from([0xCD; 16]),
+        };
+        let conn = client.conn_mut();
+        let outcome = super::apply_new_connection_id(
+            &mut conn.rem_cids,
+            &mut conn.spaces[crate::packet::SpaceId::Data].pending,
+            frame,
+        )
+        .expect("apply NEW_CONNECTION_ID");
+        assert!(matches!(outcome, super::NewCidOutcome::Stored { .. }));
+        conn.reconcile_standby_cid_after_new_cid();
+        assert!(!conn.rem_cids.is_leased_valid(old_cid_seq));
+        assert!(conn.in_connection_migration.is_some());
+        if rotation == GraceCidRotation::RetireOldNoSpares {
+            while conn.rem_cids.lease_spare().is_some() {}
+            assert_eq!(conn.rem_cids.spare_count(), 0);
+        } else {
+            assert!(conn.rem_cids.spare_count() > 0);
+        }
+    }
+
+    let client_migrations_before = client.migrations.len();
+    let server_migrations_before = server.migrations.len();
+    let client_standby_before = client.standby_events.len();
+    let server_standby_before = server.standby_events.len();
+    net.drop_direct = true;
+    let (_, failover) = ping_pong(
+        &mut net,
+        t,
+        &mut client,
+        &mut server,
+        Duration::from_secs(10),
+    );
+    GraceBlackhole {
+        client,
+        server,
+        failover,
+        client_migrations_before,
+        server_migrations_before,
+        client_standby_before,
+        server_standby_before,
+    }
+}
+
+fn assert_prompt_relay_failover(r: &GraceBlackhole, label: &str) {
+    let failover = r
+        .failover
+        .unwrap_or_else(|| panic!("{label}: ping must survive direct blackhole"));
+    assert!(
+        failover < Duration::from_millis(1500),
+        "{label}: failover ping took {failover:?}"
+    );
+    assert_eq!(r.client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
+    assert_eq!(r.server.conn().remote_address(), VIRTUAL_CLIENT_ADDR);
+    assert!(r.client.conn().in_connection_migration.is_none());
+    assert!(
+        r.client.migrations[r.client_migrations_before..]
+            .iter()
+            .any(|m| m.via_relay && m.rolled_back),
+        "{label}: client must roll back onto the relay"
+    );
+    assert!(
+        !r.client.standby_events[r.client_standby_before..].contains(&(VIRTUAL_SERVER_ADDR, true)),
+        "{label}: early failover must not announce a transient standby"
+    );
+    assert!(r.client.drained_virtual_routes.is_empty());
+    assert!(r.server.drained_virtual_routes.is_empty());
+}
+
+#[test]
+fn wave4_path_standby_blackhole_during_drain_grace_fails_over_promptly() {
+    for direct_pings in 0..4usize {
+        let r = blackhole_during_drain_grace(direct_pings, false, GraceCidRotation::None);
+        assert_prompt_relay_failover(&r, &format!("direct_pings={direct_pings}"));
+    }
+}
+
+#[test]
+fn wave4_path_standby_symmetric_probe_blackhole_during_drain_grace_fails_over_promptly() {
+    let r = blackhole_during_drain_grace(0, true, GraceCidRotation::None);
+    r.failover
+        .expect("unacked symmetric promotion must roll back onto the relay");
+    assert_eq!(r.client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
+    assert_eq!(r.server.conn().remote_address(), VIRTUAL_CLIENT_ADDR);
+    assert!(r.server.drained_virtual_routes.is_empty());
+    for direct_pings in 1..4usize {
+        let r = blackhole_during_drain_grace(direct_pings, true, GraceCidRotation::None);
+        let label = format!("symmetric direct_pings={direct_pings}");
+        assert_prompt_relay_failover(&r, &label);
+        assert!(r.server.conn().in_connection_migration.is_none());
+        assert!(
+            !r.server.standby_events[r.server_standby_before..]
+                .contains(&(VIRTUAL_CLIENT_ADDR, true)),
+            "{label}: server failback must not announce a transient standby"
+        );
+        assert!(
+            r.server.migrations[r.server_migrations_before..]
+                .iter()
+                .any(|m| m.via_relay && m.new_remote == VIRTUAL_CLIENT_ADDR),
+            "{label}: server must fail back onto the relay during its own drain grace"
+        );
+    }
+}
+
+#[test]
+fn wave4_path_standby_retire_prior_to_during_drain_grace_uses_spare_cid() {
+    for direct_pings in 0..2usize {
+        let r = blackhole_during_drain_grace(
+            direct_pings,
+            false,
+            GraceCidRotation::RetireOldWithSpares,
+        );
+        let label = format!("retire_prior_to direct_pings={direct_pings}");
+        assert_prompt_relay_failover(&r, &label);
+        let active_seq = r.client.conn().rem_cids.active_seq();
+        assert!(
+            r.client.conn().spaces[crate::packet::SpaceId::Data]
+                .pending
+                .retire_cids
+                .iter()
+                .all(|&seq| seq != active_seq),
+            "{label}: restored relay CID must not be queued for retirement"
+        );
+    }
+}
+
+#[test]
+fn wave4_path_standby_retire_prior_to_during_drain_grace_without_spares_drains_cleanly() {
+    let r = blackhole_during_drain_grace(1, false, GraceCidRotation::RetireOldNoSpares);
+    assert!(r.failover.is_none());
+    assert!(r.client.conn().in_connection_migration.is_none());
+    assert_eq!(r.client.conn().standby_relay_remote(), None);
+    assert_eq!(r.client.conn().remote_address(), DIRECT_SERVER_ADDR);
+    assert!(
+        !r.client.migrations[r.client_migrations_before..]
+            .iter()
+            .any(|m| m.rolled_back)
+    );
+    assert!(
+        r.client
+            .drained_virtual_routes
+            .contains(&VIRTUAL_SERVER_ADDR)
+    );
 }
