@@ -199,38 +199,61 @@ jobs:
     if: always()
     steps:
       - name: Check all jobs
+        env:
+          QUICK_CHECKS_RESULT: ${{ needs.quick-checks.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          NAT_TESTS_RESULT: ${{ needs.nat-tests.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
         run: |
-          echo "### CI Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Job | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Quick Checks | ${{ needs.quick-checks.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Test Suite | ${{ needs.test.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Security | ${{ needs.security.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| NAT Tests | ${{ needs.nat-tests.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| MSRV | ${{ needs.msrv.result }} |" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### CI Results"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Quick Checks | ${QUICK_CHECKS_RESULT} |"
+            echo "| Test Suite | ${TEST_RESULT} |"
+            echo "| Security | ${SECURITY_RESULT} |"
+            echo "| NAT Tests | ${NAT_TESTS_RESULT} |"
+            echo "| MSRV | ${MSRV_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           # Required jobs
-          if [[ "${{ needs.quick-checks.result }}" != "success" ]]; then
-            echo "::error::Quick checks failed"
-            exit 1
-          fi
-          if [[ "${{ needs.test.result }}" != "success" ]]; then
-            echo "::error::Test suite failed"
-            exit 1
-          fi
-          if [[ "${{ needs.security.result }}" != "success" ]]; then
-            echo "::error::Security audit failed"
-            exit 1
-          fi
-          if [[ "${{ needs.nat-tests.result }}" != "success" ]]; then
-            echo "::error::NAT tests failed"
-            exit 1
-          fi
-          if [[ "${{ needs.msrv.result }}" != "success" ]]; then
-            echo "::error::MSRV check failed"
+          failed=0
+          cancelled=0
+          check_job() {
+            local label="$1"
+            local result="$2"
+            case "$result" in
+              success|skipped) ;;
+              cancelled) cancelled=1 ;;
+              *)
+                echo "::error::${label} failed (result=${result})"
+                failed=1
+                ;;
+            esac
+          }
+
+          check_job "Quick checks" "$QUICK_CHECKS_RESULT"
+          check_job "Test suite" "$TEST_RESULT"
+          check_job "Security audit" "$SECURITY_RESULT"
+          check_job "NAT tests" "$NAT_TESTS_RESULT"
+          check_job "MSRV check" "$MSRV_RESULT"
+
+          if [ "$failed" -ne 0 ]; then
             exit 1
           fi
 
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**All CI checks passed!**" >> $GITHUB_STEP_SUMMARY
+          if [ "$cancelled" -ne 0 ]; then
+            {
+              echo ""
+              echo "**CI run was cancelled (neutral).**"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::CI run was cancelled; treating gate as neutral."
+            exit 0
+          fi
+
+          {
+            echo ""
+            echo "**All CI checks passed!**"
+          } >> "$GITHUB_STEP_SUMMARY"

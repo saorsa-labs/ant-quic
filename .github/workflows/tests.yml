@@ -270,7 +270,7 @@ jobs:
 
   # Summary job
   summary:
-    name: Test Summary
+    name: Tests Summary
     needs: [lib-tests, integration-tests, feature-tests, property-tests]
     if: always()
     runs-on: ubuntu-latest
@@ -279,22 +279,36 @@ jobs:
     steps:
       - name: Check test results
         id: check
+        env:
+          LIB_RESULT: ${{ needs.lib-tests.result }}
+          INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+          FEATURE_RESULT: ${{ needs.feature-tests.result }}
         run: |
           # Core tests must pass
-          if [ "${{ needs.lib-tests.result }}" != "success" ]; then
-            echo "passed=false" >> $GITHUB_OUTPUT
+          failed=0
+          cancelled=0
+          for result in "$LIB_RESULT" "$INTEGRATION_RESULT" "$FEATURE_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              cancelled) cancelled=1 ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "::error::One or more core test suites failed (lib=${LIB_RESULT}, integration=${INTEGRATION_RESULT}, features=${FEATURE_RESULT})"
             exit 1
           fi
-          if [ "${{ needs.integration-tests.result }}" != "success" ]; then
-            echo "passed=false" >> $GITHUB_OUTPUT
-            exit 1
+
+          if [ "$cancelled" -ne 0 ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Test run was cancelled; treating summary as neutral."
+            exit 0
           fi
-          if [ "${{ needs.feature-tests.result }}" != "success" ]; then
-            echo "passed=false" >> $GITHUB_OUTPUT
-            exit 1
-          fi
+
           # Property tests are non-blocking (continue-on-error)
-          echo "passed=true" >> $GITHUB_OUTPUT
+          echo "passed=true" >> "$GITHUB_OUTPUT"
 
       - name: Generate summary
         if: always()

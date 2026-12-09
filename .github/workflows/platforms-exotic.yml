@@ -248,7 +248,7 @@ jobs:
 
   # Summary job
   summary:
-    name: Summary
+    name: Exotic Platforms Summary
     needs: [freebsd, netbsd, solaris, illumos, android, feature-powerset]
     if: always()
     runs-on: ubuntu-latest
