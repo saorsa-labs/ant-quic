@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: shutdown-regressions-${{ github.ref }}
+  group: shutdown-regressions-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: false
 
 env:
