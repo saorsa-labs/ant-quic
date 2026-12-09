@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import ipaddress
 import io
+import os
 import socket
 import struct
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -152,6 +154,47 @@ class TestUdpProbe(unittest.TestCase):
         self.assertEqual(out.getvalue(), udp_probe.READY_LINE + "\n")
         self.assertEqual(len(ports), 1)
         self.assertGreater(ports[0], 0)
+
+    def test_stop_on_eof_sets_stop_when_stream_closes(self) -> None:
+        read_fd, write_fd = os.pipe()
+        reader = os.fdopen(read_fd, "r")
+        writer = os.fdopen(write_fd, "w")
+        self.addCleanup(reader.close)
+        self.addCleanup(lambda: writer.closed or writer.close())
+        stop = threading.Event()
+        watcher = udp_probe.stop_on_eof(reader, stop)
+        writer.write("keepalive\n")
+        writer.flush()
+        self.assertFalse(stop.wait(0.1))
+        writer.close()
+        self.assertTrue(stop.wait(10.0), "stop was not set after stdin EOF")
+        watcher.join(10.0)
+        self.assertFalse(watcher.is_alive())
+
+    def test_server_process_exits_promptly_when_stdin_closes(self) -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(Path(udp_probe.__file__))]
+            + ["server", "--bind", "127.0.0.1", "--port", "0", "--lifetime", "120", "--until-stdin-eof"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def reap() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(10.0)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+        self.addCleanup(reap)
+        assert proc.stdout is not None and proc.stdin is not None
+        self.assertEqual(proc.stdout.readline().strip(), udp_probe.READY_LINE)
+        self.assertIsNone(proc.poll())
+        proc.stdin.close()
+        self.assertEqual(proc.wait(30.0), 0)
 
     def test_client_retransmits_through_loss_from_one_socket(self) -> None:
         p1 = self._start_server(drop_first=2)

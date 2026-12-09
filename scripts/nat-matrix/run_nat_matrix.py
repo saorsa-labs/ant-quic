@@ -729,8 +729,9 @@ def udp_echo_probe(
             p = subprocess.Popen(
                 prefix
                 + ["ip", "netns", "exec", t_ns, "python3", "-B", str(UDP_PROBE_SCRIPT), "server"]
-                + ["--bind", t_ip, "--port", str(t_port), "--lifetime", str(budget_s + 5.0)]
+                + ["--bind", t_ip, "--port", str(t_port), "--lifetime", str(budget_s + 5.0), "--until-stdin-eof"]
                 + v6_flag,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -750,20 +751,37 @@ def udp_echo_probe(
         return [(row[0], int(row[1])) for row in json.loads(res.stdout.strip())]
     finally:
         for p in servers:
-            if p.poll() is None:
-                try:
-                    p.terminate()
-                except PermissionError:
-                    pass
+            _close_quietly(p.stdin)
         for p in servers:
             try:
-                p.wait(timeout=2.0)
+                p.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                try:
-                    p.kill()
-                    p.wait(timeout=2.0)
-                except (PermissionError, subprocess.TimeoutExpired):
-                    pass
+                _terminate_responder(p)
+            _close_quietly(p.stdout)
+            _close_quietly(p.stderr)
+
+
+def _close_quietly(stream: Any) -> None:
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def _terminate_responder(p: subprocess.Popen[str]) -> None:
+    """Fallback stop for a responder that ignored stdin EOF; signals via `sudo -n kill` when not root."""
+    for sig in ("TERM", "KILL"):
+        if os.geteuid() == 0:
+            p.send_signal(signal.SIGTERM if sig == "TERM" else signal.SIGKILL)
+        else:
+            sudo_cmd(["kill", f"-{sig}", str(p.pid)], check=False, timeout=5.0)
+        try:
+            p.wait(timeout=2.0)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def udp_unsolicited_arrives(

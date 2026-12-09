@@ -2,8 +2,9 @@
 """Loss-tolerant plain-UDP echo probe for the NAT-matrix conformance pre-checks.
 
 ``server`` binds one UDP socket, prints ``READY`` once bound (the kernel queues
-datagrams from then on) and answers every datagram until it is killed or its
-lifetime expires. The reply echoes the probe's token and the source address
+datagrams from then on) and answers every datagram until it is killed, its
+lifetime expires or, with ``--until-stdin-eof``, its stdin reaches EOF (so an
+unprivileged parent can stop a ``sudo``-wrapped server by closing the pipe). The reply echoes the probe's token and the source address
 the server observed, so the client can tell which probe a reply belongs to.
 
 ``client`` binds ONE socket and probes each target in order from it, so
@@ -107,6 +108,22 @@ def run_server(
             s.sendto(encode_reply(data.decode(errors="replace"), addr), addr)
 
 
+def stop_on_eof(stream: TextIO, stop: threading.Event) -> threading.Thread:
+    """Set `stop` once `stream` reaches EOF; returns the started daemon watcher thread."""
+
+    def watch() -> None:
+        try:
+            while stream.readline():
+                pass
+        except (OSError, ValueError):
+            pass
+        stop.set()
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    return thread
+
+
 def run_client(
     targets: list[tuple[str, int]],
     *,
@@ -153,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     srv.add_argument("--port", type=int, required=True)
     srv.add_argument("--ipv6", action="store_true")
     srv.add_argument("--lifetime", type=float, default=30.0)
+    srv.add_argument("--until-stdin-eof", action="store_true")
     cli = sub.add_parser("client")
     cli.add_argument("--local-port", type=int, required=True)
     cli.add_argument("--ipv6", action="store_true")
@@ -163,7 +181,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.mode == "server":
-        run_server(args.bind, args.port, ipv6=args.ipv6, lifetime_s=args.lifetime)
+        stop = threading.Event() if args.until_stdin_eof else None
+        if stop is not None:
+            stop_on_eof(sys.stdin, stop)
+        run_server(args.bind, args.port, ipv6=args.ipv6, lifetime_s=args.lifetime, stop=stop)
         return 0
     targets = []
     for spec in args.target:
