@@ -407,8 +407,7 @@ jobs:
       - name: Install profiling tools
         run: |
           cargo install flamegraph --force || true
-          sudo apt-get update
-          sudo apt-get install -y linux-tools-common linux-tools-generic
+          bash .github/scripts/apt-install.sh linux-tools-common linux-tools-generic
 
       - name: Build with profiling
         run: cargo build --release
@@ -442,8 +441,7 @@ jobs:
 
       - name: Install valgrind
         run: |
-          sudo apt-get update
-          sudo apt-get install -y valgrind
+          bash .github/scripts/apt-install.sh valgrind
 
       - name: Build test binary
         run: cargo build --release --example simple_chat
