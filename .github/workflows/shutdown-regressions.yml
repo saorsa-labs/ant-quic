@@ -1,13 +1,10 @@
 name: Shutdown regressions
 
 on:
+  push:
+    branches: [master, main]
   pull_request:
     branches: [master, main]
-    paths:
-      - 'src/**/*.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/shutdown-regressions.yml'
   workflow_dispatch:
 
 permissions:
@@ -23,8 +20,36 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  changes:
+    name: Check Shutdown Regression Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 scripts/ci/check_paths.py \
+            'src/**/*.rs' \
+            'Cargo.toml' \
+            'Cargo.lock' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
+            '.github/workflows/shutdown-regressions.yml'
+
   focused:
     name: Focused shutdown tests (${{ matrix.feature_mode }})
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -187,3 +212,38 @@ jobs:
           name: shutdown-regression-logs-${{ matrix.feature_mode }}
           path: shutdown-regression-logs/
           if-no-files-found: error
+
+  shutdown-regressions-gate:
+    name: Shutdown Regressions Gate
+    needs: [changes, focused]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate shutdown regressions gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FOCUSED_RESULT: ${{ needs.focused.result }}
+        run: |
+          {
+            echo "### Shutdown Regressions Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check Shutdown Regression Paths | ${CHANGES_RESULT} |"
+            echo "| Focused shutdown tests | ${FOCUSED_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for result in "$CHANGES_RESULT" "$FOCUSED_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Shutdown Regressions Gate failed (changes=${CHANGES_RESULT}, focused=${FOCUSED_RESULT})"
+            exit 1
+          fi
+
+          echo "Shutdown Regressions Gate passed."

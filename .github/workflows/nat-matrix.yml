@@ -1,34 +1,10 @@
 name: NAT Matrix (Linux netns)
 
 on:
+  push:
+    branches: [master, main]
   pull_request:
     branches: [master, main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/nat_traversal/**'
-      - 'src/nat_traversal_api.rs'
-      - 'src/nat64.rs'
-      - 'src/masque/**'
-      - 'src/relay/**'
-      - 'src/high_level/**'
-      - 'src/connection/**'
-      - 'src/p2p_endpoint.rs'
-      - 'src/p2p_endpoint/**'
-      - 'src/candidate_discovery/**'
-      - 'src/candidate_discovery.rs'
-      - 'src/unified_config.rs'
-      - 'src/happy_eyeballs.rs'
-      - 'src/dial_back.rs'
-      - 'src/relay_punch.rs'
-      - 'src/symmetric_spray.rs'
-      - 'src/network_monitor.rs'
-      - 'src/config/keep_alive.rs'
-      - 'src/host_addrs.rs'
-      - 'src/reachability.rs'
-      - 'src/bin/nat-matrix-node.rs'
-      - 'scripts/nat-matrix/**'
-      - '.github/workflows/nat-matrix.yml'
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
@@ -43,7 +19,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -51,8 +27,57 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  changes:
+    name: Check NAT Matrix Paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 scripts/ci/check_paths.py \
+            'Cargo.toml' \
+            'Cargo.lock' \
+            'src/nat_traversal/**' \
+            'src/nat_traversal_api.rs' \
+            'src/nat64.rs' \
+            'src/masque/**' \
+            'src/relay/**' \
+            'src/high_level/**' \
+            'src/connection/**' \
+            'src/p2p_endpoint.rs' \
+            'src/p2p_endpoint/**' \
+            'src/candidate_discovery/**' \
+            'src/candidate_discovery.rs' \
+            'src/unified_config.rs' \
+            'src/happy_eyeballs.rs' \
+            'src/dial_back.rs' \
+            'src/relay_punch.rs' \
+            'src/symmetric_spray.rs' \
+            'src/network_monitor.rs' \
+            'src/config/keep_alive.rs' \
+            'src/host_addrs.rs' \
+            'src/reachability.rs' \
+            'src/bin/nat-matrix-node.rs' \
+            'scripts/nat-matrix/**' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
+            '.github/workflows/nat-matrix.yml'
+
   plan-shards:
     name: Plan NAT Matrix Shards
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -86,6 +111,8 @@ jobs:
 
   helper-unit-tests:
     name: NAT Matrix Helper Unit Tests
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -94,6 +121,8 @@ jobs:
 
   build-driver:
     name: Build nat-matrix-node (release)
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -153,3 +182,44 @@ jobs:
           path: nat-matrix-artifacts-${{ matrix.shard.name }}
           if-no-files-found: ignore
           retention-days: 7
+
+  nat-matrix-gate:
+    name: NAT Matrix Gate
+    needs: [changes, plan-shards, helper-unit-tests, build-driver, nat-matrix]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Evaluate NAT matrix gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          PLAN_RESULT: ${{ needs.plan-shards.result }}
+          HELPER_RESULT: ${{ needs.helper-unit-tests.result }}
+          BUILD_RESULT: ${{ needs.build-driver.result }}
+          MATRIX_RESULT: ${{ needs.nat-matrix.result }}
+        run: |
+          {
+            echo "### NAT Matrix Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check NAT Matrix Paths | ${CHANGES_RESULT} |"
+            echo "| Plan NAT Matrix Shards | ${PLAN_RESULT} |"
+            echo "| Helper Unit Tests | ${HELPER_RESULT} |"
+            echo "| Build nat-matrix-node | ${BUILD_RESULT} |"
+            echo "| NAT Matrix | ${MATRIX_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for result in "$CHANGES_RESULT" "$PLAN_RESULT" "$HELPER_RESULT" "$BUILD_RESULT" "$MATRIX_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::NAT Matrix Gate failed (changes=${CHANGES_RESULT}, plan=${PLAN_RESULT}, helpers=${HELPER_RESULT}, build=${BUILD_RESULT}, matrix=${MATRIX_RESULT})"
+            exit 1
+          fi
+
+          echo "NAT Matrix Gate passed."
