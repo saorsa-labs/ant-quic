@@ -177,9 +177,9 @@ jobs:
           cargo check --no-default-features
 
   summary:
-    name: Summary
-    needs: test
-    if: always()
+    name: Platforms Summary
+    needs: [define-matrix, test]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Download results
@@ -190,29 +190,57 @@ jobs:
 
       - name: Generate summary
         run: |
-          echo "# Platform Test Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Target | Rust | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "|--------|------|--------|" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "# Platform Test Summary"
+            echo ""
+            echo "| Target | Rust | Status |"
+            echo "|--------|------|--------|"
+            for report in all-results/*/report-*.txt; do
+              if [ -f "$report" ]; then
+                target=$(grep "target=" "$report" | cut -d= -f2)
+                rust=$(grep "rust=" "$report" | cut -d= -f2)
+                raw_status=$(grep "status=" "$report" | cut -d= -f2)
+                case "$raw_status" in
+                  success) label="Pass" ;;
+                  skipped) label="Skipped" ;;
+                  cancelled) label="Cancelled" ;;
+                  *) label="Fail" ;;
+                esac
+                echo "| $target | $rust | $label |"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check status
+        env:
+          DEFINE_MATRIX_RESULT: ${{ needs.define-matrix.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          failed=0
+          for result in "$DEFINE_MATRIX_RESULT" "$TEST_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
 
           for report in all-results/*/report-*.txt; do
             if [ -f "$report" ]; then
-              target=$(grep "target=" "$report" | cut -d= -f2)
-              rust=$(grep "rust=" "$report" | cut -d= -f2)
               status=$(grep "status=" "$report" | cut -d= -f2)
-              [ "$status" = "success" ] && status="Pass" || status="Fail"
-              echo "| $target | $rust | $status |" >> $GITHUB_STEP_SUMMARY
+              case "$status" in
+                success|skipped) ;;
+                *)
+                  echo "::error::Failed: $report (status=${status})"
+                  failed=1
+                  ;;
+              esac
             fi
           done
 
-      - name: Check status
-        run: |
-          for report in all-results/*/report-*.txt; do
-            if [ -f "$report" ] && ! grep -q "status=success" "$report"; then
-              echo "Failed: $report"
-              exit 1
-            fi
-          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Platforms Summary failed (define-matrix=${DEFINE_MATRIX_RESULT}, test=${TEST_RESULT})"
+            exit 1
+          fi
 
   platforms-gate:
     name: Platforms Gate

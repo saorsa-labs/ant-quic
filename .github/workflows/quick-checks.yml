@@ -169,39 +169,66 @@ jobs:
     name: Quick Checks Summary
     needs: [lint, quick-test, check, dependencies, license-check, yaml-lint]
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ !cancelled() }}
     outputs:
       passed: ${{ steps.check.outputs.passed }}
     steps:
     - name: Summary
       id: check
+      env:
+        LINT_RESULT: ${{ needs.lint.result }}
+        QUICK_TEST_RESULT: ${{ needs.quick-test.result }}
+        CHECK_RESULT: ${{ needs.check.result }}
+        DEPS_RESULT: ${{ needs.dependencies.result }}
+        LICENSE_RESULT: ${{ needs.license-check.result }}
+        YAML_RESULT: ${{ needs.yaml-lint.result }}
       run: |
-        if [[ "${{ needs.lint.result }}" == "success" && \
-              "${{ needs.quick-test.result }}" == "success" && \
-              "${{ needs.check.result }}" == "success" && \
-              "${{ needs.dependencies.result }}" == "success" && \
-              "${{ needs.license-check.result }}" == "success" && \
-              "${{ needs.yaml-lint.result }}" == "success" ]]; then
-          echo "✅ All quick checks passed!"
-          echo "passed=true" >> $GITHUB_OUTPUT
-        else
-          echo "❌ Some quick checks failed!"
-          echo "passed=false" >> $GITHUB_OUTPUT
+        failed=0
+        for result in "$LINT_RESULT" "$QUICK_TEST_RESULT" "$CHECK_RESULT" "$DEPS_RESULT" "$LICENSE_RESULT" "$YAML_RESULT"; do
+          case "$result" in
+            success|skipped) ;;
+            *) failed=1 ;;
+          esac
+        done
+
+        if [ "$failed" -ne 0 ]; then
+          echo "::error::One or more quick checks failed (lint=${LINT_RESULT}, quick-test=${QUICK_TEST_RESULT}, check=${CHECK_RESULT}, dependencies=${DEPS_RESULT}, license-check=${LICENSE_RESULT}, yaml-lint=${YAML_RESULT})"
+          echo "passed=false" >> "$GITHUB_OUTPUT"
           exit 1
         fi
 
+        echo "✅ All quick checks passed!"
+        echo "passed=true" >> "$GITHUB_OUTPUT"
+
     - name: Report Status
       if: always()
+      env:
+        LINT_RESULT: ${{ needs.lint.result }}
+        QUICK_TEST_RESULT: ${{ needs.quick-test.result }}
+        CHECK_RESULT: ${{ needs.check.result }}
+        DEPS_RESULT: ${{ needs.dependencies.result }}
+        LICENSE_RESULT: ${{ needs.license-check.result }}
+        YAML_RESULT: ${{ needs.yaml-lint.result }}
       run: |
-        echo "### Quick Checks Summary" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
-        echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
-        echo "| Clippy | ${{ needs.lint.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
-        echo "| Quick Tests | ${{ needs.quick-test.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
-        echo "| Compilation | ${{ needs.check.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
-        echo "| Dependencies | ${{ needs.dependencies.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
-        echo "| License Headers | ${{ needs.license-check.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
-        echo "| YAML/TOML | ${{ needs.yaml-lint.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "Time: $(date -u)" >> $GITHUB_STEP_SUMMARY
+        icon() {
+          case "$1" in
+            success) echo "✅" ;;
+            skipped) echo "⏭️" ;;
+            cancelled) echo "⚪" ;;
+            *) echo "❌" ;;
+          esac
+        }
+        {
+          echo "### Quick Checks Summary"
+          echo ""
+          echo "| Check | Status |"
+          echo "|-------|--------|"
+          echo "| Clippy | $(icon "$LINT_RESULT") (${LINT_RESULT}) |"
+          echo "| Quick Tests | $(icon "$QUICK_TEST_RESULT") (${QUICK_TEST_RESULT}) |"
+          echo "| Compilation | $(icon "$CHECK_RESULT") (${CHECK_RESULT}) |"
+          echo "| Dependencies | $(icon "$DEPS_RESULT") (${DEPS_RESULT}) |"
+          echo "| License Headers | $(icon "$LICENSE_RESULT") (${LICENSE_RESULT}) |"
+          echo "| YAML/TOML | $(icon "$YAML_RESULT") (${YAML_RESULT}) |"
+          echo ""
+          echo "Time: $(date -u)"
+        } >> "$GITHUB_STEP_SUMMARY"

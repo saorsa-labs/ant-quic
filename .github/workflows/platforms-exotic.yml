@@ -248,20 +248,42 @@ jobs:
 
   # Summary job
   summary:
-    name: Summary
+    name: Exotic Platforms Summary
     needs: [freebsd, netbsd, solaris, illumos, android, feature-powerset]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Generate summary
+        env:
+          FREEBSD_RESULT: ${{ needs.freebsd.result }}
+          NETBSD_RESULT: ${{ needs.netbsd.result }}
+          SOLARIS_RESULT: ${{ needs.solaris.result }}
+          ILLUMOS_RESULT: ${{ needs.illumos.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          FEATURE_POWERSET_RESULT: ${{ needs.feature-powerset.result }}
         run: |
-          echo "# Exotic Platforms Test Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Platform | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "|----------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| FreeBSD | ${{ needs.freebsd.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| NetBSD | ${{ needs.netbsd.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Solaris | ${{ needs.solaris.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| illumos | ${{ needs.illumos.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Android | ${{ needs.android.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Feature Powerset | ${{ needs.feature-powerset.result }} |" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "# Exotic Platforms Test Summary"
+            echo ""
+            echo "| Platform | Status |"
+            echo "|----------|--------|"
+            echo "| FreeBSD | ${FREEBSD_RESULT} |"
+            echo "| NetBSD | ${NETBSD_RESULT} |"
+            echo "| Solaris | ${SOLARIS_RESULT} |"
+            echo "| illumos | ${ILLUMOS_RESULT} |"
+            echo "| Android | ${ANDROID_RESULT} |"
+            echo "| Feature Powerset | ${FEATURE_POWERSET_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for result in "$FREEBSD_RESULT" "$NETBSD_RESULT" "$SOLARIS_RESULT" "$ILLUMOS_RESULT" "$ANDROID_RESULT" "$FEATURE_POWERSET_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Exotic Platforms Summary failed (freebsd=${FREEBSD_RESULT}, netbsd=${NETBSD_RESULT}, solaris=${SOLARIS_RESULT}, illumos=${ILLUMOS_RESULT}, android=${ANDROID_RESULT}, feature-powerset=${FEATURE_POWERSET_RESULT})"
+            exit 1
+          fi
