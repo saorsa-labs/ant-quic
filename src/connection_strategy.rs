@@ -444,7 +444,7 @@ impl ConnectionStrategy {
                 started: Instant::now(),
             };
         } else {
-            // No coordinator available, skip to relay
+            // No coordinator or no hole-punch rounds configured, skip to relay
             self.transition_to_relay_internal();
         }
     }
@@ -827,10 +827,15 @@ mod tests {
         strategy.transition_to_ipv6("IPv4 failed");
         strategy.transition_to_holepunch("IPv6 failed");
 
-        assert!(matches!(
-            strategy.current_stage(),
-            ConnectionStage::Failed { .. }
-        ));
+        if let ConnectionStage::Failed { errors } = strategy.current_stage() {
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e.method, AttemptedMethod::HolePunch { .. }))
+            );
+        } else {
+            panic!("Expected Failed stage");
+        }
     }
 
     #[test]
