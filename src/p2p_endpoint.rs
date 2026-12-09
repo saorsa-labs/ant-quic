@@ -14402,6 +14402,7 @@ impl P2pEndpoint {
         ReaderStart::Started
     }
 
+    #[cfg(test)]
     async fn apply_peer_address_update(
         connected_peers: &RwLock<HashMap<PeerId, PeerConnection>>,
         bootstrap_cache: &BootstrapCache,
@@ -14410,19 +14411,50 @@ impl P2pEndpoint {
         peer_addr: SocketAddr,
         advertised_addr: SocketAddr,
     ) {
-        let peer_id = connected_peers
-            .read()
-            .await
-            .iter()
-            .find(|(_, peer)| peer.remote_addr.as_socket_addr() == Some(peer_addr))
-            .map(|(peer_id, _)| *peer_id);
+        Self::apply_peer_address_update_with_peer(
+            connected_peers,
+            bootstrap_cache,
+            peer_hint_records,
+            event_tx,
+            None,
+            peer_addr,
+            peer_addr,
+            advertised_addr,
+        )
+        .await;
+    }
+
+    async fn apply_peer_address_update_with_peer(
+        connected_peers: &RwLock<HashMap<PeerId, PeerConnection>>,
+        bootstrap_cache: &BootstrapCache,
+        peer_hint_records: &RwLock<HashMap<PeerId, PeerHintRecord>>,
+        event_tx: &broadcast::Sender<P2pEvent>,
+        resolved_peer_id: Option<PeerId>,
+        peer_addr: SocketAddr,
+        display_peer_addr: SocketAddr,
+        advertised_addr: SocketAddr,
+    ) {
+        let normalized_peer_addr = normalize_socket_addr(peer_addr);
+        let normalized_display_addr = normalize_socket_addr(display_peer_addr);
+        let peer_id = match resolved_peer_id {
+            Some(peer_id) => Some(peer_id),
+            None => connected_peers
+                .read()
+                .await
+                .iter()
+                .find(|(_, peer)| {
+                    peer.remote_addr
+                        .as_socket_addr()
+                        .map(normalize_socket_addr)
+                        .is_some_and(|addr| {
+                            addr == normalized_peer_addr || addr == normalized_display_addr
+                        })
+                })
+                .map(|(peer_id, _)| *peer_id),
+        };
 
         if let Some(peer_id) = peer_id {
             if is_synthetic_peer_id(&peer_id) {
-                // The address matched a connection tracked under a synthetic
-                // placeholder id; do not persist hints or cache entries that
-                // could later be dialed as phantom hole-punch targets
-                // (issue #221).
                 debug!(
                     peer_addr = %peer_addr,
                     advertised_addr = %advertised_addr,
@@ -14481,12 +14513,16 @@ impl P2pEndpoint {
                     break;
                 };
 
-                Self::apply_peer_address_update(
+                let resolved_peer_id = inner.peer_id_for_remote_addr(peer_addr);
+                let display_peer_addr = inner.resolve_remote_display_addr(peer_addr);
+                Self::apply_peer_address_update_with_peer(
                     connected_peers.as_ref(),
                     bootstrap_cache.as_ref(),
                     peer_hint_records.as_ref(),
                     &event_tx,
+                    resolved_peer_id,
                     peer_addr,
+                    display_peer_addr,
                     advertised_addr,
                 )
                 .await;
@@ -18847,6 +18883,161 @@ mod tests {
         )));
 
         endpoint.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relayed_connection_replays_known_local_addresses_as_candidate_evidence() {
+        let loopback = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let mk_endpoint = || async {
+            let cache_dir = tempfile::tempdir().expect("cache dir");
+            let ep = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(loopback)
+                    .port_mapping_enabled(false)
+                    .bootstrap_cache(
+                        BootstrapCacheConfig::builder()
+                            .cache_dir(cache_dir.path().to_path_buf())
+                            .persist(false)
+                            .build(),
+                    )
+                    .build()
+                    .expect("config should build"),
+            )
+            .await
+            .expect("endpoint should bind");
+            (ep, cache_dir)
+        };
+
+        let (relay, _relay_dir) = mk_endpoint().await;
+        let relay_addr = relay.local_addr().expect("relay addr");
+        let (b, _b_dir) = mk_endpoint().await;
+        let b_addr = b.local_addr().expect("b addr");
+        let b_id = b.peer_id();
+        let (a, _a_dir) = mk_endpoint().await;
+        let a_id = a.peer_id();
+
+        let relay_pump = {
+            let relay = relay.clone();
+            tokio::spawn(async move { while relay.accept().await.is_some() {} })
+        };
+        let b_pump = {
+            let b = b.clone();
+            tokio::spawn(async move { while b.accept().await.is_some() {} })
+        };
+
+        let valid_addr: SocketAddr = "198.52.4.10:5483".parse().expect("valid addr");
+        let b_valid_addr: SocketAddr = "198.52.5.20:5483".parse().expect("b valid addr");
+        let synth_addr = crate::socket_slot::make_synthetic_virtual_addr(1, 2, 3, 5483);
+        let unspecified_addr: SocketAddr = "0.0.0.0:5483".parse().expect("unspecified addr");
+        let zero_port_addr: SocketAddr = "198.52.4.11:0".parse().expect("zero port addr");
+        let broadcast_addr: SocketAddr = "255.255.255.255:5483".parse().expect("broadcast addr");
+        let multicast_addr: SocketAddr = "224.0.0.1:5483".parse().expect("multicast addr");
+
+        a.inner.set_test_observed_external_addrs(vec![
+            synth_addr,
+            unspecified_addr,
+            zero_port_addr,
+            broadcast_addr,
+            multicast_addr,
+            valid_addr,
+            valid_addr,
+        ]);
+        b.inner
+            .reconcile_relay_server_public_addresses_with_pinhole(Some(b_valid_addr), None);
+
+        let mut a_events = a.subscribe();
+        let mut b_events = b.subscribe();
+
+        let strategy = StrategyConfig {
+            ipv4_timeout: Duration::ZERO,
+            ipv6_timeout: Duration::ZERO,
+            ipv6_enabled: false,
+            holepunch_timeout: Duration::ZERO,
+            max_holepunch_rounds: 0,
+            coordinator: None,
+            relay_enabled: true,
+            relay_addrs: vec![relay_addr],
+            relay_timeout: Duration::from_secs(10),
+        };
+
+        let (peer_conn, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            a.connect_with_fallback(Some(b_addr), None, Some(strategy), Some(b_id)),
+        )
+        .await
+        .expect("relayed connect bounded")
+        .expect("relayed connect succeeds");
+        assert!(matches!(peer_conn.traversal_method, TraversalMethod::Relay));
+
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match b_events.recv().await {
+                    Ok(P2pEvent::PeerAddressUpdated {
+                        advertised_addr, ..
+                    }) if advertised_addr == valid_addr => break true,
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            }
+        })
+        .await
+        .expect("peer B should receive replayed ADD_ADDRESS frame");
+        assert!(received);
+
+        let hints = b.hinted_addrs_for_peer(a_id).await;
+        assert!(hints.contains(&valid_addr));
+        assert!(!hints.contains(&synth_addr));
+        assert!(!hints.contains(&unspecified_addr));
+        assert!(!hints.contains(&zero_port_addr));
+        assert!(!hints.contains(&broadcast_addr));
+        assert!(!hints.contains(&multicast_addr));
+
+        let evidence = b
+            .inner
+            .relay_punch_state()
+            .expect("relay punch state")
+            .evidence_for(a_id)
+            .await;
+        assert!(evidence.contains(valid_addr.ip()));
+
+        let a_received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match a_events.recv().await {
+                    Ok(P2pEvent::PeerAddressUpdated {
+                        advertised_addr, ..
+                    }) if advertised_addr == b_valid_addr => break true,
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            }
+        })
+        .await
+        .expect("peer A should receive B's replayed ADD_ADDRESS over virtual relayed path");
+        assert!(a_received);
+        assert!(a.hinted_addrs_for_peer(b_id).await.contains(&b_valid_addr));
+        let a_evidence = a
+            .inner
+            .relay_punch_state()
+            .expect("relay punch state")
+            .evidence_for(b_id)
+            .await;
+        assert!(a_evidence.contains(b_valid_addr.ip()));
+
+        let quic_conn = a
+            .get_quic_connection(&b_id)
+            .expect("lookup")
+            .expect("connection live");
+        let extra_addr: SocketAddr = "198.52.4.99:5483".parse().expect("extra addr");
+        assert_eq!(
+            quic_conn.replay_local_address_advertisements(&[valid_addr, extra_addr]),
+            0
+        );
+
+        relay_pump.abort();
+        b_pump.abort();
+        a.shutdown().await;
+        b.shutdown().await;
+        relay.shutdown().await;
     }
 
     #[test]

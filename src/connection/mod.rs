@@ -68,6 +68,7 @@ pub use self::port_prediction::{PortPredictor, PortPredictorConfig};
 
 /// #262: per-call cap on local-candidate seeding (dedupe + bound).
 pub(crate) const SEED_LOCAL_CANDIDATES_CAP: usize = 8;
+const REPLAY_ADD_ADDRESS_PRIORITY: u32 = 100;
 
 pub(crate) mod nat_traversal;
 use nat_traversal::NatTraversalState;
@@ -7577,6 +7578,91 @@ impl Connection {
             );
         }
         added
+    }
+
+    pub(crate) fn replay_local_address_advertisements(
+        &mut self,
+        addresses: &[SocketAddr],
+    ) -> usize {
+        if !self.nat_traversal_supported() {
+            return 0;
+        }
+        let Some(nat_state) = self.nat_traversal.as_mut() else {
+            return 0;
+        };
+        if nat_state.initial_addresses_replayed {
+            return 0;
+        }
+        nat_state.initial_addresses_replayed = true;
+
+        let now = Instant::now();
+        let mut seen = Vec::with_capacity(SEED_LOCAL_CANDIDATES_CAP);
+        let mut frames = Vec::with_capacity(SEED_LOCAL_CANDIDATES_CAP);
+
+        for &address in addresses {
+            let normalized = crate::shared::normalize_socket_addr(address);
+            if is_synthetic_virtual_addr(normalized)
+                || !is_valid_nat_advertisement_address(normalized)
+                || seen.contains(&normalized)
+            {
+                continue;
+            }
+            seen.push(normalized);
+
+            let existing_seq = nat_state.local_candidates.iter().find_map(|(seq, c)| {
+                (crate::shared::normalize_socket_addr(c.address) == normalized
+                    && c.state != CandidateState::Removed)
+                    .then_some(*seq)
+            });
+
+            let sequence = match existing_seq {
+                Some(seq) => seq,
+                None => {
+                    let seq = nat_state.next_sequence;
+                    let Ok(next_seq) =
+                        VarInt::from_u64(nat_state.next_sequence.into_inner().saturating_add(1))
+                    else {
+                        break;
+                    };
+                    nat_state.next_sequence = next_seq;
+                    nat_state.local_candidates.insert(
+                        seq,
+                        nat_traversal::AddressCandidate {
+                            address: normalized,
+                            priority: REPLAY_ADD_ADDRESS_PRIORITY,
+                            source: nat_traversal::CandidateSource::Local,
+                            discovered_at: now,
+                            state: nat_traversal::CandidateState::New,
+                            attempt_count: 0,
+                            last_attempt: None,
+                        },
+                    );
+                    seq
+                }
+            };
+
+            nat_state.stats.local_candidates_sent += 1;
+            frames.push((sequence, normalized));
+            if frames.len() >= SEED_LOCAL_CANDIDATES_CAP {
+                break;
+            }
+        }
+
+        let queued = frames.len();
+        for (sequence, addr) in frames {
+            self.queue_add_address(
+                sequence,
+                addr,
+                VarInt::from_u32(REPLAY_ADD_ADDRESS_PRIORITY),
+            );
+        }
+        if queued > 0 {
+            debug!(
+                queued,
+                "Replayed known local addresses as ADD_ADDRESS frames"
+            );
+        }
+        queued
     }
 
     /// Send an ADD_ADDRESS frame to advertise a candidate address to the peer
