@@ -2,28 +2,47 @@ name: ADR Governance
 
 on:
   pull_request:
-    paths:
-      - 'docs/adr/**'
-      - 'docs/grounding/**'
-      - '.adr-kit.yaml'
-      - 'scripts/adr-governance.py'
-      - 'scripts/test_adr_governance.py'
-      - '.github/workflows/adr-governance.yml'
   push:
     branches:
       - main
       - master
-    paths:
-      - 'docs/adr/**'
-      - 'docs/grounding/**'
-      - '.adr-kit.yaml'
-      - 'scripts/adr-governance.py'
-      - 'scripts/test_adr_governance.py'
-      - '.github/workflows/adr-governance.yml'
 
 jobs:
+  changes:
+    name: Check ADR Governance Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Test path filter helper
+        run: python3 -m unittest discover -s scripts/ci -p 'test_check_paths.py' -v
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 scripts/ci/check_paths.py \
+            'docs/adr/**' \
+            'docs/grounding/**' \
+            '.adr-kit.yaml' \
+            'scripts/adr-governance.py' \
+            'scripts/test_adr_governance.py' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
+            '.github/workflows/adr-governance.yml'
+
   adr-governance:
     name: Validate ADRs and immutable Accepted status
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     env:
       # Push event: previous branch tip (all-zeros on branch creation/force-push).
@@ -38,3 +57,38 @@ jobs:
         run: python3 scripts/test_adr_governance.py
       - name: Run ADR governance checks
         run: python3 scripts/adr-governance.py
+
+  adr-governance-gate:
+    name: ADR Governance Gate
+    needs: [changes, adr-governance]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate ADR governance gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          ADR_RESULT: ${{ needs.adr-governance.result }}
+        run: |
+          {
+            echo "### ADR Governance Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check ADR Governance Paths | ${CHANGES_RESULT} |"
+            echo "| Validate ADRs | ${ADR_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for result in "$CHANGES_RESULT" "$ADR_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::ADR Governance Gate failed (changes=${CHANGES_RESULT}, adr-governance=${ADR_RESULT})"
+            exit 1
+          fi
+
+          echo "ADR Governance Gate passed."
