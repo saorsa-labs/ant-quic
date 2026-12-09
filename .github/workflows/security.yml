@@ -45,13 +45,17 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             python3 scripts/ci/check_paths.py \
               '**/Cargo.toml' \
-              '**/Cargo.lock'
+              '**/Cargo.lock' \
+              'scripts/ci/check_paths.py' \
+              'scripts/ci/test_check_paths.py'
           else
             python3 scripts/ci/check_paths.py \
               '**/Cargo.toml' \
               '**/Cargo.lock' \
               '.github/workflows/security.yml' \
-              'deny.toml'
+              'deny.toml' \
+              'scripts/ci/check_paths.py' \
+              'scripts/ci/test_check_paths.py'
           fi
 
   # Vulnerability scanning with cargo-audit
@@ -370,11 +374,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$CHANGES_RESULT" "$VULN_RESULT" "$POLICY_RESULT" "$SBOM_RESULT" "$DEP_REVIEW_RESULT" "$SEC_GATE_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -382,11 +384,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::Security Policy Gate failed (changes=${CHANGES_RESULT}, vuln=${VULN_RESULT}, policy=${POLICY_RESULT}, sbom=${SBOM_RESULT}, dep-review=${DEP_REVIEW_RESULT}, security-gate=${SEC_GATE_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::Security run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "Security Policy Gate passed."

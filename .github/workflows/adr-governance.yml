@@ -19,6 +19,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test path filter helper
+        run: python3 -m unittest discover -s scripts/ci -p 'test_check_paths.py' -v
+
       - name: Check changed paths
         id: filter
         env:
@@ -32,6 +35,8 @@ jobs:
             '.adr-kit.yaml' \
             'scripts/adr-governance.py' \
             'scripts/test_adr_governance.py' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
             '.github/workflows/adr-governance.yml'
 
   adr-governance:
@@ -74,11 +79,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$CHANGES_RESULT" "$ADR_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -86,11 +89,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::ADR Governance Gate failed (changes=${CHANGES_RESULT}, adr-governance=${ADR_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::ADR Governance run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "ADR Governance Gate passed."

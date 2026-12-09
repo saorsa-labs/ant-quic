@@ -43,6 +43,8 @@ jobs:
             'src/p2p_endpoint.rs' \
             'scripts/registration-fixture-proof.py' \
             'Cargo.lock' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
             '.github/workflows/registration-fixture-proof.yml'
 
   proof:
@@ -178,11 +180,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$CHANGES_RESULT" "$PROOF_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -190,11 +190,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::Registration Fixture Gate failed (changes=${CHANGES_RESULT}, proof=${PROOF_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::Registration Fixture run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "Registration Fixture Gate passed."

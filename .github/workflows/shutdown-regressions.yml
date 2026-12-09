@@ -42,6 +42,8 @@ jobs:
             'src/**/*.rs' \
             'Cargo.toml' \
             'Cargo.lock' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
             '.github/workflows/shutdown-regressions.yml'
 
   focused:
@@ -233,11 +235,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$CHANGES_RESULT" "$FOCUSED_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -245,11 +245,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::Shutdown Regressions Gate failed (changes=${CHANGES_RESULT}, focused=${FOCUSED_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::Shutdown Regressions run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "Shutdown Regressions Gate passed."

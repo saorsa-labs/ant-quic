@@ -60,6 +60,8 @@ jobs:
             'benches/**' \
             'scripts/ci/bench_gate.py' \
             'scripts/ci/test_bench_gate.py' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
             '.github/workflows/benchmarks.yml'
 
   benchmark:
@@ -536,7 +538,7 @@ jobs:
 
   benchmarks-gate:
     name: Benchmarks Gate
-    needs: [changes, benchmark, profile, memory-analysis, benchmark-history]
+    needs: [changes, benchmark, profile, memory-analysis]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -559,11 +561,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$CHANGES_RESULT" "$BENCHMARK_RESULT" "$PROFILE_RESULT" "$MEMORY_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -571,11 +571,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::Benchmarks Gate failed (changes=${CHANGES_RESULT}, benchmark=${BENCHMARK_RESULT}, profile=${PROFILE_RESULT}, memory=${MEMORY_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::Benchmarks run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "Benchmarks Gate passed."

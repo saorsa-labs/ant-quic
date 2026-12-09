@@ -19,7 +19,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,6 +70,8 @@ jobs:
             'src/reachability.rs' \
             'src/bin/nat-matrix-node.rs' \
             'scripts/nat-matrix/**' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
             '.github/workflows/nat-matrix.yml'
 
   plan-shards:
@@ -209,11 +211,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
-          cancelled=0
           for result in "$CHANGES_RESULT" "$PLAN_RESULT" "$HELPER_RESULT" "$BUILD_RESULT" "$MATRIX_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -221,11 +221,6 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "::error::NAT Matrix Gate failed (changes=${CHANGES_RESULT}, plan=${PLAN_RESULT}, helpers=${HELPER_RESULT}, build=${BUILD_RESULT}, matrix=${MATRIX_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "::notice::NAT Matrix run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           echo "NAT Matrix Gate passed."
