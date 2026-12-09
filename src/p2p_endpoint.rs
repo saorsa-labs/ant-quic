@@ -19849,6 +19849,57 @@ mod tests {
             relay.shutdown().await;
         }
 
+        #[tokio::test]
+        async fn relay_only_dial_with_zero_direct_budget_sends_no_direct_packets() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+            let b = node(v4_loopback(), None).await;
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let a = node(
+                v4_loopback(),
+                Some(MigrationConfig {
+                    auto_migrate: false,
+                    ..MigrationConfig::default()
+                }),
+            )
+            .await;
+            let a_addr = localhost_addr(a.local_addr().expect("a addr"));
+            let (target, direct_packets, proxy) = filtering_proxy(b_addr, a_addr).await;
+            a.disable_relay_punch.store(true, Ordering::Relaxed);
+            let pumps = [accept_pump(&b), accept_pump(&relay)];
+
+            let (conn, method) = tokio::time::timeout(
+                Duration::from_secs(30),
+                a.connect_with_fallback(
+                    Some(target),
+                    None,
+                    Some(relay_only(relay_addr)),
+                    Some(b_id),
+                ),
+            )
+            .await
+            .expect("relay connect bounded")
+            .expect("relay connect");
+
+            assert_eq!(
+                direct_packets.load(Ordering::Relaxed),
+                0,
+                "a zero direct budget must not send any direct packet to the target"
+            );
+            assert!(matches!(conn.traversal_method, TraversalMethod::Relay));
+            assert!(matches!(method, ConnectionMethod::Relayed { relay } if relay == relay_addr));
+            assert_eq!(a.active_relay_migrations(), 0);
+
+            proxy.abort();
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            relay.shutdown().await;
+        }
+
         /// The task ends when the relayed connection ends (peer disconnect),
         /// and its entry is removed.
         #[tokio::test]
