@@ -1731,7 +1731,7 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
                 "relay_addrs": ["198.52.3.10:5483"],
                 "relay_enabled": True,
                 "direct_timeout_ms": 250,
-                "max_holepunch_rounds": 0,
+                "max_holepunch_rounds": 1,
                 "relay_timeout_ms": 10000,
                 "timeout_ms": 20000,
             }
@@ -1765,6 +1765,15 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
                 break
             time.sleep(1.0)
         if not migrated_direct:
+            wan_nft = lab.dump_nft(core["wan"])
+            direct_ab_pkts, _ = parse_nft_counter(wan_nft, "direct_ab_allow")
+            direct_ba_pkts, _ = parse_nft_counter(wan_nft, "direct_ba_allow")
+            if direct_ba_pkts < 1:
+                raise AssertionFailure(
+                    "T8 Stage 2: responder B sent no direct openers toward A "
+                    "(relayed-from-start connection has no AQPM evidence for A): "
+                    f"ab={direct_ab_pkts}, ba={direct_ba_pkts}, info_a={pa.info()['migration_stats']}"
+                )
             raise AssertionFailure(
                 f"T8 Stage 2 failed to migrate Relay -> Direct: info_a={pa.info()['migration_stats']}"
             )

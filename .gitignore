@@ -56,3 +56,7 @@ prs.txt
 # Proptest regressions
 *.proptest-regressions
 .worktrees/
+
+# Python bytecode
+__pycache__/
+*.pyc
