@@ -478,6 +478,8 @@ static LIFECYCLE_EPOCHS: AtomicU64 = AtomicU64::new(1);
 /// while it runs, so this only expires if the recovery is gone).
 const READER_RESTART_GRACE: Duration = Duration::from_secs(30);
 
+const VALIDATED_DIAL_SUPERSEDE_POLL: Duration = Duration::from_millis(100);
+
 fn next_lifecycle_epoch() -> u64 {
     LIFECYCLE_EPOCHS.fetch_add(1, Ordering::Relaxed)
 }
@@ -703,10 +705,14 @@ enum RegistrationPolicy {
     /// registrar then closes it with code 0 `duplicate connection`, as the
     /// hole-punch task did before R1.
     FirstWins,
-    /// Accepted-coordination winners: the new connection always takes the
-    /// slot, as the raw insert did before R1. The previous Live connection
-    /// becomes Superseded; nothing is closed.
-    AlwaysSupersede,
+    /// Accepted-coordination winners: the new connection takes the slot
+    /// from the winner it was dialled to replace (`baseline`, the winner's
+    /// stable id when the dial started; `None` when there was none), which
+    /// becomes Superseded with nothing closed. A different open winner that
+    /// became live while the dial was in flight (a MASQUE relay fallback, a
+    /// concurrent dial) keeps the slot, and the late candidate is closed as
+    /// a duplicate.
+    SupersedeUnlessNewer { baseline: Option<usize> },
 }
 
 /// #313 R1: whether a registration created a new lifecycle entry. A
@@ -6114,6 +6120,7 @@ impl NatTraversalEndpoint {
                         .connection_establishment_timeout;
                     let candidate_addrs = normalized_target_addrs.clone();
                     let target_peer = *target;
+                    let baseline = Self::winner_stable_id(&self.connections, &target_peer);
 
                     self.incoming_notify.notify_waiters();
                     self.traversal_event_notify.notify_waiters();
@@ -6139,6 +6146,7 @@ impl NatTraversalEndpoint {
                                 Arc::clone(&next_connection_generation),
                                 connection_timeout,
                                 target_peer,
+                                baseline,
                                 addr,
                             )
                             .await
@@ -6242,6 +6250,7 @@ impl NatTraversalEndpoint {
                             .nat_traversal
                             .connection_establishment_timeout;
                         let initiator_peer = *initiator;
+                        let baseline = Self::winner_stable_id(&self.connections, &initiator_peer);
 
                         // #305: tracked so shutdown joins the dial and the
                         // session handle it stores before releasing the socket.
@@ -6265,6 +6274,7 @@ impl NatTraversalEndpoint {
                                     Arc::clone(&next_connection_generation),
                                     connection_timeout,
                                     initiator_peer,
+                                    baseline,
                                     addr,
                                 )
                                 .await
@@ -9662,7 +9672,10 @@ impl NatTraversalEndpoint {
                     .get(&peer_id)
                     .is_some_and(|current| current.stable_id() != stable_id)
                     .then_some(Rejection::Duplicate),
-                RegistrationPolicy::AlwaysSupersede => None,
+                RegistrationPolicy::SupersedeUnlessNewer { baseline } => {
+                    Self::is_newer_open_winner(connections, &peer_id, baseline, Some(stable_id))
+                        .then_some(Rejection::Duplicate)
+                }
             };
             match rejection {
                 Some(Rejection::Superseded) => {
@@ -15042,6 +15055,37 @@ impl NatTraversalEndpoint {
         }
     }
 
+    fn winner_stable_id(
+        connections: &dashmap::DashMap<PeerId, InnerConnection>,
+        peer_id: &PeerId,
+    ) -> Option<usize> {
+        connections.get(peer_id).map(|winner| winner.stable_id())
+    }
+
+    fn is_newer_open_winner(
+        connections: &dashmap::DashMap<PeerId, InnerConnection>,
+        peer_id: &PeerId,
+        baseline: Option<usize>,
+        candidate: Option<usize>,
+    ) -> bool {
+        connections.get(peer_id).is_some_and(|winner| {
+            let stable_id = winner.stable_id();
+            Some(stable_id) != baseline
+                && Some(stable_id) != candidate
+                && winner.close_reason().is_none()
+        })
+    }
+
+    async fn wait_for_newer_open_winner(
+        connections: &dashmap::DashMap<PeerId, InnerConnection>,
+        peer_id: PeerId,
+        baseline: Option<usize>,
+    ) {
+        while !Self::is_newer_open_winner(connections, &peer_id, baseline, None) {
+            tokio::time::sleep(VALIDATED_DIAL_SUPERSEDE_POLL).await;
+        }
+    }
+
     /// Establish connection to a validated candidate address
     #[allow(dead_code)]
     async fn establish_connection_to_validated_candidate(
@@ -15052,6 +15096,7 @@ impl NatTraversalEndpoint {
         let endpoint = self.inner_endpoint.as_ref().cloned().ok_or_else(|| {
             NatTraversalError::ConfigError("QUIC endpoint not initialized".to_string())
         })?;
+        let baseline = Self::winner_stable_id(&self.connections, &peer_id);
 
         Self::establish_connection_to_validated_candidate_inner(
             endpoint,
@@ -15072,6 +15117,7 @@ impl NatTraversalEndpoint {
                 .nat_traversal
                 .connection_establishment_timeout,
             peer_id,
+            baseline,
             candidate_address,
         )
         .await
@@ -15099,6 +15145,7 @@ impl NatTraversalEndpoint {
         next_connection_generation: Arc<AtomicU64>,
         connection_timeout: Duration,
         peer_id: PeerId,
+        baseline: Option<usize>,
         candidate_address: SocketAddr,
     ) -> Result<(), NatTraversalError> {
         info!(
@@ -15113,10 +15160,22 @@ impl NatTraversalEndpoint {
                 NatTraversalError::ConnectionFailed(format!("Failed to initiate connection: {e}"))
             })?;
 
-        let connection = timeout(connection_timeout, connecting)
-            .await
-            .map_err(|_| NatTraversalError::Timeout)?
-            .map_err(|e| NatTraversalError::ConnectionFailed(format!("Connection failed: {e}")))?;
+        let connection = tokio::select! {
+            biased;
+            result = timeout(connection_timeout, connecting) => result
+                .map_err(|_| NatTraversalError::Timeout)?
+                .map_err(|e| NatTraversalError::ConnectionFailed(format!("Connection failed: {e}")))?,
+            () = Self::wait_for_newer_open_winner(&connections, peer_id, baseline) => {
+                debug!(
+                    peer_id = ?peer_id,
+                    candidate_address = %candidate_address,
+                    "abandoning accepted-coordination dial: another connection to the peer became live"
+                );
+                return Err(NatTraversalError::ConnectionFailed(
+                    "another connection to the peer became live during the dial".to_string(),
+                ));
+            }
+        };
 
         // #313 R1 (Q6): bind the authenticated identity before anything is
         // published. A connection that is not the coordination target is
@@ -15167,7 +15226,7 @@ impl NatTraversalEndpoint {
             &shutdown_flag,
             peer_id,
             connection.clone(),
-            RegistrationPolicy::AlwaysSupersede,
+            RegistrationPolicy::SupersedeUnlessNewer { baseline },
             ConnectionOrigin::Raw,
         )
         .0
@@ -15184,7 +15243,8 @@ impl NatTraversalEndpoint {
             }
             ConnectionRegistrationOutcome::Rejected { .. } => {
                 return Err(NatTraversalError::ConnectionFailed(
-                    "accepted-coordination connection closed before registration".to_string(),
+                    "accepted-coordination connection closed or superseded before registration"
+                        .to_string(),
                 ));
             }
         }
@@ -21502,6 +21562,193 @@ mod tests {
 
             drop(control);
             shutdown_all(&[&endpoint, &wrong_target]).await;
+        }
+
+        struct UdpGate {
+            addr: SocketAddr,
+            open: Arc<AtomicBool>,
+            seen: tokio::sync::watch::Receiver<u64>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl UdpGate {
+            async fn new(upstream: SocketAddr) -> Self {
+                let front = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("gate front socket");
+                let back = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("gate back socket");
+                back.connect(upstream).await.expect("gate upstream");
+                let addr = front.local_addr().expect("gate address");
+                let open = Arc::new(AtomicBool::new(false));
+                let (seen_tx, seen) = tokio::sync::watch::channel(0u64);
+                let task_open = Arc::clone(&open);
+                let task = tokio::spawn(async move {
+                    let mut client = None;
+                    let mut up = vec![0u8; 65_535];
+                    let mut down = vec![0u8; 65_535];
+                    loop {
+                        tokio::select! {
+                            Ok((len, from)) = front.recv_from(&mut up) => {
+                                seen_tx.send_modify(|count| *count += 1);
+                                if task_open.load(Ordering::SeqCst) {
+                                    client = Some(from);
+                                    let _ = back.send(&up[..len]).await;
+                                }
+                            }
+                            Ok(len) = back.recv(&mut down) => {
+                                if let Some(client) = client {
+                                    let _ = front.send_to(&down[..len], client).await;
+                                }
+                            }
+                            else => break,
+                        }
+                    }
+                });
+                Self {
+                    addr,
+                    open,
+                    seen,
+                    task,
+                }
+            }
+
+            async fn wait_for_dropped_packet(&mut self) {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.seen.wait_for(|count| *count > 0),
+                )
+                .await
+                .expect("the dial reaches the closed gate")
+                .expect("gate task alive");
+            }
+
+            fn open(&self) {
+                self.open.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Drop for UdpGate {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        fn validated_dial(
+            endpoint: &NatTraversalEndpoint,
+            peer_id: PeerId,
+            baseline: Option<usize>,
+            addr: SocketAddr,
+        ) -> tokio::task::JoinHandle<Result<(), NatTraversalError>> {
+            tokio::spawn(
+                NatTraversalEndpoint::establish_connection_to_validated_candidate_inner(
+                    endpoint.inner_endpoint.clone().expect("quic endpoint"),
+                    Arc::clone(&endpoint.active_sessions),
+                    Arc::clone(&endpoint.connections),
+                    Arc::clone(&endpoint.emitted_established_events),
+                    endpoint.observed_address_tx.clone(),
+                    Arc::clone(&endpoint.traversal_event_notify),
+                    Arc::clone(&endpoint.incoming_notify),
+                    endpoint.event_tx.clone(),
+                    endpoint.event_callback.clone(),
+                    Arc::clone(&endpoint.shutdown),
+                    Arc::clone(&endpoint.connection_lifecycle),
+                    endpoint.reader_adoption_sender(),
+                    endpoint.local_peer_id,
+                    Arc::clone(&endpoint.next_connection_generation),
+                    Duration::from_secs(30),
+                    peer_id,
+                    baseline,
+                    addr,
+                ),
+            )
+        }
+
+        #[tokio::test]
+        async fn validated_dial_does_not_supersede_a_connection_that_went_live_mid_dial() {
+            let target_id = identity();
+            let target = endpoint_with(Some(&target_id)).await;
+            let target_addr = target
+                .shutdown_socket_address_for_test()
+                .expect("target address");
+            let endpoint = endpoint_with(None).await;
+            let peer = target_id.peer_id;
+            let mut gate = UdpGate::new(target_addr).await;
+
+            let baseline = NatTraversalEndpoint::winner_stable_id(&endpoint.connections, &peer);
+            assert_eq!(baseline, None);
+            let dial = validated_dial(&endpoint, peer, baseline, gate.addr);
+            gate.wait_for_dropped_packet().await;
+
+            let (registered_peer, relayed) = endpoint
+                .materialize_connection_for_test(raw_dial(&endpoint, &target).await)
+                .expect("the stand-in relayed connection registers");
+            assert_eq!(registered_peer, peer);
+            assert_eq!(winner_id(&endpoint, &peer), Some(relayed.stable_id()));
+
+            gate.open();
+            let outcome = tokio::time::timeout(Duration::from_secs(20), dial)
+                .await
+                .expect("the stale dial ends")
+                .expect("dial task");
+
+            assert!(
+                outcome.is_err(),
+                "a dial that outlived its traversal must not register"
+            );
+            assert_eq!(winner_id(&endpoint, &peer), Some(relayed.stable_id()));
+            assert!(is_live(state_of(&endpoint, &peer, relayed.stable_id())));
+            assert!(
+                endpoint
+                    .lifecycle_entries_for_test(&peer)
+                    .iter()
+                    .all(|(stable_id, _, state)| *stable_id == relayed.stable_id()
+                        && !matches!(state, ConnectionLifecycleState::Superseded { .. })),
+                "only the live connection is tracked"
+            );
+            assert!(relayed.close_reason().is_none());
+
+            drop(relayed);
+            drop(gate);
+            shutdown_all(&[&endpoint, &target]).await;
+        }
+
+        #[tokio::test]
+        async fn validated_dial_still_supersedes_the_winner_it_was_started_against() {
+            let target_id = identity();
+            let target = endpoint_with(Some(&target_id)).await;
+            let target_addr = target
+                .shutdown_socket_address_for_test()
+                .expect("target address");
+            let endpoint = endpoint_with(None).await;
+            let peer = target_id.peer_id;
+
+            let (_, previous) = endpoint
+                .materialize_connection_for_test(raw_dial(&endpoint, &target).await)
+                .expect("the previous winner registers");
+            let baseline = NatTraversalEndpoint::winner_stable_id(&endpoint.connections, &peer);
+            assert_eq!(baseline, Some(previous.stable_id()));
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(20),
+                validated_dial(&endpoint, peer, baseline, target_addr),
+            )
+            .await
+            .expect("the dial ends")
+            .expect("dial task");
+
+            assert!(outcome.is_ok(), "dial failed: {outcome:?}");
+            let winner = winner_id(&endpoint, &peer);
+            assert!(winner.is_some_and(|id| id != previous.stable_id()));
+            assert!(is_superseded(state_of(
+                &endpoint,
+                &peer,
+                previous.stable_id()
+            )));
+
+            drop(previous);
+            shutdown_all(&[&endpoint, &target]).await;
         }
     }
 
