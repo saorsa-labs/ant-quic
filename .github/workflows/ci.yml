@@ -196,7 +196,7 @@ jobs:
     name: CI Gate
     needs: [quick-checks, test, security, nat-tests, msrv]
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ !cancelled() }}
     steps:
       - name: Check all jobs
         env:
@@ -220,13 +220,11 @@ jobs:
 
           # Required jobs
           failed=0
-          cancelled=0
           check_job() {
             local label="$1"
             local result="$2"
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *)
                 echo "::error::${label} failed (result=${result})"
                 failed=1
@@ -242,15 +240,6 @@ jobs:
 
           if [ "$failed" -ne 0 ]; then
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            {
-              echo ""
-              echo "**CI run was cancelled (neutral).**"
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice::CI run was cancelled; treating gate as neutral."
-            exit 0
           fi
 
           {

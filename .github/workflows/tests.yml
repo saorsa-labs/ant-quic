@@ -272,7 +272,7 @@ jobs:
   summary:
     name: Tests Summary
     needs: [lib-tests, integration-tests, feature-tests, property-tests]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     outputs:
       passed: ${{ steps.check.outputs.passed }}
@@ -286,11 +286,9 @@ jobs:
         run: |
           # Core tests must pass
           failed=0
-          cancelled=0
           for result in "$LIB_RESULT" "$INTEGRATION_RESULT" "$FEATURE_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              cancelled) cancelled=1 ;;
               *) failed=1 ;;
             esac
           done
@@ -299,12 +297,6 @@ jobs:
             echo "passed=false" >> "$GITHUB_OUTPUT"
             echo "::error::One or more core test suites failed (lib=${LIB_RESULT}, integration=${INTEGRATION_RESULT}, features=${FEATURE_RESULT})"
             exit 1
-          fi
-
-          if [ "$cancelled" -ne 0 ]; then
-            echo "passed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Test run was cancelled; treating summary as neutral."
-            exit 0
           fi
 
           # Property tests are non-blocking (continue-on-error)

@@ -169,7 +169,7 @@ jobs:
     name: Quick Checks Summary
     needs: [lint, quick-test, check, dependencies, license-check, yaml-lint]
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ !cancelled() }}
     outputs:
       passed: ${{ steps.check.outputs.passed }}
     steps:
@@ -184,25 +184,17 @@ jobs:
         YAML_RESULT: ${{ needs.yaml-lint.result }}
       run: |
         failed=0
-        cancelled=0
         for result in "$LINT_RESULT" "$QUICK_TEST_RESULT" "$CHECK_RESULT" "$DEPS_RESULT" "$LICENSE_RESULT" "$YAML_RESULT"; do
           case "$result" in
             success|skipped) ;;
-            cancelled) cancelled=1 ;;
             *) failed=1 ;;
           esac
         done
 
         if [ "$failed" -ne 0 ]; then
-          echo "❌ Some quick checks failed!"
+          echo "::error::One or more quick checks failed (lint=${LINT_RESULT}, quick-test=${QUICK_TEST_RESULT}, check=${CHECK_RESULT}, dependencies=${DEPS_RESULT}, license-check=${LICENSE_RESULT}, yaml-lint=${YAML_RESULT})"
           echo "passed=false" >> "$GITHUB_OUTPUT"
           exit 1
-        fi
-
-        if [ "$cancelled" -ne 0 ]; then
-          echo "::notice::Quick checks run was cancelled; treating summary as neutral."
-          echo "passed=false" >> "$GITHUB_OUTPUT"
-          exit 0
         fi
 
         echo "✅ All quick checks passed!"
