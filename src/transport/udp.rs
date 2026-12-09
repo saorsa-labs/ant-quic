@@ -589,9 +589,6 @@ mod tests {
         assert_eq!(transport.local_address().port(), local.port());
     }
 
-    // Windows default dual-stack behaviour differs for IPv4-mapped addresses;
-    // the functional dual-stack tests (receive_from_ipv4_sender, communicate_ipv6)
-    // cover Windows adequately.
     async fn bind_dual_stack_on_ipv4_free_port() -> (UdpTransport, std::net::UdpSocket) {
         for _ in 0..64 {
             let port = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
