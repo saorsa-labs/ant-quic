@@ -23,8 +23,9 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
-from typing import Callable
+from typing import Callable, TextIO
 
 READY_LINE = "READY"
 
@@ -71,34 +72,39 @@ def run_server(
     ipv6: bool,
     lifetime_s: float,
     drop_first: int = 0,
-    on_ready: Callable[[], None] | None = None,
+    on_ready: Callable[[int], None] | None = None,
+    out: TextIO | None = None,
+    stop: threading.Event | None = None,
 ) -> None:
-    """Answer probes until killed or `lifetime_s` elapses.
+    """Answer probes until killed, `stop` is set, or `lifetime_s` elapses.
 
-    `drop_first` silently ignores the first N datagrams and `on_ready` fires
-    once the socket is bound (both are test hooks).
+    `READY` is written to `out` (default `sys.stdout`). `drop_first` silently
+    ignores the first N datagrams, `on_ready` receives the bound port, and
+    `stop` ends the loop within ~50 ms (all three are test hooks).
     """
-    s = socket.socket(_family(ipv6), socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind((bind_ip, port))
-    print(READY_LINE, flush=True)
-    if on_ready is not None:
-        on_ready()
-    deadline = time.monotonic() + lifetime_s
-    seen = 0
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        s.settimeout(remaining)
-        try:
-            data, addr = s.recvfrom(2048)
-        except socket.timeout:
-            return
-        seen += 1
-        if seen <= drop_first:
-            continue
-        s.sendto(encode_reply(data.decode(errors="replace"), addr), addr)
+    with socket.socket(_family(ipv6), socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((bind_ip, port))
+        print(READY_LINE, file=out if out is not None else sys.stdout, flush=True)
+        if on_ready is not None:
+            on_ready(s.getsockname()[1])
+        deadline = time.monotonic() + lifetime_s
+        seen = 0
+        while stop is None or not stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            s.settimeout(remaining if stop is None else min(remaining, 0.05))
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                if stop is None:
+                    return
+                continue
+            seen += 1
+            if seen <= drop_first:
+                continue
+            s.sendto(encode_reply(data.decode(errors="replace"), addr), addr)
 
 
 def run_client(
@@ -111,32 +117,32 @@ def run_client(
     nonce: str,
 ) -> list[tuple[str, int]]:
     """Probe each target in order from one socket; raise TimeoutError if a target never answers."""
-    s = socket.socket(_family(ipv6), socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("::" if ipv6 else "0.0.0.0", local_port))
-    out: list[tuple[str, int]] = []
-    for index, (ip, port) in enumerate(targets):
-        token = make_token(nonce, index)
-        observed = None
-        for _ in range(tries):
-            s.sendto(token.encode(), (ip, port))
-            try_deadline = time.monotonic() + per_try_timeout_s
-            while observed is None:
-                remaining = try_deadline - time.monotonic()
-                if remaining <= 0:
+    with socket.socket(_family(ipv6), socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("::" if ipv6 else "0.0.0.0", local_port))
+        out: list[tuple[str, int]] = []
+        for index, (ip, port) in enumerate(targets):
+            token = make_token(nonce, index)
+            observed = None
+            for _ in range(tries):
+                s.sendto(token.encode(), (ip, port))
+                try_deadline = time.monotonic() + per_try_timeout_s
+                while observed is None:
+                    remaining = try_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    s.settimeout(remaining)
+                    try:
+                        data, src = s.recvfrom(2048)
+                    except (socket.timeout, ConnectionRefusedError):
+                        break
+                    observed = match_reply(data, src, token, ip, port)
+                if observed is not None:
                     break
-                s.settimeout(remaining)
-                try:
-                    data, src = s.recvfrom(2048)
-                except (socket.timeout, ConnectionRefusedError):
-                    break
-                observed = match_reply(data, src, token, ip, port)
-            if observed is not None:
-                break
-        if observed is None:
-            raise TimeoutError(f"no echo from {ip}:{port} after {tries} tries x {per_try_timeout_s}s")
-        out.append(observed)
-    return out
+            if observed is None:
+                raise TimeoutError(f"no echo from {ip}:{port} after {tries} tries x {per_try_timeout_s}s")
+            out.append(observed)
+        return out
 
 
 def main(argv: list[str] | None = None) -> int:

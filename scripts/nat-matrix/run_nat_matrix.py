@@ -749,17 +749,21 @@ def udp_echo_probe(
         res = netns_exec(sender_ns, client_cmd, timeout=budget_s)
         return [(row[0], int(row[1])) for row in json.loads(res.stdout.strip())]
     finally:
-        # SIGTERM (not SIGKILL) so `sudo` relays it to the looping responder;
-        # `--lifetime` bounds any responder that still escapes.
         for p in servers:
             if p.poll() is None:
-                p.terminate()
+                try:
+                    p.terminate()
+                except PermissionError:
+                    pass
         for p in servers:
             try:
                 p.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
+                try:
+                    p.kill()
+                    p.wait(timeout=2.0)
+                except (PermissionError, subprocess.TimeoutExpired):
+                    pass
 
 
 def udp_unsolicited_arrives(

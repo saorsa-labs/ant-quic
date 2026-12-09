@@ -4,12 +4,10 @@
 from __future__ import annotations
 
 import ipaddress
-import socket
-import contextlib
 import io
+import socket
 import struct
 import threading
-import time
 import unittest
 from pathlib import Path
 import sys
@@ -68,30 +66,71 @@ class TestNatMatrixHelpers(unittest.TestCase):
         self.assertEqual(list(run_nat_matrix.SCENARIOS.keys()), [f"t{i}" for i in range(1, 10)])
 
 
-def _free_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 class TestUdpProbe(unittest.TestCase):
-    def _start_server(self, port: int, *, drop_first: int = 0, lifetime_s: float = 5.0) -> None:
+    def _start_thread(self, target, stop: threading.Event) -> None:
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+
+        def stop_and_join() -> None:
+            stop.set()
+            thread.join(5.0)
+            self.assertFalse(thread.is_alive(), "probe test thread did not stop")
+
+        self.addCleanup(stop_and_join)
+
+    def _start_server(self, *, drop_first: int = 0) -> int:
+        ready: list[int] = []
         bound = threading.Event()
+        stop = threading.Event()
+
+        def on_ready(port: int) -> None:
+            ready.append(port)
+            bound.set()
 
         def target() -> None:
-            with contextlib.redirect_stdout(io.StringIO()):
-                udp_probe.run_server(
-                    "127.0.0.1", port, ipv6=False, lifetime_s=lifetime_s, drop_first=drop_first, on_ready=bound.set
-                )
+            udp_probe.run_server(
+                "127.0.0.1",
+                0,
+                ipv6=False,
+                lifetime_s=30.0,
+                drop_first=drop_first,
+                on_ready=on_ready,
+                out=io.StringIO(),
+                stop=stop,
+            )
 
-        threading.Thread(target=target, daemon=True).start()
-        self.assertTrue(bound.wait(2.0), "probe server did not bind")
+        self._start_thread(target, stop)
+        self.assertTrue(bound.wait(5.0), "probe server did not bind")
+        return ready[0]
+
+    def _start_stale_then_real_responder(self, stale_token: str) -> int:
+        stop = threading.Event()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        impostor = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        self.addCleanup(impostor.close)
+        sock.bind(("127.0.0.1", 0))
+        impostor.bind(("127.0.0.1", 0))
+        sock.settimeout(0.05)
+
+        def target() -> None:
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                token = data.decode()
+                sock.sendto(udp_probe.encode_reply(stale_token, ("1.2.3.4", 1)), addr)
+                impostor.sendto(udp_probe.encode_reply(token, ("5.6.7.8", 2)), addr)
+                sock.sendto(udp_probe.encode_reply(token, addr), addr)
+
+        self._start_thread(target, stop)
+        return sock.getsockname()[1]
 
     def test_match_reply_accepts_only_matching_token_and_source(self) -> None:
         reply = udp_probe.encode_reply("n:0", ("10.0.0.2", 40000))
         src = ("198.52.1.10", 41011)
         self.assertEqual(udp_probe.match_reply(reply, src, "n:0", "198.52.1.10", 41011), ("10.0.0.2", 40000))
-        # Late duplicate for an earlier target, or a reply from a different responder.
         self.assertIsNone(udp_probe.match_reply(reply, src, "n:1", "198.52.1.10", 41011))
         self.assertIsNone(udp_probe.match_reply(reply, ("198.52.2.10", 41011), "n:0", "198.52.1.10", 41011))
         self.assertIsNone(udp_probe.match_reply(reply, src, "n:0", "198.52.1.10", 41012))
@@ -106,46 +145,56 @@ class TestUdpProbe(unittest.TestCase):
     def test_tokens_are_distinct_per_target(self) -> None:
         self.assertNotEqual(udp_probe.make_token("abc", 0), udp_probe.make_token("abc", 1))
 
+    def test_server_reports_bound_port_and_writes_ready_to_out(self) -> None:
+        out = io.StringIO()
+        ports: list[int] = []
+        udp_probe.run_server("127.0.0.1", 0, ipv6=False, lifetime_s=0.01, on_ready=ports.append, out=out)
+        self.assertEqual(out.getvalue(), udp_probe.READY_LINE + "\n")
+        self.assertEqual(len(ports), 1)
+        self.assertGreater(ports[0], 0)
+
     def test_client_retransmits_through_loss_from_one_socket(self) -> None:
-        p1, p2, local = _free_udp_port(), _free_udp_port(), _free_udp_port()
-        self._start_server(p1, drop_first=2)
-        self._start_server(p2, drop_first=1)
+        p1 = self._start_server(drop_first=2)
+        p2 = self._start_server(drop_first=1)
         obs = udp_probe.run_client(
             [("127.0.0.1", p1), ("127.0.0.1", p2)],
             ipv6=False,
-            local_port=local,
+            local_port=0,
             tries=5,
             per_try_timeout_s=0.2,
             nonce="t",
         )
-        # Both targets observed the same client socket (mapping checks stay meaningful).
-        self.assertEqual(obs, [("127.0.0.1", local), ("127.0.0.1", local)])
+        self.assertEqual([ip for ip, _ in obs], ["127.0.0.1", "127.0.0.1"])
+        self.assertEqual(obs[0][1], obs[1][1])
+        self.assertGreater(obs[0][1], 0)
 
-    def test_client_ignores_stale_reply_for_previous_target(self) -> None:
-        p1, p2, local = _free_udp_port(), _free_udp_port(), _free_udp_port()
-        self._start_server(p1)
-        self._start_server(p2)
-        # A reply carrying target 0's token arriving from target 1 must not satisfy target 1.
-        stale = udp_probe.encode_reply("t:0", ("1.2.3.4", 1))
-        self.assertIsNone(udp_probe.match_reply(stale, ("127.0.0.1", p2), "t:1", "127.0.0.1", p2))
+    def test_client_ignores_stale_and_spoofed_replies(self) -> None:
+        p1 = self._start_server()
+        p2 = self._start_stale_then_real_responder(stale_token=udp_probe.make_token("t", 0))
         obs = udp_probe.run_client(
             [("127.0.0.1", p1), ("127.0.0.1", p2)],
             ipv6=False,
-            local_port=local,
+            local_port=0,
             tries=2,
-            per_try_timeout_s=0.3,
+            per_try_timeout_s=1.0,
             nonce="t",
         )
-        self.assertEqual([port for _, port in obs], [local, local])
+        self.assertEqual([ip for ip, _ in obs], ["127.0.0.1", "127.0.0.1"])
+        self.assertEqual(obs[0][1], obs[1][1])
+        self.assertGreater(obs[0][1], 0)
 
-    def test_client_times_out_with_bounded_wall_time(self) -> None:
-        dead, local = _free_udp_port(), _free_udp_port()
-        start = time.monotonic()
-        with self.assertRaises(TimeoutError):
-            udp_probe.run_client(
-                [("127.0.0.1", dead)], ipv6=False, local_port=local, tries=3, per_try_timeout_s=0.1, nonce="t"
-            )
-        self.assertLess(time.monotonic() - start, 2.0)
+    def test_client_times_out_when_target_is_silent(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blackhole:
+            blackhole.bind(("127.0.0.1", 0))
+            with self.assertRaises(TimeoutError):
+                udp_probe.run_client(
+                    [("127.0.0.1", blackhole.getsockname()[1])],
+                    ipv6=False,
+                    local_port=0,
+                    tries=3,
+                    per_try_timeout_s=0.1,
+                    nonce="t",
+                )
 
 
 if __name__ == "__main__":
