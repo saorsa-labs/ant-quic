@@ -22,6 +22,7 @@ use rustls::{CertificateError, Error as TlsError, SignatureScheme};
 use crate::crypto::pqc::{
     MlDsaOperations,
     ml_dsa::MlDsa65,
+    pqc_crypto_provider::ML_DSA_65_OID,
     types::{
         MlDsaPublicKey as MlDsa65PublicKey, MlDsaSecretKey as MlDsa65SecretKey,
         MlDsaSignature as MlDsa65Signature, PqcError,
@@ -34,10 +35,6 @@ pub use crate::crypto::pqc::types::{MlDsaPublicKey, MlDsaSecretKey, MlDsaSignatu
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// ML-DSA-65 OID: 2.16.840.1.101.3.4.3.18 (NIST CSOR)
-/// Per draft-ietf-lamps-dilithium-certificates
-const ML_DSA_65_OID: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
 
 /// ML-DSA-65 public key size in bytes (per FIPS 204)
 pub const ML_DSA_65_PUBLIC_KEY_SIZE: usize = 1952;
