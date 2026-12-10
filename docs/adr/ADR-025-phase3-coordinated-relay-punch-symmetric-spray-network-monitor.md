@@ -240,10 +240,18 @@ review.
   direct (reflexive / port-mapped / local) addresses to B. B's `AQPM` responder
   holds no authenticated target evidence for A's direct IP, sends no openers,
   and A's direct probes drop at B's NAT.
-- **Change.** When a connection goes live with NAT traversal negotiated, each
-  side replays its already-known local addresses (router-mapped, observed on
-  physical connections, and local discovery candidates, excluding its own relay
-  IP) over that connection using the existing `ADD_ADDRESS` frame. There is no
+- **Change.** When a connection is registered on the dial or accept path with
+  NAT traversal negotiated, each side replays its already-known local addresses
+  over that connection using the existing `ADD_ADDRESS` frame. Hole-punch-winner
+  and validated-candidate-winner registrations do not replay: they are punched,
+  so the gap does not arise. Replayed addresses are, in order: router-mapped
+  addresses; observed (server-reflexive) addresses confirmed by at least two
+  distinct authenticated peers over live physical connections; then
+  local-interface discovery candidates. The node's own relay IP is excluded.
+  An address reported by only one peer, however many times or on however many
+  of its connections, is not replayed, and relayed (virtual-slot) connections
+  do not count as reporters, so one peer cannot steer where other peers send
+  openers. Confirmation is counted locally in memory. There is no
   wire change, no new frame type, and no new transport parameter. Replay runs at
   most once per connection (idempotent), skips synthetic virtual, unspecified,
   port-0, broadcast, and multicast addresses, deduplicates, and caps at
@@ -257,4 +265,7 @@ review.
 - **Residual.** A peer predating this change does not replay its known local
   addresses on connect, so when that peer dials relayed-from-start with zero
   hole-punch rounds, the responder still lacks evidence for it unless learned
-  through another path.
+  through another path. A node without a router mapping replays its public
+  reflexive address only once two distinct peers have reported it; until then
+  peers learn it through hole-punch coordination or live `OBSERVED_ADDRESS`
+  broadcasts. Two colluding peers can still confirm a false address.

@@ -1675,6 +1675,18 @@ impl CandidateDiscoveryManager {
     /// is the single read point. Deduplicated, filtered to routable
     /// unicast, capped at 8.
     pub fn local_seed_addresses(&self, local_peer_id: &PeerId) -> Vec<SocketAddr> {
+        self.seed_addresses_matching(local_peer_id, |_| true)
+    }
+
+    pub(crate) fn local_bound_seed_addresses(&self, local_peer_id: &PeerId) -> Vec<SocketAddr> {
+        self.seed_addresses_matching(local_peer_id, |source| source == DiscoverySourceType::Local)
+    }
+
+    fn seed_addresses_matching(
+        &self,
+        local_peer_id: &PeerId,
+        source_filter: impl Fn(DiscoverySourceType) -> bool,
+    ) -> Vec<SocketAddr> {
         let Some(session) = self.active_sessions.get(local_peer_id) else {
             return Vec::new();
         };
@@ -1682,6 +1694,7 @@ impl CandidateDiscoveryManager {
         session
             .discovered_candidates
             .iter()
+            .filter(|candidate| source_filter(candidate.source))
             .map(|candidate| candidate.address)
             .filter(|address| {
                 !address.ip().is_loopback()
@@ -2234,6 +2247,39 @@ mod tests {
                 "Should not query bootstrap nodes when using QUIC discovery"
             );
         }
+    }
+
+    #[test]
+    fn local_bound_seed_addresses_exclude_peer_observed_candidates() {
+        let mut manager = create_test_manager();
+        let peer_id = PeerId([1; 32]);
+        manager
+            .start_discovery(peer_id, vec![])
+            .expect("start discovery");
+
+        let bound: SocketAddr = "192.0.2.10:5000".parse().expect("bound addr");
+        let observed: SocketAddr = "8.8.8.8:5000".parse().expect("observed addr");
+        manager
+            .active_sessions
+            .get_mut(&peer_id)
+            .expect("session")
+            .discovered_candidates
+            .push(DiscoveryCandidate {
+                address: bound,
+                priority: 60000,
+                source: DiscoverySourceType::Local,
+                state: CandidateState::New,
+            });
+        assert!(
+            manager
+                .accept_quic_discovered_address(peer_id, observed)
+                .expect("accept observed")
+        );
+
+        let all = manager.local_seed_addresses(&peer_id);
+        assert!(all.contains(&bound));
+        assert!(all.contains(&observed));
+        assert_eq!(manager.local_bound_seed_addresses(&peer_id), vec![bound]);
     }
 
     #[test]

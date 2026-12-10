@@ -136,6 +136,47 @@ fn seed_traversal_candidates_shared(
     seeded
 }
 
+const MIN_OBSERVED_ADDRESS_REPORTERS: usize = 2;
+
+fn order_replay_addresses(
+    router_mapped: impl IntoIterator<Item = SocketAddr>,
+    observed_reports: impl IntoIterator<Item = (PeerId, SocketAddr)>,
+    local_bound: impl IntoIterator<Item = SocketAddr>,
+    relay_ip: Option<std::net::IpAddr>,
+) -> Vec<SocketAddr> {
+    let mut reporters: Vec<(SocketAddr, std::collections::HashSet<PeerId>)> = Vec::new();
+    for (peer_id, addr) in observed_reports {
+        let addr = normalize_socket_addr(addr);
+        match reporters.iter_mut().find(|(known, _)| *known == addr) {
+            Some((_, peers)) => {
+                peers.insert(peer_id);
+            }
+            None => reporters.push((addr, std::collections::HashSet::from([peer_id]))),
+        }
+    }
+    reporters.retain(|(_, peers)| peers.len() >= MIN_OBSERVED_ADDRESS_REPORTERS);
+    reporters.sort_by(|(addr_a, peers_a), (addr_b, peers_b)| {
+        peers_b.len().cmp(&peers_a.len()).then(addr_a.cmp(addr_b))
+    });
+
+    let mut addrs = Vec::new();
+    let confirmed = reporters.into_iter().map(|(addr, _)| addr);
+    for addr in router_mapped
+        .into_iter()
+        .chain(confirmed)
+        .chain(local_bound)
+    {
+        let normalized = normalize_socket_addr(addr);
+        if relay_ip.is_some_and(|rip| normalized.ip() == rip) {
+            continue;
+        }
+        if !addrs.contains(&normalized) {
+            addrs.push(normalized);
+        }
+    }
+    addrs
+}
+
 #[derive(Clone)]
 struct LocalAddressReplayContext {
     connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
@@ -145,7 +186,7 @@ struct LocalAddressReplayContext {
     relay_router_mapped: RouterMappedAddrs,
     relay_public_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
     #[cfg(test)]
-    test_observed_external_addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    test_local_bound_addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
 impl LocalAddressReplayContext {
@@ -156,53 +197,39 @@ impl LocalAddressReplayContext {
             .ok()
             .and_then(|addr| *addr)
             .map(|addr| normalize_socket_addr(addr).ip());
-        let mut addrs = Vec::new();
-        let mut push_addr = |addr: SocketAddr| {
-            let normalized = normalize_socket_addr(addr);
-            if relay_ip.is_some_and(|rip| normalized.ip() == rip) {
-                return;
-            }
-            if !addrs.contains(&normalized) {
-                addrs.push(normalized);
-            }
-        };
 
         let (mapped_v4, mapped_v6) = *self.relay_router_mapped.read();
-        if let Some(addr) = mapped_v4 {
-            push_addr(addr);
-        }
-        if let Some(addr) = mapped_v6 {
-            push_addr(addr);
-        }
+        let router_mapped = [mapped_v4, mapped_v6].into_iter().flatten();
 
-        for entry in self.connections.iter() {
-            let conn = entry.value();
-            if conn.local_slot().is_physical() {
-                for addr in conn.all_observed_addresses() {
-                    push_addr(addr);
-                }
-            }
-        }
+        let observed_reports: Vec<(PeerId, SocketAddr)> = self
+            .connections
+            .iter()
+            .filter(|entry| entry.value().local_slot().is_physical())
+            .flat_map(|entry| {
+                let peer_id = *entry.key();
+                entry
+                    .value()
+                    .all_observed_addresses()
+                    .into_iter()
+                    .map(move |addr| (peer_id, addr))
+            })
+            .collect();
 
+        let mut local_bound = Vec::new();
         #[cfg(test)]
-        if let Ok(test_addrs) = self.test_observed_external_addrs.lock() {
-            for &addr in test_addrs.iter() {
-                push_addr(addr);
-            }
+        if let Ok(test_addrs) = self.test_local_bound_addrs.lock() {
+            local_bound.extend(test_addrs.iter().copied());
         }
-
         let current_peer_id = *self.local_peer_id.read();
-        let discovery = self.discovery_manager.lock();
-        for addr in discovery.local_seed_addresses(&current_peer_id) {
-            push_addr(addr);
-        }
-        if current_peer_id != self.discovery_peer_id {
-            for addr in discovery.local_seed_addresses(&self.discovery_peer_id) {
-                push_addr(addr);
+        {
+            let discovery = self.discovery_manager.lock();
+            local_bound.extend(discovery.local_bound_seed_addresses(&current_peer_id));
+            if current_peer_id != self.discovery_peer_id {
+                local_bound.extend(discovery.local_bound_seed_addresses(&self.discovery_peer_id));
             }
         }
 
-        addrs
+        order_replay_addresses(router_mapped, observed_reports, local_bound, relay_ip)
     }
 
     fn replay_to_connection(&self, connection: &InnerConnection) -> usize {
@@ -1971,6 +1998,8 @@ pub struct NatTraversalEndpoint {
     /// QUIC connection.
     test_observed_external_addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
     #[cfg(test)]
+    test_local_bound_addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    #[cfg(test)]
     /// Tracks relay publication attempts in tests without a live inner
     /// connection.
     test_relay_publish_attempts: Arc<std::sync::Mutex<std::collections::HashSet<PeerId>>>,
@@ -3516,6 +3545,8 @@ impl NatTraversalEndpoint {
             #[cfg(test)]
             test_observed_external_addrs: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
+            test_local_bound_addrs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(test)]
             test_relay_publish_attempts: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -4137,6 +4168,8 @@ impl NatTraversalEndpoint {
             #[cfg(test)]
             test_observed_external_addrs: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
+            test_local_bound_addrs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(test)]
             test_relay_publish_attempts: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -4749,6 +4782,13 @@ impl NatTraversalEndpoint {
         }
         if let Ok(mut peers) = self.relay_advertised_peers.lock() {
             peers.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_local_bound_addrs(&self, addrs: Vec<SocketAddr>) {
+        if let Ok(mut local_bound) = self.test_local_bound_addrs.lock() {
+            *local_bound = addrs;
         }
     }
 
@@ -5707,8 +5747,14 @@ impl NatTraversalEndpoint {
             relay_router_mapped: Arc::clone(&self.relay_router_mapped),
             relay_public_addr: Arc::clone(&self.relay_public_addr),
             #[cfg(test)]
-            test_observed_external_addrs: Arc::clone(&self.test_observed_external_addrs),
+            test_local_bound_addrs: Arc::clone(&self.test_local_bound_addrs),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_known_local_addresses_for_test(&self) -> Vec<SocketAddr> {
+        self.local_address_replay_context()
+            .collect_known_local_addresses()
     }
 
     pub(crate) fn peer_id_for_remote_addr(&self, remote_addr: SocketAddr) -> Option<PeerId> {
@@ -15828,6 +15874,70 @@ pub(crate) fn observed_family_evidence(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_orders_router_mapped_then_two_peer_confirmed_then_local() {
+        let peer_b = PeerId([0xB; 32]);
+        let peer_c = PeerId([0xC; 32]);
+        let mapped: SocketAddr = "198.51.100.1:5483".parse().expect("mapped");
+        let confirmed: SocketAddr = "203.0.113.7:6000".parse().expect("confirmed");
+        let confirmed_mapped_v6: SocketAddr = "[::ffff:203.0.113.8]:6001"
+            .parse()
+            .expect("confirmed v4-mapped");
+        let single_peer: SocketAddr = "203.0.113.9:6002".parse().expect("single peer");
+        let local: SocketAddr = "192.0.2.10:5000".parse().expect("local");
+
+        let ordered = order_replay_addresses(
+            [mapped],
+            [
+                (peer_b, single_peer),
+                (peer_b, confirmed),
+                (peer_b, confirmed_mapped_v6),
+                (peer_c, confirmed),
+                (peer_c, "203.0.113.8:6001".parse().expect("confirmed v4")),
+            ],
+            [local, confirmed],
+            None,
+        );
+
+        assert_eq!(
+            ordered,
+            vec![
+                mapped,
+                confirmed,
+                "203.0.113.8:6001".parse().expect("normalized"),
+                local
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_counts_one_peer_reporting_repeatedly_once() {
+        let peer_b = PeerId([0xB; 32]);
+        let observed: SocketAddr = "203.0.113.7:6000".parse().expect("observed");
+        let local: SocketAddr = "192.0.2.10:5000".parse().expect("local");
+
+        let ordered = order_replay_addresses(
+            [],
+            [(peer_b, observed), (peer_b, observed), (peer_b, observed)],
+            [local],
+            None,
+        );
+
+        assert_eq!(ordered, vec![local]);
+    }
+
+    #[test]
+    fn replay_excludes_relay_ip_from_confirmed_observed_addresses() {
+        let observed: SocketAddr = "203.0.113.7:6000".parse().expect("observed");
+        let ordered = order_replay_addresses(
+            [],
+            [(PeerId([0xB; 32]), observed), (PeerId([0xC; 32]), observed)],
+            [],
+            Some(observed.ip()),
+        );
+        assert!(ordered.is_empty(), "{ordered:?}");
+    }
 
     /// ADR-019 Validation 1: `normalize_config` keeps
     /// `enable_relay_service = false` (other mandatory flags stay forced).
