@@ -6,6 +6,7 @@ from __future__ import annotations
 import ipaddress
 import io
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -147,6 +148,8 @@ class TestT8TraceHelpers(unittest.TestCase):
     def test_wan_trace_ruleset_counts_each_pair_both_ways(self) -> None:
         hosts = {"relay": "198.52.3.10", "a": "198.52.4.10", "b": "198.52.5.10"}
         rs = run_nat_matrix.t8_wan_trace_ruleset(hosts, [("relay", "a"), ("relay", "b")])
+        self.assertIn("chain t8fwd {", rs)
+        self.assertNotIn("chain fwd {", rs)
         self.assertIn("type filter hook forward priority -10; policy accept;", rs)
         for src, dst in (("relay", "a"), ("a", "relay"), ("relay", "b"), ("b", "relay")):
             self.assertIn(
@@ -154,6 +157,145 @@ class TestT8TraceHelpers(unittest.TestCase):
             )
         self.assertEqual(rs.count("counter"), 4)
         self.assertNotIn("flush", rs)
+
+    def test_generated_nft_rulesets_avoid_keywords_and_balance_braces(self) -> None:
+        # Bare nftables lexer keywords that cannot be used unquoted as table/chain identifiers.
+        nft_keywords = {
+            "fwd",
+            "ip",
+            "ip6",
+            "inet",
+            "arp",
+            "bridge",
+            "netdev",
+            "table",
+            "chain",
+            "set",
+            "map",
+            "flowtable",
+            "type",
+            "hook",
+            "priority",
+            "policy",
+            "counter",
+            "drop",
+            "accept",
+            "reject",
+            "return",
+            "jump",
+            "goto",
+            "continue",
+            "queue",
+            "meta",
+            "ct",
+            "udp",
+            "tcp",
+            "icmp",
+            "snat",
+            "dnat",
+            "masquerade",
+            "redirect",
+            "comment",
+            "flush",
+            "add",
+            "delete",
+            "insert",
+            "replace",
+            "list",
+            "reset",
+            "rule",
+            "ruleset",
+            "iif",
+            "oif",
+            "iifname",
+            "oifname",
+            "saddr",
+            "daddr",
+            "sport",
+            "dport",
+            "l4proto",
+            "last",
+        }
+        trace_rulesets = [
+            run_nat_matrix.t8_router_trace_ruleset("ra", {"relay": "198.52.3.10", "b": "198.52.5.10"}),
+            run_nat_matrix.t8_wan_trace_ruleset(
+                {"relay": "198.52.3.10", "a": "198.52.4.10", "b": "198.52.5.10"},
+                [("relay", "a"), ("relay", "b"), ("a", "b")],
+            ),
+        ]
+        all_rulesets = trace_rulesets + [
+            run_nat_matrix.t8_direct_gate_ruleset("198.52.4.10", "198.52.5.10", blocked=True, preserve_other_tables=True),
+            run_nat_matrix.t8_direct_gate_ruleset("198.52.4.10", "198.52.5.10", blocked=False, preserve_other_tables=True),
+            run_nat_matrix.t8_direct_gate_ruleset("198.52.4.10", "198.52.5.10", blocked=True, preserve_other_tables=False),
+        ]
+
+        for rs in all_rulesets:
+            depth = 0
+            for ch in rs:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    self.assertGreaterEqual(depth, 0, f"unbalanced closing brace in:\n{rs}")
+            self.assertEqual(depth, 0, f"unbalanced braces in:\n{rs}")
+
+            tables = re.findall(r"^\s*(?:delete\s+)?table\s+\S+\s+(\S+)", rs, flags=re.MULTILINE)
+            chains = re.findall(r"^\s*chain\s+(\S+)\s*\{", rs, flags=re.MULTILINE)
+            self.assertTrue(tables, f"expected at least one table in:\n{rs}")
+            self.assertTrue(chains, f"expected at least one chain in:\n{rs}")
+            for name in tables + chains:
+                self.assertNotIn(name, nft_keywords, f"bare nft keyword {name!r} used as identifier in:\n{rs}")
+                self.assertRegex(name, r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+        verdict_re = re.compile(r"\b(drop|accept|reject|return|jump|goto|stolen|queue)\b")
+        for rs in trace_rulesets:
+            for line in rs.splitlines():
+                stripped = line.strip()
+                if "counter" in stripped:
+                    self.assertIsNone(verdict_re.search(stripped), f"trace rule must not carry verdict: {stripped}")
+                    self.assertRegex(stripped, r'comment "[^"]+"$')
+
+    def test_stop_bg_tolerates_permission_and_process_lookup_errors(self) -> None:
+        class FakeProc:
+            def __init__(self, *, send_exc=None, term_exc=None, kill_exc=None, wait_excs=None) -> None:
+                self._send_exc = send_exc
+                self._term_exc = term_exc
+                self._kill_exc = kill_exc
+                self._wait_excs = list(wait_excs or [])
+
+            def poll(self):
+                return None
+
+            def send_signal(self, _sig) -> None:
+                if self._send_exc is not None:
+                    raise self._send_exc
+
+            def terminate(self) -> None:
+                if self._term_exc is not None:
+                    raise self._term_exc
+
+            def kill(self) -> None:
+                if self._kill_exc is not None:
+                    raise self._kill_exc
+
+            def wait(self, timeout=None) -> int:
+                if self._wait_excs:
+                    exc = self._wait_excs.pop(0)
+                    if exc is not None:
+                        raise exc
+                return 0
+
+        for exc_cls in (PermissionError, ProcessLookupError):
+            run_nat_matrix.NetnsLab.stop_bg(FakeProc(send_exc=exc_cls()))
+            run_nat_matrix.NetnsLab.stop_bg(
+                FakeProc(wait_excs=[subprocess.TimeoutExpired("cmd", 5.0)], term_exc=exc_cls())
+            )
+            run_nat_matrix.NetnsLab.stop_bg(
+                FakeProc(
+                    wait_excs=[subprocess.TimeoutExpired("cmd", 5.0), subprocess.TimeoutExpired("cmd", 2.0)],
+                    kill_exc=exc_cls(),
+                )
+            )
 
     def test_t8_options_default_matches_legacy_netem(self) -> None:
         opts = run_nat_matrix.T8Options()

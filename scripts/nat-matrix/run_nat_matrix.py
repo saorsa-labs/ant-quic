@@ -169,11 +169,11 @@ def t8_router_trace_ruleset(router: str, remotes: dict[str, str]) -> str:
     post = "\n".join(f"        {r}" for r in rules_post)
     return (
         "table ip t8trace {\n"
-        "    chain pre {\n"
+        "    chain t8pre {\n"
         "        type filter hook prerouting priority -300; policy accept;\n"
         f"{pre}\n"
         "    }\n"
-        "    chain post {\n"
+        "    chain t8post {\n"
         "        type filter hook postrouting priority 300; policy accept;\n"
         f"{post}\n"
         "    }\n"
@@ -193,7 +193,7 @@ def t8_wan_trace_ruleset(hosts: dict[str, str], pairs: list[tuple[str, str]]) ->
     body = "\n".join(f"        {r}" for r in rules)
     return (
         "table ip t8trace {\n"
-        "    chain fwd {\n"
+        "    chain t8fwd {\n"
         "        type filter hook forward priority -10; policy accept;\n"
         f"{body}\n"
         "    }\n"
@@ -428,12 +428,20 @@ class NetnsLab:
         try:
             proc.send_signal(signal.SIGINT)
             proc.wait(timeout=5.0)
+        except (PermissionError, ProcessLookupError):
+            return
         except subprocess.TimeoutExpired:
-            proc.terminate()
             try:
+                proc.terminate()
                 proc.wait(timeout=2.0)
+            except (PermissionError, ProcessLookupError):
+                return
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (PermissionError, ProcessLookupError, subprocess.TimeoutExpired):
+                    return
 
     def start_bg(
         self, name: str, ns_name: str, cmd: list[str], *, wait_line: str | None = None
@@ -2003,13 +2011,20 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
             # Stage 3: Blackhole direct A<->B mid-stream -> 0x50C7 standby relay failover!
             set_wan_direct_block(True)
             failover_t0 = time.monotonic()
+            stage3_overhead_s = 0.0
             if opts.stage3_loss_pct > 0:
+                overhead_t0 = time.monotonic()
                 for side in stage3_loss_sides(opts.stage3_loss_dir):
                     lab.add_netem(router_ns[side], "wan0", delay_ms=15, jitter_ms=3, loss_pct=opts.stage3_loss_pct)
+                stage3_overhead_s += time.monotonic() - overhead_t0
                 trace["stage3_loss"] = {"pct": opts.stage3_loss_pct, "dir": opts.stage3_loss_dir}
             if opts.trace:
+                overhead_t0 = time.monotonic()
                 snapshot_counters("stage3_after_block")
+                stage3_overhead_s += time.monotonic() - overhead_t0
+                trace["stage3_overhead_ms"] = int(stage3_overhead_s * 1000)
             failed_over_to_relay = False
+            failover_t1 = failover_t0
             try:
                 for _ in range(10):
                     seq += 1
@@ -2022,13 +2037,14 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
                         failed_over_to_relay = True
                         break
                     time.sleep(0.5)
+                failover_t1 = time.monotonic()
             finally:
                 if opts.trace:
                     try:
                         snapshot_counters("stage3_end_pass" if failed_over_to_relay else "stage3_end_fail")
                     except Exception as snap_exc:
                         trace["snapshot_error"] = str(snap_exc)
-            failover_ms = int((time.monotonic() - failover_t0) * 1000)
+            failover_ms = max(0, int((failover_t1 - failover_t0 - stage3_overhead_s) * 1000))
             if not failed_over_to_relay:
                 raise AssertionFailure(f"T8 Stage 3 did not fail over to standby relay: stats={pa.peer_stats(pb.peer_id)}")
 
