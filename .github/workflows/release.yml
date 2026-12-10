@@ -348,7 +348,7 @@ jobs:
           path: |
             ${{ matrix.archive }}
             ${{ matrix.archive }}.sha256
-          retention-days: 1
+          retention-days: 14
 
   # NOTE: Docker builds disabled — too slow for CI and not needed for deployment.
   # Binaries are installed directly. Re-enable for NAT simulation testing if needed.
@@ -362,7 +362,10 @@ jobs:
     name: Publish to crates.io
     needs: [validate, test, build, changelog]
     runs-on: ubuntu-latest
-    if: github.event.inputs.dry_run != 'true' && needs.validate.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && needs.changelog.result == 'success'
+    permissions:
+      contents: read
+    environment: release
+    if: github.event.inputs.dry_run != 'true' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && needs.validate.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && needs.changelog.result == 'success'
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -384,7 +387,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: github.event.inputs.dry_run != 'true' && needs.validate.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && needs.changelog.result == 'success'
+    environment: release
+    if: github.event.inputs.dry_run != 'true' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && needs.validate.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && needs.changelog.result == 'success'
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -465,7 +469,7 @@ jobs:
     name: Notify Release
     needs: [validate, release]
     runs-on: ubuntu-latest
-    if: github.event.inputs.dry_run != 'true' && always()
+    if: github.event.inputs.dry_run != 'true' && needs.release.result == 'success'
     steps:
       - name: Notify Discord
         if: env.DISCORD_WEBHOOK != ''
