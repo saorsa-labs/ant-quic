@@ -68,6 +68,101 @@ class TestNatMatrixHelpers(unittest.TestCase):
         self.assertEqual(list(run_nat_matrix.SCENARIOS.keys()), [f"t{i}" for i in range(1, 10)])
 
 
+class TestT8TraceHelpers(unittest.TestCase):
+    def test_parse_nft_counters_by_comment(self) -> None:
+        sample = """
+        table ip t8trace {
+            chain pre {
+                iifname "wan0" ip saddr 198.52.3.10 meta l4proto udp counter packets 12 bytes 3400 comment "ra_wan0_in_from_relay"
+                iifname "lan0" ip daddr 198.52.3.10 meta l4proto udp counter packets 0 bytes 0 comment "ra_lan0_in_to_relay"
+                ip saddr 1.2.3.4 counter packets 5 bytes 50
+            }
+        }
+        """
+        self.assertEqual(
+            run_nat_matrix.parse_nft_counters_by_comment(sample),
+            {
+                "ra_wan0_in_from_relay": {"packets": 12, "bytes": 3400},
+                "ra_lan0_in_to_relay": {"packets": 0, "bytes": 0},
+            },
+        )
+
+    def test_env_prefix(self) -> None:
+        self.assertEqual(run_nat_matrix.env_prefix(None), [])
+        self.assertEqual(run_nat_matrix.env_prefix({}), [])
+        self.assertEqual(
+            run_nat_matrix.env_prefix({"RUST_LOG": run_nat_matrix.T8_TRACE_RUST_LOG}),
+            ["env", "RUST_LOG=info,ant_quic::connection=trace,ant_quic::masque=debug"],
+        )
+
+    def test_stage3_loss_sides(self) -> None:
+        self.assertEqual(run_nat_matrix.stage3_loss_sides("both"), ("a", "b"))
+        self.assertEqual(run_nat_matrix.stage3_loss_sides("ab"), ("a",))
+        self.assertEqual(run_nat_matrix.stage3_loss_sides("ba"), ("b",))
+        with self.assertRaises(ValueError):
+            run_nat_matrix.stage3_loss_sides("x")
+
+    def test_direct_gate_ruleset_default_is_unchanged(self) -> None:
+        expected_block = (
+            "flush ruleset\n"
+            "table ip direct_gate {\n"
+            "    chain forward {\n"
+            "        type filter hook forward priority 0; policy accept;\n"
+            '        ip saddr 198.52.4.10 ip daddr 198.52.5.10 counter drop comment "direct_ab_block"\n'
+            '        ip saddr 198.52.5.10 ip daddr 198.52.4.10 counter drop comment "direct_ba_block"\n'
+            "    }\n"
+            "}\n"
+        )
+        got = run_nat_matrix.t8_direct_gate_ruleset(
+            "198.52.4.10", "198.52.5.10", blocked=True, preserve_other_tables=False
+        )
+        self.assertEqual(got, expected_block)
+        allow = run_nat_matrix.t8_direct_gate_ruleset(
+            "198.52.4.10", "198.52.5.10", blocked=False, preserve_other_tables=False
+        )
+        self.assertEqual(
+            allow,
+            expected_block.replace("counter drop", "counter accept").replace("_block", "_allow"),
+        )
+
+    def test_direct_gate_ruleset_preserving_trace_table(self) -> None:
+        got = run_nat_matrix.t8_direct_gate_ruleset(
+            "198.52.4.10", "198.52.5.10", blocked=True, preserve_other_tables=True
+        )
+        self.assertNotIn("flush ruleset", got)
+        self.assertTrue(got.startswith("table ip direct_gate {}\ndelete table ip direct_gate\ntable ip direct_gate {\n"))
+
+    def test_router_trace_ruleset_covers_both_ifaces_and_directions(self) -> None:
+        rs = run_nat_matrix.t8_router_trace_ruleset("rb", {"relay": "198.52.3.10", "a": "198.52.4.10"})
+        self.assertIn("type filter hook prerouting priority -300; policy accept;", rs)
+        self.assertIn("type filter hook postrouting priority 300; policy accept;", rs)
+        for label, ip in (("relay", "198.52.3.10"), ("a", "198.52.4.10")):
+            self.assertIn(f'iifname "wan0" ip saddr {ip} meta l4proto udp counter comment "rb_wan0_in_from_{label}"', rs)
+            self.assertIn(f'iifname "lan0" ip daddr {ip} meta l4proto udp counter comment "rb_lan0_in_to_{label}"', rs)
+            self.assertIn(f'oifname "wan0" ip daddr {ip} meta l4proto udp counter comment "rb_wan0_out_to_{label}"', rs)
+            self.assertIn(f'oifname "lan0" ip saddr {ip} meta l4proto udp counter comment "rb_lan0_out_from_{label}"', rs)
+        self.assertEqual(rs.count("{"), rs.count("}"))
+        self.assertNotIn("flush", rs)
+
+    def test_wan_trace_ruleset_counts_each_pair_both_ways(self) -> None:
+        hosts = {"relay": "198.52.3.10", "a": "198.52.4.10", "b": "198.52.5.10"}
+        rs = run_nat_matrix.t8_wan_trace_ruleset(hosts, [("relay", "a"), ("relay", "b")])
+        self.assertIn("type filter hook forward priority -10; policy accept;", rs)
+        for src, dst in (("relay", "a"), ("a", "relay"), ("relay", "b"), ("b", "relay")):
+            self.assertIn(
+                f'ip saddr {hosts[src]} ip daddr {hosts[dst]} meta l4proto udp counter comment "wan_{src}_to_{dst}"', rs
+            )
+        self.assertEqual(rs.count("counter"), 4)
+        self.assertNotIn("flush", rs)
+
+    def test_t8_options_default_matches_legacy_netem(self) -> None:
+        opts = run_nat_matrix.T8Options()
+        self.assertFalse(opts.trace)
+        self.assertEqual(opts.loss_pct, 0.5)
+        self.assertEqual(opts.stage3_loss_pct, 0.0)
+        self.assertEqual(opts.stage3_loss_dir, "both")
+
+
 class TestUdpProbe(unittest.TestCase):
     def _start_thread(self, target, stop: threading.Event) -> None:
         thread = threading.Thread(target=target, daemon=True)
