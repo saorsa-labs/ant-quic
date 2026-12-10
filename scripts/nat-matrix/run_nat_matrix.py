@@ -80,6 +80,127 @@ def parse_nft_counter(nft_output: str, comment_or_token: str) -> tuple[int, int]
     return total_pkts, total_bytes
 
 
+def parse_nft_counters_by_comment(nft_output: str) -> dict[str, dict[str, int]]:
+    """Map each commented counter rule to its {packets, bytes} (summed if a comment repeats)."""
+    pattern = re.compile(r'counter packets (\d+) bytes (\d+).*comment "([^"]+)"')
+    out: dict[str, dict[str, int]] = {}
+    for line in nft_output.splitlines():
+        match = pattern.search(line)
+        if match:
+            entry = out.setdefault(match.group(3), {"packets": 0, "bytes": 0})
+            entry["packets"] += int(match.group(1))
+            entry["bytes"] += int(match.group(2))
+    return out
+
+
+T8_TRACE_RUST_LOG = "info,ant_quic::connection=trace,ant_quic::masque=debug"
+T8_RELAY_IP = "198.52.3.10"
+T8_PCAP_SNAPLEN = 256
+T8_PCAP_MAX_PACKETS = 200000
+
+
+@dataclass
+class T8Options:
+    trace: bool = False
+    loss_pct: float = 0.5
+    stage3_loss_pct: float = 0.0
+    stage3_loss_dir: str = "both"
+
+
+T8_OPTIONS = T8Options()
+
+
+def env_prefix(env: dict[str, str] | None) -> list[str]:
+    """`env K=V ...` argv prefix; survives `sudo` env_reset and `ip netns exec`."""
+    if not env:
+        return []
+    return ["env"] + [f"{k}={v}" for k, v in env.items()]
+
+
+def stage3_loss_sides(direction: str) -> tuple[str, ...]:
+    """Router sides whose wan0 egress gets Stage 3 loss: 'ab' = A->B (ra), 'ba' = B->A (rb)."""
+    sides = {"both": ("a", "b"), "ab": ("a",), "ba": ("b",)}
+    if direction not in sides:
+        raise ValueError(f"unknown stage-3 loss direction: {direction!r}")
+    return sides[direction]
+
+
+def t8_direct_gate_ruleset(wan_a: str, wan_b: str, *, blocked: bool, preserve_other_tables: bool) -> str:
+    verdict, suffix = ("drop", "block") if blocked else ("accept", "allow")
+    head = (
+        "table ip direct_gate {}\ndelete table ip direct_gate\n" if preserve_other_tables else "flush ruleset\n"
+    )
+    return head + textwrap.dedent(
+        f"""\
+        table ip direct_gate {{
+            chain forward {{
+                type filter hook forward priority 0; policy accept;
+                ip saddr {wan_a} ip daddr {wan_b} counter {verdict} comment "direct_ab_{suffix}"
+                ip saddr {wan_b} ip daddr {wan_a} counter {verdict} comment "direct_ba_{suffix}"
+            }}
+        }}
+        """
+    )
+
+
+def t8_router_trace_ruleset(router: str, remotes: dict[str, str]) -> str:
+    """Counters on a NAT router's wan0/lan0 in both directions, per remote public IPv4.
+
+    prerouting (pre-NAT) sees wan0/lan0 ingress; postrouting (post-NAT) sees wan0/lan0
+    egress. wan0 egress is counted before the netem qdisc, so a netem drop shows as
+    `<r>_wan0_out_*` > the WAN core's matching counter.
+    """
+    rules_pre: list[str] = []
+    rules_post: list[str] = []
+    for label, ip in remotes.items():
+        rules_pre.append(
+            f'iifname "wan0" ip saddr {ip} meta l4proto udp counter comment "{router}_wan0_in_from_{label}"'
+        )
+        rules_pre.append(
+            f'iifname "lan0" ip daddr {ip} meta l4proto udp counter comment "{router}_lan0_in_to_{label}"'
+        )
+        rules_post.append(
+            f'oifname "wan0" ip daddr {ip} meta l4proto udp counter comment "{router}_wan0_out_to_{label}"'
+        )
+        rules_post.append(
+            f'oifname "lan0" ip saddr {ip} meta l4proto udp counter comment "{router}_lan0_out_from_{label}"'
+        )
+    pre = "\n".join(f"        {r}" for r in rules_pre)
+    post = "\n".join(f"        {r}" for r in rules_post)
+    return (
+        "table ip t8trace {\n"
+        "    chain pre {\n"
+        "        type filter hook prerouting priority -300; policy accept;\n"
+        f"{pre}\n"
+        "    }\n"
+        "    chain post {\n"
+        "        type filter hook postrouting priority 300; policy accept;\n"
+        f"{post}\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def t8_wan_trace_ruleset(hosts: dict[str, str], pairs: list[tuple[str, str]]) -> str:
+    """WAN-core forward counters (before the direct gate) for each pair, both directions."""
+    rules: list[str] = []
+    for x, y in pairs:
+        for src, dst in ((x, y), (y, x)):
+            rules.append(
+                f"ip saddr {hosts[src]} ip daddr {hosts[dst]} meta l4proto udp counter "
+                f'comment "wan_{src}_to_{dst}"'
+            )
+    body = "\n".join(f"        {r}" for r in rules)
+    return (
+        "table ip t8trace {\n"
+        "    chain fwd {\n"
+        "        type filter hook forward priority -10; policy accept;\n"
+        f"{body}\n"
+        "    }\n"
+        "}\n"
+    )
+
+
 class NodeHandle:
     """Controls a single `nat-matrix-node` process running inside a Linux netns."""
 
@@ -90,13 +211,14 @@ class NodeHandle:
         binary: Path,
         args: list[str],
         log_path: Path,
+        env: dict[str, str] | None = None,
     ) -> None:
         self.name = name
         self.ns = ns
         self.log_path = log_path
         self._log_fp = open(log_path, "w", encoding="utf-8")
         prefix = ["sudo", "-n"] if os.geteuid() != 0 else []
-        full_cmd = prefix + ["ip", "netns", "exec", ns, str(binary)] + args
+        full_cmd = prefix + ["ip", "netns", "exec", ns] + env_prefix(env) + [str(binary)] + args
         self.proc = subprocess.Popen(
             full_cmd,
             stdin=subprocess.PIPE,
@@ -271,11 +393,47 @@ class NetnsLab:
     def dump_nft(self, ns_name: str) -> str:
         return netns_exec(ns_name, ["nft", "list", "ruleset"]).stdout
 
-    def start_node(self, name: str, ns_name: str, args: list[str]) -> NodeHandle:
+    def start_node(
+        self, name: str, ns_name: str, args: list[str], *, env: dict[str, str] | None = None
+    ) -> NodeHandle:
         log_path = self.artifacts_dir / f"{self.scenario}_{name}.log"
-        handle = NodeHandle(name, ns_name, self.binary, args, log_path)
+        handle = NodeHandle(name, ns_name, self.binary, args, log_path, env=env)
         self.nodes.append(handle)
         return handle
+
+    def start_pcap(self, name: str, ns_name: str, iface: str) -> tuple[subprocess.Popen[str], Path]:
+        pcap_path = (self.artifacts_dir / f"{self.scenario}_{name}.pcap").resolve()
+        log_path = self.artifacts_dir / f"{self.scenario}_{name}.tcpdump.log"
+        fp = open(log_path, "w", encoding="utf-8")
+        prefix = ["sudo", "-n"] if os.geteuid() != 0 else []
+        cmd = [
+            "tcpdump", "-i", iface, "-n", "-U", "-Z", "root",
+            "-s", str(T8_PCAP_SNAPLEN), "-c", str(T8_PCAP_MAX_PACKETS), "-w", str(pcap_path), "udp",
+        ]  # fmt: skip
+        proc = subprocess.Popen(prefix + ["ip", "netns", "exec", ns_name] + cmd, stdout=fp, stderr=fp, text=True)
+        self.bg_procs.append((proc, fp))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if "listening on" in log_path.read_text(encoding="utf-8", errors="replace"):
+                return proc, pcap_path
+            if proc.poll() is not None:
+                raise InfraError(f"tcpdump {name} exited early ({proc.returncode}); see {log_path}")
+            time.sleep(0.05)
+        raise InfraError(f"tcpdump {name} did not start listening; see {log_path}")
+
+    @staticmethod
+    def stop_bg(proc: subprocess.Popen[Any]) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
     def start_bg(
         self, name: str, ns_name: str, cmd: list[str], *, wait_line: str | None = None
@@ -1658,16 +1816,19 @@ def run_t7_v4_only_to_v6_only(binary: Path, artifacts: Path) -> dict[str, Any]:
 
 def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -> dict[str, Any]:
     """T8: Live Relay -> Direct (0x50C6) + Direct Blackhole -> Standby Relay Failover (0x50C7), 0 drops."""
+    opts = T8_OPTIONS
+    trace: dict[str, Any] = {}
     with NetnsLab("t8", binary, artifacts) as lab:
         core = lab.build_wan_core(
             include_o1=True, include_o2=True, include_rel=True, o1_v6=False, o2_v6=False, rel_v6=False, mtu=1280
         )
         ra_ns, pa_ns, wan_a, ip_a = lab.add_nat_peer(
-            core["wan"], "a", "port_restricted", mtu=1280, netem_delay_ms=15, netem_jitter_ms=3, netem_loss_pct=0.5
+            core["wan"], "a", "port_restricted", mtu=1280, netem_delay_ms=15, netem_jitter_ms=3, netem_loss_pct=opts.loss_pct
         )
         rb_ns, pb_ns, wan_b, ip_b = lab.add_nat_peer(
-            core["wan"], "b", "port_restricted", mtu=1280, netem_delay_ms=15, netem_jitter_ms=3, netem_loss_pct=0.5
+            core["wan"], "b", "port_restricted", mtu=1280, netem_delay_ms=15, netem_jitter_ms=3, netem_loss_pct=opts.loss_pct
         )
+        router_ns = {"a": ra_ns, "b": rb_ns}
 
         assert_nat_conformance("port_restricted", pa_ns, ip_a, wan_a, core["o1"], core["o2"])
         assert_nat_conformance("port_restricted", pb_ns, ip_b, wan_b, core["o1"], core["o2"])
@@ -1708,9 +1869,40 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
             ),
         )
 
-        lab.start_node("relay", core["rel"], ["--bind", "0.0.0.0:5483", "--relay-service", "true"])
-        pa = lab.start_node("peer_a", pa_ns, ["--bind", "0.0.0.0:5483", "--relay-service", "false"])
-        pb = lab.start_node("peer_b", pb_ns, ["--bind", "0.0.0.0:5483", "--relay-service", "false"])
+        node_env: dict[str, str] | None = None
+        if opts.trace:
+            node_env = {"RUST_LOG": T8_TRACE_RUST_LOG}
+            lab.apply_nft(ra_ns, t8_router_trace_ruleset("ra", {"relay": T8_RELAY_IP, "b": wan_b}))
+            lab.apply_nft(rb_ns, t8_router_trace_ruleset("rb", {"relay": T8_RELAY_IP, "a": wan_a}))
+            lab.apply_nft(
+                core["wan"],
+                t8_wan_trace_ruleset(
+                    {"relay": T8_RELAY_IP, "a": wan_a, "b": wan_b}, [("relay", "a"), ("relay", "b"), ("a", "b")]
+                ),
+            )
+            trace["rust_log"] = T8_TRACE_RUST_LOG
+            trace["node_logs"] = [f"t8_{n}.log" for n in ("relay", "peer_a", "peer_b")]
+            trace["counter_snapshots"] = {}
+            trace["pcaps"] = []
+
+        def snapshot_counters(label: str) -> None:
+            sections: list[str] = []
+            counters: dict[str, dict[str, int]] = {}
+            for role, ns_name in (("ra", ra_ns), ("rb", rb_ns), ("wan", core["wan"])):
+                out = netns_exec(ns_name, ["nft", "list", "table", "ip", "t8trace"], check=False).stdout
+                sections.append(f"=== {role} ({ns_name}) t+{time.monotonic() - t8_t0:.3f}s ===\n{out}")
+                counters.update(parse_nft_counters_by_comment(out))
+            gate = netns_exec(core["wan"], ["nft", "list", "table", "ip", "direct_gate"], check=False).stdout
+            sections.append(f"=== wan direct_gate ===\n{gate}")
+            counters.update(parse_nft_counters_by_comment(gate))
+            fname = f"t8_nft_counters_{label}.txt"
+            (artifacts / fname).write_text("\n".join(sections), encoding="utf-8")
+            trace["counter_snapshots"][label] = {"file": fname, "packets": {k: v["packets"] for k, v in counters.items()}}
+
+        t8_t0 = time.monotonic()
+        lab.start_node("relay", core["rel"], ["--bind", "0.0.0.0:5483", "--relay-service", "true"], env=node_env)
+        pa = lab.start_node("peer_a", pa_ns, ["--bind", "0.0.0.0:5483", "--relay-service", "false"], env=node_env)
+        pb = lab.start_node("peer_b", pb_ns, ["--bind", "0.0.0.0:5483", "--relay-service", "false"], env=node_env)
 
         for peer in (pa, pb):
             r = peer.call({"cmd": "connect_addr", "addr": "198.52.3.10:5483", "timeout_ms": 5000})
@@ -1719,38 +1911,10 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
 
         # Stage 1: Block direct A<->B on WAN router so initial connection deterministically uses Relay R.
         def set_wan_direct_block(blocked: bool) -> None:
-            if blocked:
-                lab.apply_nft(
-                    core["wan"],
-                    textwrap.dedent(
-                        f"""\
-                        flush ruleset
-                        table ip direct_gate {{
-                            chain forward {{
-                                type filter hook forward priority 0; policy accept;
-                                ip saddr {wan_a} ip daddr {wan_b} counter drop comment "direct_ab_block"
-                                ip saddr {wan_b} ip daddr {wan_a} counter drop comment "direct_ba_block"
-                            }}
-                        }}
-                        """
-                    ),
-                )
-            else:
-                lab.apply_nft(
-                    core["wan"],
-                    textwrap.dedent(
-                        f"""\
-                        flush ruleset
-                        table ip direct_gate {{
-                            chain forward {{
-                                type filter hook forward priority 0; policy accept;
-                                ip saddr {wan_a} ip daddr {wan_b} counter accept comment "direct_ab_allow"
-                                ip saddr {wan_b} ip daddr {wan_a} counter accept comment "direct_ba_allow"
-                            }}
-                        }}
-                        """
-                    ),
-                )
+            lab.apply_nft(
+                core["wan"],
+                t8_direct_gate_ruleset(wan_a, wan_b, blocked=blocked, preserve_other_tables=opts.trace),
+            )
 
         set_wan_direct_block(True)
         conn = pa.call(
@@ -1781,83 +1945,118 @@ def run_t8_relay_to_direct_and_standby_failover(binary: Path, artifacts: Path) -
         if gen_initial is None:
             raise AssertionFailure(f"T8 Stage 1 missing generation: {p1}")
 
-        # Stage 2: Lift direct WAN block -> AQPM + 0x50C6 migrates live connection to Direct!
-        set_wan_direct_block(False)
-        migrated_direct = False
-        for _ in range(25):
-            seq += 1
-            p = pa.ping(pb.peer_id, seq, timeout_ms=5000)
-            if not p.get("ok"):
-                raise AssertionFailure(f"T8 Stage 2 ping {seq} dropped during migration: {p}")
-            if p.get("generation") != gen_initial:
-                raise AssertionFailure(f"T8 Stage 2 re-handshaked: gen {gen_initial} -> {p.get('generation')}")
-            if not p.get("is_relayed"):
-                migrated_direct = True
-                break
-            time.sleep(1.0)
-        if not migrated_direct:
+        pcaps: list[subprocess.Popen[str]] = []
+        if opts.trace:
+            for name, ns_name, iface in (
+                ("ra_wan0", ra_ns, "wan0"),
+                ("rb_wan0", rb_ns, "wan0"),
+                ("rel_v_rel", core["rel"], "v_rel"),
+            ):
+                proc, pcap_path = lab.start_pcap(name, ns_name, iface)
+                pcaps.append(proc)
+                trace["pcaps"].append(pcap_path.name)
+
+        try:
+            # Stage 2: Lift direct WAN block -> AQPM + 0x50C6 migrates live connection to Direct!
+            set_wan_direct_block(False)
+            migrated_direct = False
+            for _ in range(25):
+                seq += 1
+                p = pa.ping(pb.peer_id, seq, timeout_ms=5000)
+                if not p.get("ok"):
+                    raise AssertionFailure(f"T8 Stage 2 ping {seq} dropped during migration: {p}")
+                if p.get("generation") != gen_initial:
+                    raise AssertionFailure(f"T8 Stage 2 re-handshaked: gen {gen_initial} -> {p.get('generation')}")
+                if not p.get("is_relayed"):
+                    migrated_direct = True
+                    break
+                time.sleep(1.0)
+            if not migrated_direct:
+                wan_nft = lab.dump_nft(core["wan"])
+                direct_ab_pkts, _ = parse_nft_counter(wan_nft, "direct_ab_allow")
+                direct_ba_pkts, _ = parse_nft_counter(wan_nft, "direct_ba_allow")
+                if direct_ba_pkts < 1:
+                    raise AssertionFailure(
+                        "T8 Stage 2: responder B sent no direct openers toward A "
+                        "(relayed-from-start connection has no AQPM evidence for A): "
+                        f"ab={direct_ab_pkts}, ba={direct_ba_pkts}, info_a={pa.info()['migration_stats']}"
+                    )
+                raise AssertionFailure(
+                    f"T8 Stage 2 failed to migrate Relay -> Direct: info_a={pa.info()['migration_stats']}"
+                )
+
             wan_nft = lab.dump_nft(core["wan"])
             direct_ab_pkts, _ = parse_nft_counter(wan_nft, "direct_ab_allow")
             direct_ba_pkts, _ = parse_nft_counter(wan_nft, "direct_ba_allow")
-            if direct_ba_pkts < 1:
+            if direct_ab_pkts < 1 or direct_ba_pkts < 1:
                 raise AssertionFailure(
-                    "T8 Stage 2: responder B sent no direct openers toward A "
-                    "(relayed-from-start connection has no AQPM evidence for A): "
-                    f"ab={direct_ab_pkts}, ba={direct_ba_pkts}, info_a={pa.info()['migration_stats']}"
+                    f"T8 Stage 2 bidirectional direct WAN counters failed: ab={direct_ab_pkts}, ba={direct_ba_pkts}"
                 )
-            raise AssertionFailure(
-                f"T8 Stage 2 failed to migrate Relay -> Direct: info_a={pa.info()['migration_stats']}"
-            )
 
-        wan_nft = lab.dump_nft(core["wan"])
-        direct_ab_pkts, _ = parse_nft_counter(wan_nft, "direct_ab_allow")
-        direct_ba_pkts, _ = parse_nft_counter(wan_nft, "direct_ba_allow")
-        if direct_ab_pkts < 1 or direct_ba_pkts < 1:
-            raise AssertionFailure(
-                f"T8 Stage 2 bidirectional direct WAN counters failed: ab={direct_ab_pkts}, ba={direct_ba_pkts}"
-            )
+            # Send 2 clean direct pings before killing the direct path.
+            for _ in range(2):
+                seq += 1
+                p = pa.ping(pb.peer_id, seq, timeout_ms=5000)
+                if not p.get("ok") or p.get("is_relayed"):
+                    raise AssertionFailure(f"T8 direct steady-state ping failed: {p}")
 
-        # Send 2 clean direct pings before killing the direct path.
-        for _ in range(2):
-            seq += 1
-            p = pa.ping(pb.peer_id, seq, timeout_ms=5000)
-            if not p.get("ok") or p.get("is_relayed"):
-                raise AssertionFailure(f"T8 direct steady-state ping failed: {p}")
+            # Stage 3: Blackhole direct A<->B mid-stream -> 0x50C7 standby relay failover!
+            set_wan_direct_block(True)
+            failover_t0 = time.monotonic()
+            if opts.stage3_loss_pct > 0:
+                for side in stage3_loss_sides(opts.stage3_loss_dir):
+                    lab.add_netem(router_ns[side], "wan0", delay_ms=15, jitter_ms=3, loss_pct=opts.stage3_loss_pct)
+                trace["stage3_loss"] = {"pct": opts.stage3_loss_pct, "dir": opts.stage3_loss_dir}
+            if opts.trace:
+                snapshot_counters("stage3_after_block")
+            failed_over_to_relay = False
+            try:
+                for _ in range(10):
+                    seq += 1
+                    p = pa.ping(pb.peer_id, seq, timeout_ms=5000)
+                    if not p.get("ok"):
+                        raise AssertionFailure(f"T8 Stage 3 ping {seq} dropped during standby failover: {p}")
+                    if p.get("generation") != gen_initial:
+                        raise AssertionFailure(f"T8 Stage 3 re-handshaked on failover: gen {gen_initial} -> {p.get('generation')}")
+                    if p.get("is_relayed"):
+                        failed_over_to_relay = True
+                        break
+                    time.sleep(0.5)
+            finally:
+                if opts.trace:
+                    try:
+                        snapshot_counters("stage3_end_pass" if failed_over_to_relay else "stage3_end_fail")
+                    except Exception as snap_exc:
+                        trace["snapshot_error"] = str(snap_exc)
+            failover_ms = int((time.monotonic() - failover_t0) * 1000)
+            if not failed_over_to_relay:
+                raise AssertionFailure(f"T8 Stage 3 did not fail over to standby relay: stats={pa.peer_stats(pb.peer_id)}")
 
-        # Stage 3: Blackhole direct A<->B mid-stream -> 0x50C7 standby relay failover!
-        set_wan_direct_block(True)
-        failover_t0 = time.monotonic()
-        failed_over_to_relay = False
-        for _ in range(10):
-            seq += 1
-            p = pa.ping(pb.peer_id, seq, timeout_ms=5000)
-            if not p.get("ok"):
-                raise AssertionFailure(f"T8 Stage 3 ping {seq} dropped during standby failover: {p}")
-            if p.get("generation") != gen_initial:
-                raise AssertionFailure(f"T8 Stage 3 re-handshaked on failover: gen {gen_initial} -> {p.get('generation')}")
-            if p.get("is_relayed"):
-                failed_over_to_relay = True
-                break
-            time.sleep(0.5)
-        failover_ms = int((time.monotonic() - failover_t0) * 1000)
-        if not failed_over_to_relay:
-            raise AssertionFailure(f"T8 Stage 3 did not fail over to standby relay: stats={pa.peer_stats(pb.peer_id)}")
-
-        info_a = pa.info()
-        migs = info_a.get("path_migrations", [])
-        if not any(m.get("via_relay") is False and m.get("rolled_back") is False for m in migs):
-            raise AssertionFailure(f"T8 missing 0x50C6 direct PathMigrationInfo event: {migs}")
-        if not any(m.get("via_relay") is True for m in migs):
-            raise AssertionFailure(f"T8 missing 0x50C7 standby relay PathMigrationInfo event: {migs}")
-        return {
-            "generation_preserved": gen_initial,
-            "total_zero_drop_pings": seq,
-            "direct_ab_packets": direct_ab_pkts,
-            "direct_ba_packets": direct_ba_pkts,
-            "failover_ms": failover_ms,
-            "migration_stats": info_a.get("migration_stats"),
-            "path_migrations": migs,
-        }
+            info_a = pa.info()
+            migs = info_a.get("path_migrations", [])
+            if not any(m.get("via_relay") is False and m.get("rolled_back") is False for m in migs):
+                raise AssertionFailure(f"T8 missing 0x50C6 direct PathMigrationInfo event: {migs}")
+            if not any(m.get("via_relay") is True for m in migs):
+                raise AssertionFailure(f"T8 missing 0x50C7 standby relay PathMigrationInfo event: {migs}")
+            detail = {
+                "generation_preserved": gen_initial,
+                "total_zero_drop_pings": seq,
+                "direct_ab_packets": direct_ab_pkts,
+                "direct_ba_packets": direct_ba_pkts,
+                "failover_ms": failover_ms,
+                "migration_stats": info_a.get("migration_stats"),
+                "path_migrations": migs,
+            }
+            if opts.trace:
+                detail["trace"] = trace
+            return detail
+        except BaseException as exc:
+            if opts.trace:
+                exc.t8_trace = trace  # type: ignore[attr-defined]
+            raise
+        finally:
+            for proc in pcaps:
+                lab.stop_bg(proc)
 
 
 def run_t9_nat_rebind_and_rtm_newaddr(binary: Path, artifacts: Path) -> dict[str, Any]:
@@ -2053,7 +2252,39 @@ def main() -> int:
         default=None,
         help="Optional path to write machine-readable JSON report",
     )
+    parser.add_argument(
+        "--t8-trace",
+        action="store_true",
+        help=f"T8 only: run nodes with RUST_LOG={T8_TRACE_RUST_LOG}, add router/WAN nft counters and Stage 2-3 pcaps",
+    )
+    parser.add_argument(
+        "--t8-netem-loss-pct",
+        "--netem-loss-pct",
+        type=float,
+        default=0.5,
+        help="T8 only: netem loss %% on both routers' wan0 for the whole run (default 0.5)",
+    )
+    parser.add_argument(
+        "--t8-stage3-loss-pct",
+        type=float,
+        default=0.0,
+        help="T8 only: netem loss %% applied right after the Stage 3 blackhole (0 = unchanged)",
+    )
+    parser.add_argument(
+        "--t8-stage3-loss-dir",
+        choices=["both", "ab", "ba"],
+        default="both",
+        help="T8 only: Stage 3 loss on A->B egress (ra wan0), B->A egress (rb wan0) or both",
+    )
     args = parser.parse_args()
+    for name in ("t8_netem_loss_pct", "t8_stage3_loss_pct"):
+        if not 0.0 <= getattr(args, name) <= 100.0:
+            print(f"ERROR: --{name.replace('_', '-')} must be within 0..100", file=sys.stderr)
+            return 2
+    T8_OPTIONS.trace = args.t8_trace
+    T8_OPTIONS.loss_pct = args.t8_netem_loss_pct
+    T8_OPTIONS.stage3_loss_pct = args.t8_stage3_loss_pct
+    T8_OPTIONS.stage3_loss_dir = args.t8_stage3_loss_dir
 
     if sys.platform != "linux":
         print("ERROR: NAT-matrix harness requires Linux network namespaces (ip netns)", file=sys.stderr)
@@ -2073,6 +2304,8 @@ def main() -> int:
 
     kernel = run_cmd(["uname", "-r"]).stdout.strip()
     print(f"=== ant-quic Phase 4 NAT Matrix (kernel={kernel}, scenarios={selected}) ===", flush=True)
+    if T8_OPTIONS != T8Options():
+        print(f"T8 options: {T8_OPTIONS}", flush=True)
 
     results: list[dict[str, Any]] = []
     any_failed = False
@@ -2090,12 +2323,19 @@ def main() -> int:
             elapsed = round(time.monotonic() - t0, 2)
             any_failed = True
             print(f"[{key.upper()}] INFRA_ERROR ({elapsed}s): {exc}", file=sys.stderr, flush=True)
-            results.append({"scenario": key, "title": title, "status": "INFRA_ERROR", "elapsed_s": elapsed, "error": str(exc)})
+            entry = {"scenario": key, "title": title, "status": "INFRA_ERROR", "elapsed_s": elapsed, "error": str(exc)}
+            if hasattr(exc, "t8_trace"):
+                entry["detail"] = {"trace": exc.t8_trace}
+            results.append(entry)
         except Exception as exc:
             elapsed = round(time.monotonic() - t0, 2)
             any_failed = True
             print(f"[{key.upper()}] FAIL ({elapsed}s): {exc}", file=sys.stderr, flush=True)
-            results.append({"scenario": key, "title": title, "status": "FAIL", "elapsed_s": elapsed, "error": str(exc)})
+            entry = {"scenario": key, "title": title, "status": "FAIL", "elapsed_s": elapsed, "error": str(exc)}
+            if hasattr(exc, "t8_trace"):
+                entry["detail"] = {"trace": exc.t8_trace}
+                print(f"[{key.upper()}] trace: {json.dumps(exc.t8_trace)}", file=sys.stderr, flush=True)
+            results.append(entry)
 
     report = {
         "kernel": kernel,

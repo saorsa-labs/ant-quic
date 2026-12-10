@@ -13,6 +13,28 @@ on:
         description: 'Comma-separated scenarios (t1..t9) or all'
         required: false
         default: 'all'
+      t8_trace:
+        description: 'T8 (custom scenarios only): trace logs, router nft counters and Stage 2-3 pcaps'
+        type: boolean
+        required: false
+        default: false
+      t8_loss_pct:
+        description: 'T8 (custom scenarios only): netem loss % on both routers for the whole run'
+        required: false
+        default: '0.5'
+      t8_stage3_loss_pct:
+        description: 'T8 (custom scenarios only): netem loss % applied right after the Stage 3 blackhole (0 = off)'
+        required: false
+        default: '0'
+      t8_stage3_loss_dir:
+        description: 'T8 (custom scenarios only): Stage 3 loss direction'
+        type: choice
+        required: false
+        default: 'both'
+        options:
+          - both
+          - ab
+          - ba
 
 permissions:
   contents: read
@@ -158,7 +180,7 @@ jobs:
           chmod +x target/release/nat-matrix-node
           KREL="$(uname -r)"
           echo "kernel=${KREL}"
-          bash .github/scripts/apt-install.sh -qq iproute2 nftables tayga conntrack ethtool
+          bash .github/scripts/apt-install.sh -qq iproute2 nftables tayga conntrack ethtool tcpdump
           if ! sudo modprobe sch_netem 2>/dev/null; then
             bash .github/scripts/apt-install.sh -qq "linux-modules-extra-${KREL}"
             sudo modprobe sch_netem
@@ -168,12 +190,26 @@ jobs:
         env:
           SHARD_SCENARIOS: ${{ matrix.shard.scenarios }}
           SHARD_NAME: ${{ matrix.shard.name }}
+          T8_TRACE: ${{ github.event.inputs.t8_trace }}
+          T8_LOSS_PCT: ${{ github.event.inputs.t8_loss_pct }}
+          T8_STAGE3_LOSS_PCT: ${{ github.event.inputs.t8_stage3_loss_pct }}
+          T8_STAGE3_LOSS_DIR: ${{ github.event.inputs.t8_stage3_loss_dir }}
         run: |
+          t8_args=()
+          if [ "${SHARD_NAME}" = "custom" ]; then
+            if [ "${T8_TRACE}" = "true" ]; then
+              t8_args+=(--t8-trace)
+            fi
+            t8_args+=(--t8-netem-loss-pct "${T8_LOSS_PCT:-0.5}")
+            t8_args+=(--t8-stage3-loss-pct "${T8_STAGE3_LOSS_PCT:-0}")
+            t8_args+=(--t8-stage3-loss-dir "${T8_STAGE3_LOSS_DIR:-both}")
+          fi
           sudo python3 -B scripts/nat-matrix/run_nat_matrix.py \
             --binary target/release/nat-matrix-node \
             --scenarios "${SHARD_SCENARIOS}" \
             --artifacts-dir "nat-matrix-artifacts-${SHARD_NAME}" \
-            --json-report "nat-matrix-artifacts-${SHARD_NAME}/report.json"
+            --json-report "nat-matrix-artifacts-${SHARD_NAME}/report.json" \
+            "${t8_args[@]}"
       - name: Upload NAT matrix artifacts
         if: always()
         uses: actions/upload-artifact@v4
