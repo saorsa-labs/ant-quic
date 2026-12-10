@@ -7,15 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-09
+
+### Upgrade notes
+
+Under 0.x Semantic Versioning, `0.38.0` is a minor version bump because it contains breaking API and behavioural changes from PQC fail-closed hardening (#411): `configured_provider_with_pqc` now returns `Result<Arc<CryptoProvider>, PqcError>`, the unused `crypto::pqc::rustls_provider` stub module is removed, and the X.509 builders and `CertificateManager` now offer only ML-KEM-768/ML-KEM-1024 key exchange. Nothing changes on the wire for raw-public-key P2P peers, so `0.38.0` remains wire-compatible with `0.37.x`.
+
 ### Fixed
 
 - **PQC provider construction fails closed.** If the PQC crypto provider cannot be built, `configured_provider_with_pqc` now returns an error instead of logging a warning and falling back to the classical aws-lc-rs default provider. `create_crypto_provider` and `PqcConfig::validate` reject any config without both ML-KEM and ML-DSA; previously `ml_kem_enabled = false` kept classical key exchange groups. Raw-public-key client/server config builders propagate the error as `rustls::Error`.
 - **ML-DSA-65 OID.** The rustls signature verifier's algorithm identifier used `2.16.840.1.101.3.4.3.17` (ML-DSA-44). It now uses `2.16.840.1.101.3.4.3.18`, from one constant shared with the raw-public-key SPKI encoder, which already used `.18`. The handshake does not read this identifier, so nothing changes on the wire and 0.37.x peers remain compatible. The OID and example SPKI in `docs/rfcs/ant-quic-pqc-authentication.md` are corrected to match.
+- **Stale accepted-coordination dials no longer supersede newer live connections (#423, #425).** Accepted-coordination dials (initiator and target paths) now record the baseline winner when started, abandon in-flight handshakes and stop dialling remaining candidates as soon as a different open connection becomes the peer's winner (such as a MASQUE relay fallback), and at registration (`SupersedeUnlessNewer`) only supersede that baseline winner, closing late completions as duplicates instead of displacing live connections and blocking `0x50C6` in-connection migration. The NAT traversal session phase now transitions to `Connected` only after the connection registers as `Live`, leaving `active_sessions` unchanged on rejected or refused registrations.
+- **`StrategyConfig::max_holepunch_rounds = 0` skips hole-punching (#422).** `ConnectionStrategy` previously entered round 1 of `HolePunching` whenever a coordinator was configured; `0` now transitions straight to relay (or `Failed` when relay is disabled).
+- **Standby relay failover during post-migration drain grace (#419).** When a promoted direct path stalls after `0x50C6` relay-to-direct migration while the previous virtual relay path is still in its post-migration drain grace (`3 × PTO`), reaching `standby_failover_pto_threshold` consecutive Data-space PTOs now ends the grace early, retains the relay path as standby (verifying the old CID is still leased or leasing a spare), and fails over in place immediately without waiting for the drain timer. On the server side under symmetric probing, receiving the newest non-probing packet on the previous relay path during the server's drain grace promotes it back immediately, and stale `LossDetection` timers left armed across path swaps with no ack-eliciting packets in flight are re-evaluated. No wire change.
+- **NAT-matrix harness plain-UDP conformance probe retries (#424).** Moved the NAT-matrix test harness plain-UDP echo probe into `scripts/nat-matrix/udp_probe.py` with per-target tokens, up to 5 × 0.5 s retransmits over a single bound socket, and `SIGTERM` responder shutdown so transient `netem` packet loss does not cause false `INFRA_ERROR` failures.
+- **RFC licence footer (#409).** Updated the footer in `docs/rfcs/ant-quic-pqc-authentication.md` from `GPL-3.0` to `MIT OR Apache-2.0` to match `Cargo.toml`.
 
 ### Changed
 
 - **Breaking:** `ant_quic::crypto::rustls::configured_provider_with_pqc` now returns `Result<Arc<CryptoProvider>, PqcError>`.
 - **Breaking (behaviour):** the X.509 builders (`ClientConfig::try_with_platform_verifier`, `ClientConfig::with_root_certificates`, `ServerConfig::with_single_cert`) and `CertificateManager` now offer only ML-KEM-768/ML-KEM-1024 key exchange. They no longer interoperate with X25519-only or hybrid-only (for example `X25519MLKEM768`) peers, including most public QUIC servers. The compliance validator and the interop/endpoint-testing binaries are affected when they use these builders. Certificate signature verification is unchanged.
+- **CI / tests:** lockfile bump `serde_json` `1.0.151 -> 1.0.157` clearing `RUSTSEC-2026-0649/0650/0659` (#410), workflow gate/matrix/retry/cancellation fixes (#412, #413, #414, #415, #420, #421), and deterministic relay-only, dual-stack UDP, and socket-binding regression tests (#416, #417, #418).
 
 ### Removed
 
