@@ -207,13 +207,26 @@ impl UdpTransport {
         Ok((transport, std::sync::Arc::new(dual)))
     }
 
+    fn create_socket_for_quinn(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        #[cfg(target_os = "macos")]
+        if addr.is_ipv6() && addr.ip().is_unspecified() && addr.port() == 0 {
+            return bind_on_ipv4_free_port(
+                addr,
+                probe_ipv4_port,
+                Self::bind_socket_for_quinn,
+                DUAL_STACK_PORT_PROBE_ATTEMPTS,
+            );
+        }
+        Self::bind_socket_for_quinn(addr)
+    }
+
     /// Create a std UDP socket with proper dual-stack configuration.
     ///
     /// Uses `socket2` (when available via the `network-discovery` feature) to set
     /// `IPV6_V6ONLY=0` on IPv6 sockets, enabling true dual-stack operation.
     /// Falls back to standard `std::net::UdpSocket::bind` otherwise.
     #[cfg(feature = "network-discovery")]
-    fn create_socket_for_quinn(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    fn bind_socket_for_quinn(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         use socket2::{Domain, Protocol, Socket, Type};
 
         let domain = if addr.is_ipv6() {
@@ -250,7 +263,7 @@ impl UdpTransport {
 
     /// Fallback socket creation without `socket2` (no dual-stack configuration).
     #[cfg(not(feature = "network-discovery"))]
-    fn create_socket_for_quinn(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    fn bind_socket_for_quinn(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         let socket = std::net::UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         Ok(socket)
@@ -452,6 +465,41 @@ impl TransportProvider for UdpTransport {
     fn socket(&self) -> Option<&Arc<UdpSocket>> {
         Some(&self.socket)
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const DUAL_STACK_PORT_PROBE_ATTEMPTS: usize = 16;
+
+#[cfg(target_os = "macos")]
+fn probe_ipv4_port() -> io::Result<u16> {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?
+        .local_addr()
+        .map(|local| local.port())
+}
+
+/// Bind the wildcard `addr` on a port the IPv4 allocator reports free (ADR-008).
+///
+/// macOS assigns a dual-stack `[::]:0` bind a port from the IPv6 table only, so it
+/// can share a port with an IPv4 socket that then receives the IPv4 datagrams.
+/// Retries on `AddrInUse`; otherwise, or after `attempts`, binds `addr` unchanged.
+#[cfg(any(target_os = "macos", test))]
+fn bind_on_ipv4_free_port<T>(
+    addr: SocketAddr,
+    mut probe: impl FnMut() -> io::Result<u16>,
+    mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
+    attempts: usize,
+) -> io::Result<T> {
+    for _ in 0..attempts {
+        let Ok(port) = probe() else { break };
+        let mut candidate = addr;
+        candidate.set_port(port);
+        match bind(candidate) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(_) => break,
+            bound => return bound,
+        }
+    }
+    bind(addr)
 }
 
 #[cfg(test)]
@@ -735,5 +783,144 @@ mod tests {
         let socket2_sock = Socket::from(std_socket);
         let only_v6 = socket2_sock.only_v6().unwrap();
         assert!(!only_v6, "IPV6_V6ONLY should be false (dual-stack enabled)");
+    }
+
+    fn in_use() -> io::Error {
+        io::Error::from(io::ErrorKind::AddrInUse)
+    }
+
+    #[test]
+    fn test_ipv4_free_port_bind_retries_on_addr_in_use() {
+        let wildcard: SocketAddr = "[::]:0".parse().unwrap();
+        let mut ports = [40001u16, 40002, 40003].into_iter();
+        let mut tried = Vec::new();
+        let bound = bind_on_ipv4_free_port(
+            wildcard,
+            || Ok(ports.next().unwrap()),
+            |candidate| {
+                tried.push(candidate);
+                if candidate.port() == 40003 {
+                    Ok(candidate)
+                } else {
+                    Err(in_use())
+                }
+            },
+            DUAL_STACK_PORT_PROBE_ATTEMPTS,
+        )
+        .unwrap();
+        assert_eq!(bound, "[::]:40003".parse::<SocketAddr>().unwrap());
+        let tried_ports: Vec<u16> = tried.iter().map(SocketAddr::port).collect();
+        assert_eq!(tried_ports, [40001, 40002, 40003]);
+    }
+
+    #[test]
+    fn test_ipv4_free_port_bind_falls_back_to_original_addr() {
+        let wildcard: SocketAddr = "[::]:0".parse().unwrap();
+
+        let mut tried = Vec::new();
+        let bound = bind_on_ipv4_free_port(
+            wildcard,
+            || Ok(40001),
+            |candidate| {
+                tried.push(candidate);
+                if candidate.port() == 0 {
+                    Ok(candidate)
+                } else {
+                    Err(in_use())
+                }
+            },
+            DUAL_STACK_PORT_PROBE_ATTEMPTS,
+        )
+        .unwrap();
+        assert_eq!(bound, wildcard);
+        assert_eq!(tried.len(), DUAL_STACK_PORT_PROBE_ATTEMPTS + 1);
+
+        let mut tried = Vec::new();
+        let bound = bind_on_ipv4_free_port(
+            wildcard,
+            || Err(io::Error::other("no IPv4")),
+            |candidate| {
+                tried.push(candidate);
+                Ok(candidate)
+            },
+            DUAL_STACK_PORT_PROBE_ATTEMPTS,
+        )
+        .unwrap();
+        assert_eq!(bound, wildcard);
+        assert_eq!(tried, [wildcard]);
+
+        let mut tried = Vec::new();
+        let bound = bind_on_ipv4_free_port(
+            wildcard,
+            || Ok(40001),
+            |candidate| {
+                tried.push(candidate);
+                if candidate.port() == 0 {
+                    Ok(candidate)
+                } else {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                }
+            },
+            DUAL_STACK_PORT_PROBE_ATTEMPTS,
+        )
+        .unwrap();
+        assert_eq!(bound, wildcard);
+        assert_eq!(tried.len(), 2);
+
+        let err = bind_on_ipv4_free_port(
+            wildcard,
+            || Ok(40001),
+            |_| Err::<SocketAddr, _>(in_use()),
+            DUAL_STACK_PORT_PROBE_ATTEMPTS,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_dual_stack_wildcard_bind_avoids_ipv4_held_ports() {
+        const HELD_PER_ADDR: usize = 2000;
+        const BINDS: usize = 64;
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        let wanted = (2 * HELD_PER_ADDR + BINDS + 256) as libc::rlim_t;
+        if limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted.min(limit.rlim_max);
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        }
+
+        let mut held = Vec::with_capacity(2 * HELD_PER_ADDR);
+        for ip in [
+            std::net::Ipv4Addr::LOCALHOST,
+            std::net::Ipv4Addr::UNSPECIFIED,
+        ] {
+            for _ in 0..HELD_PER_ADDR {
+                held.push(std::net::UdpSocket::bind((ip, 0)).expect("hold IPv4 port"));
+            }
+        }
+        let held_ports: std::collections::HashSet<u16> = held
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+
+        let wildcard: SocketAddr = "[::]:0".parse().unwrap();
+        let bound: Vec<std::net::UdpSocket> = (0..BINDS)
+            .map(|_| UdpTransport::create_socket_for_quinn(wildcard).unwrap())
+            .collect();
+        for socket in &bound {
+            let port = socket.local_addr().unwrap().port();
+            assert!(
+                !held_ports.contains(&port),
+                "dual-stack [::]:0 bind got port {port} already held by an IPv4 socket"
+            );
+        }
     }
 }

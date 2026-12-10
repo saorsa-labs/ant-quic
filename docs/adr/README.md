@@ -28,6 +28,12 @@ ADRs document significant architectural decisions made in the project. Each reco
 | [ADR-024](ADR-024-phase2-self-promoting-relay-dial-back-pcp-nat64.md) | Phase 2 Dual-Stack NAT Traversal — Runtime Relay Serving, Peer Dial-Back, Unified Port Mapping and Default NAT64 | Proposed | 2026-12-02 |
 | [ADR-025](ADR-025-phase3-coordinated-relay-punch-symmetric-spray-network-monitor.md) | Phase 3 Traversal — Coordinated Relay Punch, Easy-to-Hard Port Spray, Network-Change Monitor and Firewall-Safe Keep-Alive | Proposed | 2026-12-03 |
 
+## Implementation Notes on Accepted ADRs
+
+Accepted ADRs are immutable, so dated implementation notes that leave a decision unchanged are kept here.
+
+- **ADR-008, 9 Dec 2026: macOS ephemeral-port clash on the dual-stack socket.** On macOS, an `IPV6_V6ONLY=0` bind to `[::]:0` takes its port from the IPv6 table only, so it can be given a port that an IPv4 socket (`0.0.0.0` or `127.0.0.1`) already holds; IPv4 datagrams for that port then go to the IPv4 socket. On macOS only, and only for a wildcard IPv6 address with port 0, `UdpTransport` (`src/transport/udp.rs`) now gets a port from the IPv4 allocator (it binds `0.0.0.0:0`, reads the port, then closes that socket) and binds `[::]:<port>` dual-stack. On `AddrInUse` it retries with a new port, up to 16 times. If all attempts fail, it falls back to the plain `[::]:0` bind. The single-socket design is unchanged, and other platforms and bind addresses behave as before.
+
 ## ADR Template
 
 New ADRs should follow this structure:
