@@ -18933,7 +18933,7 @@ mod tests {
         let broadcast_addr: SocketAddr = "255.255.255.255:5483".parse().expect("broadcast addr");
         let multicast_addr: SocketAddr = "224.0.0.1:5483".parse().expect("multicast addr");
 
-        a.inner.set_test_observed_external_addrs(vec![
+        a.inner.set_test_local_bound_addrs(vec![
             synth_addr,
             unspecified_addr,
             zero_port_addr,
@@ -19038,6 +19038,170 @@ mod tests {
         a.shutdown().await;
         b.shutdown().await;
         relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_excludes_single_peer_observed_addresses_and_orders_router_mapped_first() {
+        let loopback = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let mk_endpoint = || async {
+            let cache_dir = tempfile::tempdir().expect("cache dir");
+            let ep = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(loopback)
+                    .port_mapping_enabled(false)
+                    .bootstrap_cache(
+                        BootstrapCacheConfig::builder()
+                            .cache_dir(cache_dir.path().to_path_buf())
+                            .persist(false)
+                            .build(),
+                    )
+                    .build()
+                    .expect("config should build"),
+            )
+            .await
+            .expect("endpoint should bind");
+            (ep, cache_dir)
+        };
+
+        let (b, _b_dir) = mk_endpoint().await;
+        let b_addr = b.local_addr().expect("b addr");
+        let b_id = b.peer_id();
+        let (a, _a_dir) = mk_endpoint().await;
+
+        let b_pump = {
+            let b = b.clone();
+            tokio::spawn(async move { while b.accept().await.is_some() {} })
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b_addr))
+            .await
+            .expect("direct connect bounded")
+            .expect("direct connect succeeds");
+
+        let quic_conn = a
+            .get_quic_connection(&b_id)
+            .expect("lookup")
+            .expect("connection live");
+        assert!(quic_conn.local_slot().is_physical());
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let observed = quic_conn.all_observed_addresses();
+                if !observed.is_empty() {
+                    break observed;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("peer B should report A's address via OBSERVED_ADDRESS");
+
+        let mapped_v4: SocketAddr = "198.52.6.10:5483".parse().expect("mapped v4");
+        let mapped_v6: SocketAddr = "[2001:db8:6::10]:5483".parse().expect("mapped v6");
+        let discovery_addr: SocketAddr = "198.52.7.20:5483".parse().expect("discovery addr");
+        a.inner
+            .reconcile_relay_server_public_addresses_with_pinhole(Some(mapped_v4), Some(mapped_v6));
+        a.inner.set_test_local_bound_addrs(vec![discovery_addr]);
+
+        let collected = a.inner.collect_known_local_addresses_for_test();
+        assert_eq!(collected.first(), Some(&mapped_v4), "{collected:?}");
+        assert_eq!(collected.get(1), Some(&mapped_v6), "{collected:?}");
+        assert!(collected.contains(&discovery_addr), "{collected:?}");
+        for addr in observed {
+            let addr = crate::shared::normalize_socket_addr(addr);
+            assert!(
+                !collected.contains(&addr),
+                "single-peer OBSERVED_ADDRESS {addr} must not be replayed: {collected:?}"
+            );
+        }
+
+        b_pump.abort();
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_includes_observed_address_confirmed_by_two_peers() {
+        let loopback = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let mk_endpoint = || async {
+            let cache_dir = tempfile::tempdir().expect("cache dir");
+            let ep = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(loopback)
+                    .port_mapping_enabled(false)
+                    .bootstrap_cache(
+                        BootstrapCacheConfig::builder()
+                            .cache_dir(cache_dir.path().to_path_buf())
+                            .persist(false)
+                            .build(),
+                    )
+                    .build()
+                    .expect("config should build"),
+            )
+            .await
+            .expect("endpoint should bind");
+            (ep, cache_dir)
+        };
+
+        let (a, _a_dir) = mk_endpoint().await;
+        let (b, _b_dir) = mk_endpoint().await;
+        let (c, _c_dir) = mk_endpoint().await;
+        let pumps: Vec<_> = [b.clone(), c.clone()]
+            .into_iter()
+            .map(|peer| tokio::spawn(async move { while peer.accept().await.is_some() {} }))
+            .collect();
+
+        let mut observed_by_peer = Vec::new();
+        for peer in [&b, &c] {
+            let peer_addr = peer.local_addr().expect("peer addr");
+            tokio::time::timeout(Duration::from_secs(10), a.connect_addr(peer_addr))
+                .await
+                .expect("direct connect bounded")
+                .expect("direct connect succeeds");
+            let quic_conn = a
+                .get_quic_connection(&peer.peer_id())
+                .expect("lookup")
+                .expect("connection live");
+            let observed = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let observed = quic_conn.all_observed_addresses();
+                    if !observed.is_empty() {
+                        break observed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("peer should report A's address via OBSERVED_ADDRESS");
+            observed_by_peer.push(
+                observed
+                    .into_iter()
+                    .map(crate::shared::normalize_socket_addr)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let confirmed = observed_by_peer[0]
+            .iter()
+            .copied()
+            .find(|addr| observed_by_peer[1].contains(addr))
+            .expect("B and C should report the same address for A");
+
+        let mapped_v4: SocketAddr = "198.52.6.10:5483".parse().expect("mapped v4");
+        let local_addr: SocketAddr = "198.52.7.20:5483".parse().expect("local addr");
+        a.inner
+            .reconcile_relay_server_public_addresses_with_pinhole(Some(mapped_v4), None);
+        a.inner.set_test_local_bound_addrs(vec![local_addr]);
+
+        let collected = a.inner.collect_known_local_addresses_for_test();
+        assert_eq!(collected.first(), Some(&mapped_v4), "{collected:?}");
+        assert_eq!(collected.get(1), Some(&confirmed), "{collected:?}");
+        assert_eq!(collected.get(2), Some(&local_addr), "{collected:?}");
+
+        for pump in pumps {
+            pump.abort();
+        }
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
     }
 
     #[test]
