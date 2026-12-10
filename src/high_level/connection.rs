@@ -1020,7 +1020,11 @@ impl Connection {
     ) -> Result<u64, crate::ConnectionError> {
         let conn = &mut *self.0.state.lock("send_nat_address_advertisement");
         conn.check_open()?;
-        conn.inner.send_nat_address_advertisement(address, priority)
+        let seq = conn
+            .inner
+            .send_nat_address_advertisement(address, priority)?;
+        conn.wake();
+        Ok(seq)
     }
 
     /// #262: seed local NAT traversal candidates on the underlying
@@ -1029,6 +1033,18 @@ impl Connection {
     pub fn seed_local_traversal_candidates(&self, addresses: &[SocketAddr]) -> usize {
         let conn = &mut *self.0.state.lock("seed_local_traversal_candidates");
         conn.inner.seed_local_traversal_candidates(addresses)
+    }
+
+    pub(crate) fn replay_local_address_advertisements(&self, addresses: &[SocketAddr]) -> usize {
+        let conn = &mut *self.0.state.lock("replay_local_address_advertisements");
+        if conn.check_open().is_err() {
+            return 0;
+        }
+        let queued = conn.inner.replay_local_address_advertisements(addresses);
+        if queued > 0 {
+            conn.wake();
+        }
+        queued
     }
 
     /// Queue a REMOVE_ADDRESS NAT traversal frame via the underlying connection

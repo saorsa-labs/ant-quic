@@ -73,6 +73,7 @@ pub(super) struct NatTraversalState {
     pub(super) bootstrap_coordinator: Option<BootstrapCoordinator>,
     /// Port predictor for symmetric NAT traversal
     pub(super) port_predictor: PortPredictor,
+    pub(super) initial_addresses_replayed: bool,
 }
 // v0.13.0: NatTraversalRole enum removed - all nodes are symmetric P2P nodes
 // Every node can initiate, accept, and coordinate NAT traversal without role distinction.
@@ -1851,6 +1852,7 @@ impl NatTraversalState {
             resource_manager: ResourceCleanupCoordinator::new(),
             bootstrap_coordinator,
             port_predictor: PortPredictor::new(PortPredictorConfig::default()),
+            initial_addresses_replayed: false,
         }
     }
 

@@ -232,3 +232,29 @@ scheduler.
 
 AI tools helped draft this ADR. It must not be marked Accepted without human
 review.
+
+## Addendum 2026-12-09: replay known local addresses as ADD_ADDRESS when a connection goes live (#422 option 2)
+
+- **Gap.** With `#422` honouring `max_holepunch_rounds = 0`, a connection that
+  starts relayed skips hole-punch coordination, so side A never advertises its
+  direct (reflexive / port-mapped / local) addresses to B. B's `AQPM` responder
+  holds no authenticated target evidence for A's direct IP, sends no openers,
+  and A's direct probes drop at B's NAT.
+- **Change.** When a connection goes live with NAT traversal negotiated, each
+  side replays its already-known local addresses (router-mapped, observed on
+  physical connections, and local discovery candidates, excluding its own relay
+  IP) over that connection using the existing `ADD_ADDRESS` frame. There is no
+  wire change, no new frame type, and no new transport parameter. Replay runs at
+  most once per connection (idempotent), skips synthetic virtual, unspecified,
+  port-0, broadcast, and multicast addresses, deduplicates, and caps at
+  `SEED_LOCAL_CANDIDATES_CAP` (8). Peer-address update ingestion also resolves
+  the authenticated peer from the live connection's wire remote address so
+  `ADD_ADDRESS` frames arriving on virtual relayed paths populate peer evidence.
+- **Target evidence rule unchanged.** No ADR-025 evidence rule is relaxed:
+  replayed addresses arrive as `ADD_ADDRESS` frames over an already
+  authenticated QUIC connection, which ADR-025 already counts as target
+  evidence.
+- **Residual.** A peer predating this change does not replay its known local
+  addresses on connect, so when that peer dials relayed-from-start with zero
+  hole-punch rounds, the responder still lacks evidence for it unless learned
+  through another path.

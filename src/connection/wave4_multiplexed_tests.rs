@@ -2093,3 +2093,175 @@ fn invalid_slot_path_response_wrong_slot_stale_token_and_expiry_never_promote() 
         "expired PendingSlotValidation must be cleared without promoting"
     );
 }
+
+#[test]
+fn replay_local_address_advertisements_delivers_filtered_deduped_idempotent_add_address() {
+    let mut server_transport = TransportConfig::default();
+    server_transport.nat_traversal_config = Some(
+        crate::transport_parameters::NatTraversalConfig::ServerSupport {
+            concurrency_limit: VarInt::from_u32(4),
+        },
+    );
+    let mut client_transport = TransportConfig::default();
+    client_transport.nat_traversal_config = Some(
+        crate::transport_parameters::NatTraversalConfig::ServerSupport {
+            concurrency_limit: VarInt::from_u32(4),
+        },
+    );
+
+    let (mut client, mut server, now) =
+        establish_slot_pair(server_transport, client_transport, SocketSlotId::PRIMARY);
+    assert!(client.conn().nat_traversal_supported());
+    assert!(server.conn().nat_traversal_supported());
+
+    let synth = make_synthetic_virtual_addr(2, 3, 42, 4433);
+    let unspecified_v4: SocketAddr = "0.0.0.0:5483".parse().unwrap();
+    let unspecified_v6: SocketAddr = "[::]:5483".parse().unwrap();
+    let port_zero: SocketAddr = "198.52.4.10:0".parse().unwrap();
+    let broadcast: SocketAddr = "255.255.255.255:5483".parse().unwrap();
+    let multicast_v4: SocketAddr = "224.0.0.1:5483".parse().unwrap();
+    let multicast_v6: SocketAddr = "[ff02::1]:5483".parse().unwrap();
+
+    let first_valid: SocketAddr = "198.52.4.10:5483".parse().unwrap();
+    let mapped_dup: SocketAddr = "[::ffff:198.52.4.10]:5483".parse().unwrap();
+
+    let mut input = vec![
+        synth,
+        unspecified_v4,
+        unspecified_v6,
+        port_zero,
+        broadcast,
+        multicast_v4,
+        multicast_v6,
+        first_valid,
+        first_valid,
+        mapped_dup,
+    ];
+    let mut expected = vec![first_valid];
+    for octet in 11u8..=19 {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 52, 4, octet)), 5483);
+        input.push(addr);
+        if expected.len() < crate::connection::SEED_LOCAL_CANDIDATES_CAP {
+            expected.push(addr);
+        }
+    }
+
+    let queued = client
+        .conn_mut()
+        .replay_local_address_advertisements(&input);
+    assert_eq!(queued, crate::connection::SEED_LOCAL_CANDIDATES_CAP);
+
+    let pending: Vec<SocketAddr> = client.conn().spaces[crate::packet::SpaceId::Data]
+        .pending
+        .add_addresses
+        .iter()
+        .map(|f| f.address)
+        .collect();
+    assert_eq!(pending, expected);
+
+    let duplicate_queued =
+        client
+            .conn_mut()
+            .replay_local_address_advertisements(&[SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 52, 4, 99)),
+                5483,
+            )]);
+    assert_eq!(duplicate_queued, 0);
+    assert_eq!(
+        client.conn().spaces[crate::packet::SpaceId::Data]
+            .pending
+            .add_addresses
+            .len(),
+        crate::connection::SEED_LOCAL_CANDIDATES_CAP
+    );
+
+    assert!(pump_slot_peer(
+        now,
+        &mut client,
+        CLIENT_ADDR,
+        &mut server,
+        None,
+    ));
+    let server_handle = server.handle.expect("server handle");
+    while let Some(event) = server.conn_mut().poll_endpoint_events() {
+        if let Some(response) = server.endpoint.handle_event(server_handle, event) {
+            server.conn_mut().handle_event(response);
+        }
+    }
+
+    let nat_state = server
+        .conn()
+        .nat_traversal
+        .as_ref()
+        .expect("server nat traversal state");
+    assert_eq!(
+        nat_state.stats.remote_candidates_received as usize,
+        crate::connection::SEED_LOCAL_CANDIDATES_CAP
+    );
+    let remote_addrs: Vec<SocketAddr> = nat_state
+        .remote_candidates
+        .values()
+        .map(|c| c.address)
+        .collect();
+    for addr in &expected {
+        assert!(
+            remote_addrs.contains(addr),
+            "peer missing replayed candidate {addr}; got {remote_addrs:?}"
+        );
+    }
+    assert!(!remote_addrs.contains(&synth));
+    assert!(!remote_addrs.contains(&unspecified_v4));
+    assert!(!remote_addrs.contains(&unspecified_v6));
+    assert!(!remote_addrs.contains(&port_zero));
+    assert!(!remote_addrs.contains(&broadcast));
+    assert!(!remote_addrs.contains(&multicast_v4));
+    assert!(!remote_addrs.contains(&multicast_v6));
+
+    let updates: Vec<SocketAddr> = server
+        .endpoint
+        .drain_peer_address_updates()
+        .map(|(_, advertised)| advertised)
+        .collect();
+    assert_eq!(updates.len(), crate::connection::SEED_LOCAL_CANDIDATES_CAP);
+    for addr in &expected {
+        assert!(
+            updates.contains(addr),
+            "endpoint updates missing {addr}; got {updates:?}"
+        );
+    }
+}
+
+#[test]
+fn replay_local_address_advertisements_skips_when_nat_traversal_not_negotiated() {
+    let (mut client, mut server, mut now) = establish_slot_pair(
+        TransportConfig::default(),
+        TransportConfig::default(),
+        SocketSlotId::PRIMARY,
+    );
+    assert!(!client.conn().nat_traversal_supported());
+
+    let valid: SocketAddr = "198.52.4.10:5483".parse().unwrap();
+    let queued = client
+        .conn_mut()
+        .replay_local_address_advertisements(&[valid]);
+    assert_eq!(queued, 0);
+    assert!(
+        client.conn().spaces[crate::packet::SpaceId::Data]
+            .pending
+            .add_addresses
+            .is_empty()
+    );
+
+    for _ in 0..32 {
+        let mut progressed = false;
+        progressed |= pump_slot_peer(now, &mut client, CLIENT_ADDR, &mut server, None);
+        progressed |= pump_slot_peer(now, &mut server, SERVER_ADDR, &mut client, None);
+        if !progressed {
+            break;
+        }
+        now += Duration::from_millis(1);
+    }
+
+    assert!(!client.conn().is_closed());
+    assert!(!server.conn().is_closed());
+}

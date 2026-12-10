@@ -136,6 +136,84 @@ fn seed_traversal_candidates_shared(
     seeded
 }
 
+#[derive(Clone)]
+struct LocalAddressReplayContext {
+    connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
+    discovery_manager: Arc<ParkingMutex<CandidateDiscoveryManager>>,
+    local_peer_id: Arc<ParkingRwLock<PeerId>>,
+    discovery_peer_id: PeerId,
+    relay_router_mapped: RouterMappedAddrs,
+    relay_public_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    #[cfg(test)]
+    test_observed_external_addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+}
+
+impl LocalAddressReplayContext {
+    fn collect_known_local_addresses(&self) -> Vec<SocketAddr> {
+        let relay_ip = self
+            .relay_public_addr
+            .lock()
+            .ok()
+            .and_then(|addr| *addr)
+            .map(|addr| normalize_socket_addr(addr).ip());
+        let mut addrs = Vec::new();
+        let mut push_addr = |addr: SocketAddr| {
+            let normalized = normalize_socket_addr(addr);
+            if relay_ip.is_some_and(|rip| normalized.ip() == rip) {
+                return;
+            }
+            if !addrs.contains(&normalized) {
+                addrs.push(normalized);
+            }
+        };
+
+        let (mapped_v4, mapped_v6) = *self.relay_router_mapped.read();
+        if let Some(addr) = mapped_v4 {
+            push_addr(addr);
+        }
+        if let Some(addr) = mapped_v6 {
+            push_addr(addr);
+        }
+
+        for entry in self.connections.iter() {
+            let conn = entry.value();
+            if conn.local_slot().is_physical() {
+                for addr in conn.all_observed_addresses() {
+                    push_addr(addr);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        if let Ok(test_addrs) = self.test_observed_external_addrs.lock() {
+            for &addr in test_addrs.iter() {
+                push_addr(addr);
+            }
+        }
+
+        let current_peer_id = *self.local_peer_id.read();
+        let discovery = self.discovery_manager.lock();
+        for addr in discovery.local_seed_addresses(&current_peer_id) {
+            push_addr(addr);
+        }
+        if current_peer_id != self.discovery_peer_id {
+            for addr in discovery.local_seed_addresses(&self.discovery_peer_id) {
+                push_addr(addr);
+            }
+        }
+
+        addrs
+    }
+
+    fn replay_to_connection(&self, connection: &InnerConnection) -> usize {
+        let addrs = self.collect_known_local_addresses();
+        if addrs.is_empty() {
+            return 0;
+        }
+        connection.replay_local_address_advertisements(&addrs)
+    }
+}
+
 fn broadcast_address_to_peers(
     connections: &dashmap::DashMap<PeerId, InnerConnection>,
     address: SocketAddr,
@@ -1809,6 +1887,7 @@ pub struct NatTraversalEndpoint {
     next_connection_generation: Arc<AtomicU64>,
     /// Local peer ID
     local_peer_id: PeerId,
+    discovery_local_peer_id: PeerId,
     /// Current local identity shared with accept tasks started before
     /// `set_local_peer_id` installs the authenticated identity.
     accept_local_peer_id: Arc<ParkingRwLock<PeerId>>,
@@ -3406,6 +3485,7 @@ impl NatTraversalEndpoint {
             orphan_connections_closed: std::sync::atomic::AtomicU64::new(0),
             next_connection_generation: Arc::clone(&CONNECTION_GENERATIONS),
             local_peer_id,
+            discovery_local_peer_id: local_peer_id,
             accept_local_peer_id: Arc::new(ParkingRwLock::new(local_peer_id)),
             timeout_config: config.timeouts.clone(),
             emitted_established_events: emitted_established_events.clone(),
@@ -3627,6 +3707,7 @@ impl NatTraversalEndpoint {
             let incoming_notify_clone = endpoint.incoming_notify.clone();
             let pending_accepts_clone = endpoint.pending_accepts.clone();
             let inbound_retry_clone = endpoint.inbound_retry.clone();
+            let replay_context = endpoint.local_address_replay_context();
 
             let accept_worker_handle = tokio::spawn(async move {
                 Self::accept_connections(
@@ -3643,6 +3724,7 @@ impl NatTraversalEndpoint {
                     incoming_notify_clone,
                     pending_accepts_clone,
                     inbound_retry_clone,
+                    replay_context,
                 )
                 .await;
             });
@@ -4024,6 +4106,7 @@ impl NatTraversalEndpoint {
             orphan_connections_closed: std::sync::atomic::AtomicU64::new(0),
             next_connection_generation: Arc::clone(&CONNECTION_GENERATIONS),
             local_peer_id,
+            discovery_local_peer_id: local_peer_id,
             accept_local_peer_id: Arc::new(ParkingRwLock::new(local_peer_id)),
             timeout_config: config.timeouts.clone(),
             emitted_established_events: emitted_established_events.clone(),
@@ -4245,6 +4328,7 @@ impl NatTraversalEndpoint {
             let incoming_notify_clone = endpoint.incoming_notify.clone();
             let pending_accepts_clone = endpoint.pending_accepts.clone();
             let inbound_retry_clone = endpoint.inbound_retry.clone();
+            let replay_context = endpoint.local_address_replay_context();
 
             let accept_worker_handle = tokio::spawn(async move {
                 Self::accept_connections(
@@ -4261,6 +4345,7 @@ impl NatTraversalEndpoint {
                     incoming_notify_clone,
                     pending_accepts_clone,
                     inbound_retry_clone,
+                    replay_context,
                 )
                 .await;
             });
@@ -5591,16 +5676,47 @@ impl NatTraversalEndpoint {
         &self,
         addr: SocketAddr,
     ) -> Result<bool, NatTraversalError> {
-        self.discovery_manager
-            .lock()
-            .accept_quic_discovered_address(self.local_peer_id, addr)
-            .map_err(|error| NatTraversalError::CandidateDiscoveryFailed(error.to_string()))
+        let mut discovery = self.discovery_manager.lock();
+        match discovery.accept_quic_discovered_address(self.local_peer_id, addr) {
+            Ok(added) => Ok(added),
+            Err(_) if self.local_peer_id != self.discovery_local_peer_id => discovery
+                .accept_quic_discovered_address(self.discovery_local_peer_id, addr)
+                .map_err(|error| NatTraversalError::CandidateDiscoveryFailed(error.to_string())),
+            Err(error) => Err(NatTraversalError::CandidateDiscoveryFailed(
+                error.to_string(),
+            )),
+        }
     }
 
     pub fn remove_local_external_candidate(&self, addr: SocketAddr) -> bool {
-        self.discovery_manager
-            .lock()
-            .remove_external_address(self.local_peer_id, addr)
+        let mut discovery = self.discovery_manager.lock();
+        let removed_current = discovery.remove_external_address(self.local_peer_id, addr);
+        if self.local_peer_id != self.discovery_local_peer_id {
+            removed_current || discovery.remove_external_address(self.discovery_local_peer_id, addr)
+        } else {
+            removed_current
+        }
+    }
+
+    fn local_address_replay_context(&self) -> LocalAddressReplayContext {
+        LocalAddressReplayContext {
+            connections: Arc::clone(&self.connections),
+            discovery_manager: Arc::clone(&self.discovery_manager),
+            local_peer_id: Arc::clone(&self.accept_local_peer_id),
+            discovery_peer_id: self.discovery_local_peer_id,
+            relay_router_mapped: Arc::clone(&self.relay_router_mapped),
+            relay_public_addr: Arc::clone(&self.relay_public_addr),
+            #[cfg(test)]
+            test_observed_external_addrs: Arc::clone(&self.test_observed_external_addrs),
+        }
+    }
+
+    pub(crate) fn peer_id_for_remote_addr(&self, remote_addr: SocketAddr) -> Option<PeerId> {
+        let target = normalize_socket_addr(remote_addr);
+        self.connections
+            .iter()
+            .find(|entry| normalize_socket_addr(entry.value().remote_address()) == target)
+            .map(|entry| *entry.key())
     }
 
     pub async fn handle_coordinator_control_message(
@@ -7398,6 +7514,7 @@ impl NatTraversalEndpoint {
         let incoming_notify_clone = self.incoming_notify.clone();
         let pending_accepts_clone = self.pending_accepts.clone();
         let inbound_retry_clone = self.inbound_retry.clone();
+        let replay_context = self.local_address_replay_context();
 
         let accept_worker_handle = tokio::spawn(async move {
             Self::accept_connections(
@@ -7414,6 +7531,7 @@ impl NatTraversalEndpoint {
                 incoming_notify_clone,
                 pending_accepts_clone,
                 inbound_retry_clone,
+                replay_context,
             )
             .await;
         });
@@ -7439,6 +7557,7 @@ impl NatTraversalEndpoint {
         incoming_notify: Arc<tokio::sync::Notify>,
         pending_accepts: Arc<ParkingMutex<std::collections::VecDeque<PendingAccept>>>,
         inbound_retry: crate::inbound_retry::InboundRetryGate,
+        replay_context: LocalAddressReplayContext,
     ) {
         while !shutdown.load(Ordering::Relaxed) {
             match endpoint.accept().await {
@@ -7478,6 +7597,7 @@ impl NatTraversalEndpoint {
                     let incoming_notify = incoming_notify.clone();
                     let pending_accepts = pending_accepts.clone();
                     let shutdown = shutdown.clone();
+                    let replay_context = replay_context.clone();
                     tokio::spawn(async move {
                         #[cfg(all(test, feature = "network-discovery"))]
                         let registration_gate = take_registration_gate_for_pause(shutdown.as_ref());
@@ -7568,6 +7688,8 @@ impl NatTraversalEndpoint {
                                     });
                                     traversal_event_notify.notify_waiters();
                                 }
+
+                                replay_context.replay_to_connection(&connection);
 
                                 Self::spawn_observed_address_watch_task_parts(
                                     observed_address_tx.clone(),
@@ -11371,6 +11493,8 @@ impl NatTraversalEndpoint {
         if matches!(outcome, ConnectionRegistrationOutcome::Live { .. })
             && kind == RegistrationKind::New
         {
+            self.local_address_replay_context()
+                .replay_to_connection(&observed_watch_connection);
             self.spawn_observed_address_watch_task(peer_id, observed_watch_connection);
         }
         info!(
