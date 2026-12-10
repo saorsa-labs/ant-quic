@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.38.0] - 2026-12-09
+## [0.38.0] - TBD
 
 ### Upgrade notes
 
 Under 0.x Semantic Versioning, `0.38.0` is a minor version bump because it contains breaking API and behavioural changes from PQC fail-closed hardening (#411): `configured_provider_with_pqc` now returns `Result<Arc<CryptoProvider>, PqcError>`, the unused `crypto::pqc::rustls_provider` stub module is removed, and the X.509 builders and `CertificateManager` now offer only ML-KEM-768/ML-KEM-1024 key exchange. Nothing changes on the wire for raw-public-key P2P peers, so `0.38.0` remains wire-compatible with `0.37.x`.
+
+### Known issues
+
+- **Standby relay failover after relay-to-direct migration is not symmetric (#426).** When the direct path fails after a `0x50C6` relay-to-direct migration, standby relay failover (`0x50C7`) does not behave the same on both sides. The responder side, which did not initiate the migration, follows onto the relay path only by ordinary QUIC passive migration. Its path validation can fail when the `PATH_CHALLENGE` on the new path is blocked by the 3× anti-amplification limit; it then reverts to the dead direct path and traffic stalls for several seconds. Measured on the 0.38.0 candidate in the NAT-matrix T8 scenario (Linux network namespaces, relay to direct, then blackholing the direct path): 0 failures in 100 runs at the default 0.5% `netem` loss with no extra loss (1 failure in 60 earlier runs at the default), and 18 failures in 100 runs with an additional 5% loss during the failover stage. In the same harness 0.37.2 failed 21 of 100 runs with no extra loss and 30 of 100 with 5% extra loss, with a different failure signature (slower failover, no path-validation failure). 0.38.0 is better than 0.37.2 here, but the issue is not fixed. Impact: under packet loss while a direct path fails, a connection can stall for several seconds during the switch to the relay, and a ping can time out at 5 s. In the failing test runs the observable effect was a ping that timed out after 5 s during the switch to the relay; connection state after that point was not examined. A fix is planned for 0.38.1; tracked in #426.
 
 ### Fixed
 
