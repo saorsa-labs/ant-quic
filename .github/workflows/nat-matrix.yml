@@ -1,34 +1,10 @@
 name: NAT Matrix (Linux netns)
 
 on:
+  push:
+    branches: [master, main]
   pull_request:
     branches: [master, main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/nat_traversal/**'
-      - 'src/nat_traversal_api.rs'
-      - 'src/nat64.rs'
-      - 'src/masque/**'
-      - 'src/relay/**'
-      - 'src/high_level/**'
-      - 'src/connection/**'
-      - 'src/p2p_endpoint.rs'
-      - 'src/p2p_endpoint/**'
-      - 'src/candidate_discovery/**'
-      - 'src/candidate_discovery.rs'
-      - 'src/unified_config.rs'
-      - 'src/happy_eyeballs.rs'
-      - 'src/dial_back.rs'
-      - 'src/relay_punch.rs'
-      - 'src/symmetric_spray.rs'
-      - 'src/network_monitor.rs'
-      - 'src/config/keep_alive.rs'
-      - 'src/host_addrs.rs'
-      - 'src/reachability.rs'
-      - 'src/bin/nat-matrix-node.rs'
-      - 'scripts/nat-matrix/**'
-      - '.github/workflows/nat-matrix.yml'
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
@@ -37,13 +13,35 @@ on:
         description: 'Comma-separated scenarios (t1..t9) or all'
         required: false
         default: 'all'
+      t8_trace:
+        description: 'T8 (custom scenarios only): trace logs, router nft counters and Stage 2-3 pcaps'
+        type: boolean
+        required: false
+        default: false
+      t8_loss_pct:
+        description: 'T8 (custom scenarios only): netem loss % on both routers for the whole run'
+        required: false
+        default: '0.5'
+      t8_stage3_loss_pct:
+        description: 'T8 (custom scenarios only): netem loss % applied right after the Stage 3 blackhole (0 = off)'
+        required: false
+        default: '0'
+      t8_stage3_loss_dir:
+        description: 'T8 (custom scenarios only): Stage 3 loss direction'
+        type: choice
+        required: false
+        default: 'both'
+        options:
+          - both
+          - ab
+          - ba
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -51,8 +49,57 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  changes:
+    name: Check NAT Matrix Paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 scripts/ci/check_paths.py \
+            'Cargo.toml' \
+            'Cargo.lock' \
+            'src/nat_traversal/**' \
+            'src/nat_traversal_api.rs' \
+            'src/nat64.rs' \
+            'src/masque/**' \
+            'src/relay/**' \
+            'src/high_level/**' \
+            'src/connection/**' \
+            'src/p2p_endpoint.rs' \
+            'src/p2p_endpoint/**' \
+            'src/candidate_discovery/**' \
+            'src/candidate_discovery.rs' \
+            'src/unified_config.rs' \
+            'src/happy_eyeballs.rs' \
+            'src/dial_back.rs' \
+            'src/relay_punch.rs' \
+            'src/symmetric_spray.rs' \
+            'src/network_monitor.rs' \
+            'src/config/keep_alive.rs' \
+            'src/host_addrs.rs' \
+            'src/reachability.rs' \
+            'src/bin/nat-matrix-node.rs' \
+            'scripts/nat-matrix/**' \
+            'scripts/ci/check_paths.py' \
+            'scripts/ci/test_check_paths.py' \
+            '.github/workflows/nat-matrix.yml'
+
   plan-shards:
     name: Plan NAT Matrix Shards
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -86,6 +133,8 @@ jobs:
 
   helper-unit-tests:
     name: NAT Matrix Helper Unit Tests
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -94,6 +143,8 @@ jobs:
 
   build-driver:
     name: Build nat-matrix-node (release)
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -129,10 +180,9 @@ jobs:
           chmod +x target/release/nat-matrix-node
           KREL="$(uname -r)"
           echo "kernel=${KREL}"
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq iproute2 nftables tayga conntrack ethtool
+          bash .github/scripts/apt-install.sh -qq iproute2 nftables tayga conntrack ethtool tcpdump
           if ! sudo modprobe sch_netem 2>/dev/null; then
-            sudo apt-get install -y -qq "linux-modules-extra-${KREL}"
+            bash .github/scripts/apt-install.sh -qq "linux-modules-extra-${KREL}"
             sudo modprobe sch_netem
           fi
           sudo modprobe nf_conntrack || true
@@ -140,12 +190,26 @@ jobs:
         env:
           SHARD_SCENARIOS: ${{ matrix.shard.scenarios }}
           SHARD_NAME: ${{ matrix.shard.name }}
+          T8_TRACE: ${{ github.event.inputs.t8_trace }}
+          T8_LOSS_PCT: ${{ github.event.inputs.t8_loss_pct }}
+          T8_STAGE3_LOSS_PCT: ${{ github.event.inputs.t8_stage3_loss_pct }}
+          T8_STAGE3_LOSS_DIR: ${{ github.event.inputs.t8_stage3_loss_dir }}
         run: |
+          t8_args=()
+          if [ "${SHARD_NAME}" = "custom" ]; then
+            if [ "${T8_TRACE}" = "true" ]; then
+              t8_args+=(--t8-trace)
+            fi
+            t8_args+=(--t8-netem-loss-pct "${T8_LOSS_PCT:-0.5}")
+            t8_args+=(--t8-stage3-loss-pct "${T8_STAGE3_LOSS_PCT:-0}")
+            t8_args+=(--t8-stage3-loss-dir "${T8_STAGE3_LOSS_DIR:-both}")
+          fi
           sudo python3 -B scripts/nat-matrix/run_nat_matrix.py \
             --binary target/release/nat-matrix-node \
             --scenarios "${SHARD_SCENARIOS}" \
             --artifacts-dir "nat-matrix-artifacts-${SHARD_NAME}" \
-            --json-report "nat-matrix-artifacts-${SHARD_NAME}/report.json"
+            --json-report "nat-matrix-artifacts-${SHARD_NAME}/report.json" \
+            "${t8_args[@]}"
       - name: Upload NAT matrix artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -154,3 +218,44 @@ jobs:
           path: nat-matrix-artifacts-${{ matrix.shard.name }}
           if-no-files-found: ignore
           retention-days: 7
+
+  nat-matrix-gate:
+    name: NAT Matrix Gate
+    needs: [changes, plan-shards, helper-unit-tests, build-driver, nat-matrix]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Evaluate NAT matrix gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          PLAN_RESULT: ${{ needs.plan-shards.result }}
+          HELPER_RESULT: ${{ needs.helper-unit-tests.result }}
+          BUILD_RESULT: ${{ needs.build-driver.result }}
+          MATRIX_RESULT: ${{ needs.nat-matrix.result }}
+        run: |
+          {
+            echo "### NAT Matrix Gate"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| Check NAT Matrix Paths | ${CHANGES_RESULT} |"
+            echo "| Plan NAT Matrix Shards | ${PLAN_RESULT} |"
+            echo "| Helper Unit Tests | ${HELPER_RESULT} |"
+            echo "| Build nat-matrix-node | ${BUILD_RESULT} |"
+            echo "| NAT Matrix | ${MATRIX_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for result in "$CHANGES_RESULT" "$PLAN_RESULT" "$HELPER_RESULT" "$BUILD_RESULT" "$MATRIX_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::NAT Matrix Gate failed (changes=${CHANGES_RESULT}, plan=${PLAN_RESULT}, helpers=${HELPER_RESULT}, build=${BUILD_RESULT}, matrix=${MATRIX_RESULT})"
+            exit 1
+          fi
+
+          echo "NAT Matrix Gate passed."
