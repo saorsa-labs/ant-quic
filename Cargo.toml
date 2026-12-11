@@ -81,6 +81,11 @@ trace = []
 #   require an app bundle that declares `NSBluetoothAlwaysUsageDescription`
 ble = ["dep:btleplug"]
 
+# YAML-config CLI tools (interop-test, test-public-endpoints, validate-bootstrap-nodes).
+# The library never parses YAML; keeping serde_yaml (unmaintained unsafe-libyaml,
+# RUSTSEC-2024-0449) out of every library consumer's dependency graph.
+bin-tools = ["dep:serde_yaml"]
+
 [dependencies]
 # Core dependencies
 async-trait = "0.1"
@@ -94,7 +99,7 @@ tracing = { version = "0.1.10", default-features = false, features = ["std", "at
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+serde_yaml = { version = "0.9", optional = true }
 
 # Post-Quantum Cryptography - required in v0.12.0+
 saorsa-pqc = { version = "0.5" }
@@ -232,11 +237,13 @@ path = "src/bin/ant-quic.rs"
 [[bin]]
 name = "interop-test"
 path = "src/bin/interop-test.rs"
+required-features = ["bin-tools"]
 
 # Public endpoint tester
 [[bin]]
 name = "test-public-endpoints"
 path = "src/bin/test_public_endpoints.rs"
+required-features = ["bin-tools"]
 
 # E2E test node with metrics push and data verification
 [[bin]]
@@ -247,6 +254,7 @@ path = "src/bin/e2e-test-node.rs"
 [[bin]]
 name = "validate-bootstrap-nodes"
 path = "src/bin/validate_bootstrap_nodes.rs"
+required-features = ["bin-tools"]
 
 # Automated Linux netns NAT-matrix test driver
 [[bin]]
