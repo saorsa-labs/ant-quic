@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.3] - 2026-12-12
+
+### Fixed
+
+- **Re-promoted relayed connection now gets a relay->direct migration task (#437, #443).** `WinnerUnavailableFallback` and `FollowArbiter` re-promote a superseded relayed connection, but only a successful relay dial spawned the migration task, so the connection stayed on the relay. The relay address and direct candidates are now kept on the tracked connection and the task is spawned from the promotion consumer, under the existing `auto_migrate` gate and per-peer guard.
+- **GSO batching stops when the first datagram is below `MIN_PACKET_SPACE` (#444).** `poll_transmit` could start a second segment and trip `debug_assert!(buf_capacity - buf.len() >= MIN_PACKET_SPACE)` at `connection/mod.rs:1266` (a connection-driver panic in debug builds, seen in x0x's NAT matrix). The batch now ends after the small first datagram, as upstream quinn-proto does.
+- **The relay's own address is never probed or accepted as a direct migration target (#446).** The relay's MASQUE session socket (same IP as the relay) could be advertised and probed as a direct candidate; its path challenge round-trips through the relay, so migration "succeeded" with no real direct path. Candidates on the relay's IP (IPv4-mapped IPv6 normalised) are excluded from probing and from migration acceptance; loopback relays keep exact-address matching.
+
 ## [0.37.2] - 2026-12-04
 
 ### Added
