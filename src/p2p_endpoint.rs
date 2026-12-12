@@ -1473,6 +1473,24 @@ fn extend_unique_socket_addrs(
     }
 }
 
+// Exclude the relay's IP (e.g. MASQUE session sockets) from direct migration; keep loopback siblings testable.
+fn is_relay_direct_candidate(addr: SocketAddr, relay_addr: SocketAddr) -> bool {
+    let addr = normalize_socket_addr(addr);
+    let relay = normalize_socket_addr(relay_addr);
+    if relay.ip().is_loopback() {
+        addr == relay
+    } else {
+        addr.ip() == relay.ip()
+    }
+}
+
+fn is_direct_migration_event_accepted(
+    info: &crate::PathMigrationInfo,
+    relay_addr: SocketAddr,
+) -> bool {
+    !info.via_relay && !info.rolled_back && !is_relay_direct_candidate(info.new_remote, relay_addr)
+}
+
 #[cfg(test)]
 async fn try_addrs_with_shared_stage_budget<T, E, F, Fut>(
     addresses: &[SocketAddr],
@@ -6180,7 +6198,7 @@ impl P2pEndpoint {
                 direct_candidates.push(addr);
             }
         }
-        direct_candidates.retain(|addr| *addr != relay_addr);
+        direct_candidates.retain(|addr| !is_relay_direct_candidate(*addr, relay_addr));
         let mut unique = Vec::with_capacity(direct_candidates.len());
         extend_unique_socket_addrs(&mut unique, direct_candidates);
         let mut direct_candidates = unique;
@@ -6306,8 +6324,10 @@ impl P2pEndpoint {
                     .as_deref()
                     .unwrap_or(&candidates)
                     .iter()
+                    .copied()
+                    .filter(|addr| !is_relay_direct_candidate(*addr, relay_addr))
                     .take(crate::MAX_CONCURRENT_PROBE_PATHS)
-                    .map(|&addr| (addr, crate::SocketSlotId::PRIMARY))
+                    .map(|addr| (addr, crate::SocketSlotId::PRIMARY))
                     .collect();
                 let queued = relayed.probe_direct_candidates(&probe_targets);
                 if queued > 0 {
@@ -6322,20 +6342,25 @@ impl P2pEndpoint {
                             _ = self.shutdown.cancelled() => return,
                             _ = relayed.closed() => return,
                             res = timeout(remaining, migrations.recv()) => match res {
-                                Ok(Ok(info)) if !info.via_relay && !info.rolled_back => {
+                                Ok(Ok(info))
+                                    if is_direct_migration_event_accepted(&info, relay_addr) =>
+                                {
                                     break Some(info);
                                 }
                                 Ok(Ok(_)) => continue,
                                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                                     if !relayed.local_slot().is_virtual() {
-                                        break Some(crate::PathMigrationInfo {
+                                        let info = crate::PathMigrationInfo {
                                             old_remote: relay_addr,
                                             old_local_slot: crate::SocketSlotId::VIRTUAL,
                                             new_remote: relayed.remote_address(),
                                             new_local_slot: relayed.local_slot(),
                                             via_relay: false,
                                             rolled_back: false,
-                                        });
+                                        };
+                                        if is_direct_migration_event_accepted(&info, relay_addr) {
+                                            break Some(info);
+                                        }
                                     }
                                     continue;
                                 }
@@ -6366,6 +6391,9 @@ impl P2pEndpoint {
             for candidate in &candidates {
                 if self.shutdown.is_cancelled() || relayed.close_reason().is_some() {
                     return;
+                }
+                if is_relay_direct_candidate(*candidate, relay_addr) {
+                    continue;
                 }
                 self.migration_stats.record_probe();
                 match self
@@ -20636,6 +20664,149 @@ mod tests {
             pump.abort();
             a.shutdown().await;
             b.shutdown().await;
+        }
+
+        #[test]
+        fn relay_ip_candidates_and_mapped_v6_are_excluded() {
+            let relay_v4: SocketAddr = "198.52.3.10:5483".parse().expect("relay v4");
+            let relay_mapped: SocketAddr = "[::ffff:198.52.3.10]:5483".parse().expect("mapped");
+            let relay_v6: SocketAddr = "[2001:db8:3::10]:5483".parse().expect("relay v6");
+            let session_v4: SocketAddr = "198.52.3.10:43840".parse().expect("session v4");
+            let session_mapped: SocketAddr = "[::ffff:198.52.3.10]:43840".parse().expect("mapped");
+            let session_v6: SocketAddr = "[2001:db8:3::10]:43840".parse().expect("session v6");
+            let peer_v4: SocketAddr = "198.52.4.10:5483".parse().expect("peer v4");
+            let peer_mapped: SocketAddr = "[::ffff:198.52.4.10]:5483".parse().expect("mapped");
+            let loopback_relay: SocketAddr = "127.0.0.1:5483".parse().expect("loopback relay");
+            let loopback_peer: SocketAddr = "127.0.0.1:43840".parse().expect("loopback peer");
+            let loopback_mapped: SocketAddr = "[::ffff:127.0.0.1]:5483".parse().expect("mapped");
+
+            assert!(is_relay_direct_candidate(session_v4, relay_v4));
+            assert!(is_relay_direct_candidate(session_mapped, relay_v4));
+            assert!(is_relay_direct_candidate(session_v4, relay_mapped));
+            assert!(is_relay_direct_candidate(session_v6, relay_v6));
+            assert!(!is_relay_direct_candidate(peer_v4, relay_v4));
+            assert!(!is_relay_direct_candidate(peer_mapped, relay_v4));
+            assert!(!is_relay_direct_candidate(loopback_peer, loopback_relay));
+            assert!(is_relay_direct_candidate(loopback_mapped, loopback_relay));
+
+            let event = |new_remote, via_relay, rolled_back| crate::PathMigrationInfo {
+                old_remote: relay_v4,
+                old_local_slot: crate::SocketSlotId::VIRTUAL,
+                new_remote,
+                new_local_slot: crate::SocketSlotId::PRIMARY,
+                via_relay,
+                rolled_back,
+            };
+            assert!(!is_direct_migration_event_accepted(
+                &event(session_v4, false, false),
+                relay_v4,
+            ));
+            assert!(!is_direct_migration_event_accepted(
+                &event(session_mapped, false, false),
+                relay_v4,
+            ));
+            assert!(is_direct_migration_event_accepted(
+                &event(peer_v4, false, false),
+                relay_v4
+            ));
+            assert!(!is_direct_migration_event_accepted(
+                &event(peer_v4, true, false),
+                relay_v4
+            ));
+            assert!(!is_direct_migration_event_accepted(
+                &event(peer_v4, false, true),
+                relay_v4
+            ));
+        }
+
+        #[tokio::test]
+        async fn migration_skips_relay_ip_candidates_and_migrates_to_different_ip() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+            let b = node(v4_loopback(), None).await;
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let a = node(v4_loopback(), Some(fast_migration(2))).await;
+            a.disable_relay_punch.store(true, Ordering::Relaxed);
+            let pumps = [accept_pump(&b), accept_pump(&relay)];
+
+            let conn = tokio::time::timeout(
+                Duration::from_secs(30),
+                a.try_relay_connection(b_addr, relay_addr, Some(b_id), Vec::new()),
+            )
+            .await
+            .expect("relay connect bounded")
+            .expect("relay connect");
+            assert!(matches!(conn.traversal_method, TraversalMethod::Relay));
+            assert_eq!(a.active_relay_migrations(), 0);
+            let relayed = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("relayed connection live");
+            assert!(relayed.local_slot().is_virtual());
+
+            let simulated_relay: SocketAddr = "198.52.3.10:5483".parse().expect("relay addr");
+            let relay_session_v4: SocketAddr = "198.52.3.10:43840".parse().expect("session v4");
+            let relay_session_mapped: SocketAddr = "[::ffff:198.52.3.10]:43840"
+                .parse()
+                .expect("session mapped");
+            a.upsert_peer_hints(b_id, vec![relay_session_mapped], None)
+                .await;
+
+            assert!(
+                !a.spawn_relay_direct_migration(&conn, simulated_relay, vec![relay_session_v4])
+                    .await
+            );
+            assert_eq!(a.active_relay_migrations(), 0);
+            let stats = a.migration_stats();
+            assert_eq!(stats.paths_probed.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.successful.load(Ordering::Relaxed), 0);
+
+            let guard = a
+                .relay_migrations
+                .try_register(b_id)
+                .expect("migration guard");
+            a.clone()
+                .run_relay_direct_migration(
+                    guard,
+                    conn.clone(),
+                    simulated_relay,
+                    relayed.clone(),
+                    vec![relay_session_v4, relay_session_mapped],
+                )
+                .await;
+            assert_eq!(stats.paths_probed.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.successful.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
+            assert!(relayed.local_slot().is_virtual());
+
+            assert!(
+                a.spawn_relay_direct_migration(
+                    &conn,
+                    simulated_relay,
+                    vec![relay_session_v4, relay_session_mapped, b_addr],
+                )
+                .await
+            );
+            eventually("different-IP candidate migrates", || {
+                stats.successful.load(Ordering::Relaxed) == 1
+            })
+            .await;
+            assert!(stats.paths_probed.load(Ordering::Relaxed) >= 1);
+            assert_eq!(
+                crate::shared::normalize_socket_addr(relayed.remote_address()),
+                b_addr
+            );
+            assert_eq!(relayed.local_slot(), crate::SocketSlotId::PRIMARY);
+            eventually("task entry removed", || a.active_relay_migrations() == 0).await;
+
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            relay.shutdown().await;
         }
     }
 

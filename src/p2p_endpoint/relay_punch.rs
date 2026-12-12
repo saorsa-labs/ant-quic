@@ -342,7 +342,10 @@ impl P2pEndpoint {
             if merged.len() >= crate::MAX_CONCURRENT_PROBE_PATHS {
                 break;
             }
-            if addr != relay_addr && !is_synthetic_virtual_addr(addr) && !merged.contains(&addr) {
+            if !super::is_relay_direct_candidate(addr, relay_addr)
+                && !is_synthetic_virtual_addr(addr)
+                && !merged.contains(&addr)
+            {
                 merged.push(addr);
             }
         }
