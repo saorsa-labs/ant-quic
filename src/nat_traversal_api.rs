@@ -422,6 +422,8 @@ pub(crate) struct TrackedConnection {
     /// a later promotion re-registers the survivor with its real method
     /// instead of inflating `direct_connections` (#277 round 2).
     traversal_method: TraversalMethod,
+    // Captured on relay-dial success so fallback re-promotion can respawn migration (#437).
+    relay_migration: Option<RelayMigrationContext>,
     /// #313 R1: how the connection entered lifecycle custody.
     origin: ConnectionOrigin,
     /// #313 R2 (ADR-017 E4): the retirement obligation of the current
@@ -597,6 +599,7 @@ pub(crate) fn tracked_connection_with_sort_keys_for_test(
         connection_id,
         state: ConnectionLifecycleState::Live,
         traversal_method,
+        relay_migration: None,
         origin: ConnectionOrigin::Registered,
         obligation_epoch: None,
         live_period: Some((next_lifecycle_epoch(), Instant::now())),
@@ -605,12 +608,19 @@ pub(crate) fn tracked_connection_with_sort_keys_for_test(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RelayMigrationContext {
+    pub(crate) relay_addr: SocketAddr,
+    pub(crate) direct_candidates: Vec<SocketAddr>,
+}
+
 /// #277: a survivor promoted back into the winner slot, signalled to the
 /// p2p layer for re-registration (identity, transport classification and
 /// the connection handle).
 pub(crate) struct PromotedConnection {
     pub(crate) peer_id: PeerId,
     pub(crate) traversal_method: TraversalMethod,
+    pub(crate) relay_migration: Option<RelayMigrationContext>,
     pub(crate) connection: InnerConnection,
 }
 
@@ -9506,6 +9516,7 @@ impl NatTraversalEndpoint {
             connection_id: Self::lifecycle_connection_id_for(local_peer_id, peer_id, &connection),
             state: ConnectionLifecycleState::Live,
             traversal_method: TraversalMethod::Direct,
+            relay_migration: None,
             origin,
             obligation_epoch: None,
             live_period: Some((next_lifecycle_epoch(), Instant::now())),
@@ -9817,6 +9828,7 @@ impl NatTraversalEndpoint {
                 replaced_by_generation,
             },
             traversal_method: TraversalMethod::Direct,
+            relay_migration: None,
             origin: ConnectionOrigin::Raw,
             obligation_epoch: Some(next_lifecycle_epoch()),
             live_period: None,
@@ -10616,6 +10628,7 @@ impl NatTraversalEndpoint {
             PromotedConnection {
                 peer_id: *peer_id,
                 traversal_method: target.traversal_method,
+                relay_migration: target.relay_migration.clone(),
                 connection,
             }
         };
@@ -10719,6 +10732,22 @@ impl NatTraversalEndpoint {
             {
                 entry.traversal_method = traversal_method;
             }
+        }
+    }
+
+    pub(crate) fn set_connection_relay_migration(
+        &self,
+        peer_id: &PeerId,
+        stable_id: usize,
+        relay_migration: RelayMigrationContext,
+    ) {
+        let mut lifecycle = self.connection_lifecycle.write();
+        if let Some(entries) = lifecycle.get_mut(peer_id)
+            && let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.stable_id() == stable_id)
+        {
+            entry.relay_migration = Some(relay_migration);
         }
     }
 
@@ -10999,6 +11028,7 @@ impl NatTraversalEndpoint {
         let promoted = PromotedConnection {
             peer_id: *peer_id,
             traversal_method: replacement.traversal_method,
+            relay_migration: replacement.relay_migration.clone(),
             connection: connection.clone(),
         };
         self.connections.insert(*peer_id, connection.clone());
@@ -19704,6 +19734,7 @@ mod tests {
                 connection_id: [0u8; 32],
                 state,
                 traversal_method: TraversalMethod::Direct,
+                relay_migration: None,
                 origin: ConnectionOrigin::Registered,
                 obligation_epoch: None,
                 live_period: None,
@@ -19851,6 +19882,7 @@ mod tests {
                 connection_id: [0xFFu8; 32],
                 state: ConnectionLifecycleState::Live,
                 traversal_method: TraversalMethod::Direct,
+                relay_migration: None,
                 origin: ConnectionOrigin::Registered,
                 obligation_epoch: None,
                 live_period: None,
@@ -20023,6 +20055,7 @@ mod tests {
                         connection_id: [0u8; 32],
                         state: ConnectionLifecycleState::Live,
                         traversal_method: TraversalMethod::Direct,
+                        relay_migration: None,
                         origin: ConnectionOrigin::Registered,
                         obligation_epoch: None,
                         live_period: None,
@@ -20037,6 +20070,7 @@ mod tests {
                         connection_id: [0u8; 32],
                         state: ConnectionLifecycleState::Live,
                         traversal_method: TraversalMethod::Direct,
+                        relay_migration: None,
                         origin: ConnectionOrigin::Registered,
                         obligation_epoch: None,
                         live_period: None,
@@ -20323,6 +20357,7 @@ mod tests {
                         replaced_by_generation: w_generation,
                     },
                     traversal_method: TraversalMethod::Direct,
+                    relay_migration: None,
                     origin: ConnectionOrigin::Registered,
                     obligation_epoch: None,
                     live_period: None,
@@ -20337,6 +20372,7 @@ mod tests {
                     connection_id: [0u8; 32],
                     state: ConnectionLifecycleState::Live,
                     traversal_method: TraversalMethod::Direct,
+                    relay_migration: None,
                     origin: ConnectionOrigin::Registered,
                     obligation_epoch: None,
                     live_period: None,
@@ -20444,6 +20480,7 @@ mod tests {
                         replaced_by_generation: 2,
                     },
                     traversal_method: TraversalMethod::Direct,
+                    relay_migration: None,
                     origin: ConnectionOrigin::Registered,
                     obligation_epoch: None,
                     live_period: None,
@@ -20458,6 +20495,7 @@ mod tests {
                     connection_id: [0u8; 32],
                     state: ConnectionLifecycleState::Live,
                     traversal_method: TraversalMethod::Direct,
+                    relay_migration: None,
                     origin: ConnectionOrigin::Registered,
                     obligation_epoch: None,
                     live_period: None,
@@ -20479,6 +20517,7 @@ mod tests {
                 connection_id: [0u8; 32],
                 state: ConnectionLifecycleState::Live,
                 traversal_method: TraversalMethod::Direct,
+                relay_migration: None,
                 origin: ConnectionOrigin::Registered,
                 obligation_epoch: None,
                 live_period: None,
