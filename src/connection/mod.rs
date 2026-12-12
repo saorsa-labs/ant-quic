@@ -1205,6 +1205,11 @@ impl Connection {
                         // overrun
                         buf_capacity = buf.len();
 
+                        // End the GSO batch if segment_size cannot hold another packet.
+                        if segment_size < MIN_PACKET_SPACE {
+                            break;
+                        }
+
                         // Check whether the data we planned to send will fit in the reduced segment
                         // size. If not, bail out and leave it for the next GSO batch so we don't
                         // end up trying to send an empty packet. We can't easily compute the right

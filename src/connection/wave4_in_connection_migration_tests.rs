@@ -868,3 +868,76 @@ fn dual_stack_ipv4_mapped_path_response_migrates_in_place() {
     }
     assert_eq!(got.as_slice(), b"dual-stack-direct-migrated");
 }
+
+#[test]
+fn gso_stops_batching_when_first_1rtt_datagram_is_below_min_packet_space() {
+    let start = crate::Instant::now();
+    let (mut client, mut server) = build_pair(start, true, true, true);
+    let now = start + Duration::from_millis(250);
+
+    for _ in 0..4 {
+        let mut moved = false;
+        for (_, data) in client.collect_transmits(now) {
+            moved = true;
+            server.deliver(now, VIRTUAL_CLIENT_ADDR, SocketSlotId::VIRTUAL, data);
+        }
+        for (_, data) in server.collect_transmits(now) {
+            moved = true;
+            client.deliver(now, VIRTUAL_SERVER_ADDR, SocketSlotId::VIRTUAL, data);
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    // Paced candidate 1 keeps `can_send_1rtt` true after a small 1-RTT packet finishes.
+    let second_candidate = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)), 5483);
+    let candidates = [
+        (DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY),
+        (second_candidate, SocketSlotId::PRIMARY),
+    ];
+    assert_eq!(
+        client.conn_mut().probe_direct_candidates(now, &candidates),
+        2
+    );
+
+    let mut probe_buf = Vec::new();
+    let probe_tx = client
+        .conn_mut()
+        .poll_transmit(now, 4, &mut probe_buf)
+        .expect("candidate 0 PATH_CHALLENGE");
+    assert_eq!(probe_tx.local_slot, SocketSlotId::PRIMARY);
+    assert!(probe_tx.segment_size.is_none());
+
+    let payloads: [&[u8]; 2] = [b"small-1rtt-1", b"small-1rtt-2"];
+    for payload in payloads {
+        client
+            .conn_mut()
+            .datagrams()
+            .send(bytes::Bytes::from_static(payload), false)
+            .expect("queue small 1-RTT datagram");
+        let mut buf = Vec::new();
+        let tx = client
+            .conn_mut()
+            .poll_transmit(now, 4, &mut buf)
+            .expect("small 1-RTT transmit");
+        assert!(
+            tx.size < super::MIN_PACKET_SPACE,
+            "expected datagram < MIN_PACKET_SPACE ({}), got {}",
+            super::MIN_PACKET_SPACE,
+            tx.size
+        );
+        assert_eq!(tx.size, buf.len());
+        assert_eq!(tx.segment_size, None);
+        server.deliver(now, VIRTUAL_CLIENT_ADDR, SocketSlotId::VIRTUAL, buf);
+    }
+
+    for expected in payloads {
+        let received = server
+            .conn_mut()
+            .datagrams()
+            .recv()
+            .expect("server receives small 1-RTT datagram");
+        assert_eq!(received.as_ref(), expected);
+    }
+}
