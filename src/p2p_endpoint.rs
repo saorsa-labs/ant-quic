@@ -7966,10 +7966,17 @@ impl P2pEndpoint {
                         continue;
                     }
                     let relay_budget = strategy.relay_timeout().min(remaining);
+                    let direct_candidates: Vec<SocketAddr> =
+                        [target_ipv6, target_ipv4].into_iter().flatten().collect();
 
                     match timeout(
                         relay_budget,
-                        self.try_relay_connection(target, relay_addr, peer_id),
+                        self.try_relay_connection(
+                            target,
+                            relay_addr,
+                            peer_id,
+                            direct_candidates.clone(),
+                        ),
                     )
                     .await
                     {
@@ -7986,8 +7993,6 @@ impl P2pEndpoint {
                                     reason: DirectPathUnavailableReason::RelayRequired,
                                 },
                             );
-                            let direct_candidates: Vec<SocketAddr> =
-                                [target_ipv6, target_ipv4].into_iter().flatten().collect();
                             self.spawn_relay_direct_migration(&conn, relay_addr, direct_candidates)
                                 .await;
                             return Ok((conn, ConnectionMethod::Relayed { relay: relay_addr }));
@@ -8569,8 +8574,15 @@ impl P2pEndpoint {
         target: SocketAddr,
         relay_addr: SocketAddr,
         hint_peer_id: Option<PeerId>,
+        direct_candidates: Vec<SocketAddr>,
     ) -> Result<PeerConnection, EndpointError> {
-        Box::pin(self.try_relay_connection_inner(target, relay_addr, hint_peer_id)).await
+        Box::pin(self.try_relay_connection_inner(
+            target,
+            relay_addr,
+            hint_peer_id,
+            direct_candidates,
+        ))
+        .await
     }
 
     async fn try_relay_connection_inner(
@@ -8578,6 +8590,7 @@ impl P2pEndpoint {
         target: SocketAddr,
         relay_addr: SocketAddr,
         hint_peer_id: Option<PeerId>,
+        direct_candidates: Vec<SocketAddr>,
     ) -> Result<PeerConnection, EndpointError> {
         // Relay does not emit coordination or hole-punch start events. Count
         // its attempt before setup so failed sessions are included as well.
@@ -8657,6 +8670,14 @@ impl P2pEndpoint {
             &relay_peer_id,
             connection.stable_id(),
             TraversalMethod::Relay,
+        );
+        self.inner.set_connection_relay_migration(
+            &relay_peer_id,
+            connection.stable_id(),
+            crate::nat_traversal_api::RelayMigrationContext {
+                relay_addr,
+                direct_candidates,
+            },
         );
         // #286 round 2: exhaustive match (Refused handled as failure).
         let relay_registration_refused_or_rejected = match registration {
@@ -11704,19 +11725,33 @@ impl P2pEndpoint {
                             );
                             continue;
                         }
-                        endpoint
-                            .register_connected_peer(PeerConnection {
-                                peer_id: promoted.peer_id,
-                                remote_addr: TransportAddr::Udp(
-                                    promoted.connection.remote_address(),
-                                ),
-                                traversal_method: promoted.traversal_method,
-                                side: promoted.connection.side(),
-                                authenticated: true,
-                                connected_at: Instant::now(),
-                                last_activity: Instant::now(),
-                            })
-                            .await;
+                        let remote_addr = endpoint
+                            .inner
+                            .resolve_remote_display_addr(promoted.connection.remote_address());
+                        let peer_conn = PeerConnection {
+                            peer_id: promoted.peer_id,
+                            remote_addr: TransportAddr::Udp(remote_addr),
+                            traversal_method: promoted.traversal_method,
+                            side: promoted.connection.side(),
+                            authenticated: true,
+                            connected_at: Instant::now(),
+                            last_activity: Instant::now(),
+                        };
+                        endpoint.register_connected_peer(peer_conn.clone()).await;
+                        // Respawn relay→direct migration for a re-promoted relayed survivor (#437).
+                        if matches!(promoted.traversal_method, TraversalMethod::Relay)
+                            && let Some(relay_migration) = promoted.relay_migration
+                            && endpoint
+                                .relay_is_live_connection(&promoted.peer_id, &promoted.connection)
+                        {
+                            endpoint
+                                .spawn_relay_direct_migration(
+                                    &peer_conn,
+                                    relay_migration.relay_addr,
+                                    relay_migration.direct_candidates,
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -19452,6 +19487,7 @@ mod tests {
                 SocketAddr::from(([127, 0, 0, 1], 4433)),
                 SocketAddr::from(([127, 0, 0, 1], 0)),
                 None,
+                Vec::new(),
             )
             .await;
         assert!(matches!(result, Err(EndpointError::NatTraversal(_))));
@@ -19884,6 +19920,279 @@ mod tests {
             })
             .await;
             assert_eq!(a.migration_stats().successful.load(Ordering::Relaxed), 0);
+
+            proxy.abort();
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            relay.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn migration_respawns_on_relayed_fallback_but_not_direct() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+
+            let (pub1, sec1) =
+                crate::crypto::raw_public_keys::pqc::generate_ml_dsa_keypair().expect("keypair 1");
+            let id1 = crate::crypto::raw_public_keys::pqc::derive_peer_id_from_public_key(&pub1);
+            let (pub2, sec2) =
+                crate::crypto::raw_public_keys::pqc::generate_ml_dsa_keypair().expect("keypair 2");
+            let id2 = crate::crypto::raw_public_keys::pqc::derive_peer_id_from_public_key(&pub2);
+            // Order PeerIds so `a` is the retirement follower for `FollowArbiter`.
+            let ((a_pub, a_sec), (b_pub, b_sec)) = if id1.0 < id2.0 {
+                ((pub1, sec1), (pub2, sec2))
+            } else {
+                ((pub2, sec2), (pub1, sec1))
+            };
+
+            let b = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(v4_loopback())
+                    .port_mapping_enabled(false)
+                    .keypair(b_pub, b_sec)
+                    .build()
+                    .expect("b config"),
+            )
+            .await
+            .expect("b binds");
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(v4_loopback())
+                    .port_mapping_enabled(false)
+                    .keypair(a_pub, a_sec)
+                    .migration(MigrationConfig {
+                        auto_migrate: true,
+                        initial_delay: Duration::from_millis(150),
+                        probe_interval: Duration::from_millis(100),
+                        validation_timeout: Duration::from_millis(400),
+                        max_attempts: 10_000,
+                        ..MigrationConfig::default()
+                    })
+                    .build()
+                    .expect("a config"),
+            )
+            .await
+            .expect("a binds");
+            let a_addr = localhost_addr(a.local_addr().expect("a addr"));
+            let c = node(v4_loopback(), None).await;
+            let c_addr = localhost_addr(c.local_addr().expect("c addr"));
+            let c_id = c.peer_id();
+
+            let (target, _dropped, proxy) = filtering_proxy(b_addr, a_addr).await;
+            a.disable_relay_punch.store(true, Ordering::Relaxed);
+            let pumps = [accept_pump(&b), accept_pump(&c), accept_pump(&relay)];
+
+            let (conn, _) = tokio::time::timeout(
+                Duration::from_secs(30),
+                a.connect_with_fallback(
+                    Some(target),
+                    None,
+                    Some(relay_only(relay_addr)),
+                    Some(b_id),
+                ),
+            )
+            .await
+            .expect("relay connect bounded")
+            .expect("relay connect");
+            assert!(matches!(conn.traversal_method, TraversalMethod::Relay));
+            let gen_relayed = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("relayed connection live");
+            assert_eq!(a.active_relay_migrations(), 1);
+
+            // Supersede with a second relayed connection so gen_relayed's initial task exits.
+            a.try_relay_connection(target, relay_addr, Some(b_id), vec![target])
+                .await
+                .expect("second relay dial");
+            let winner = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("winner live");
+            assert_ne!(winner.stable_id(), gen_relayed.stable_id());
+            eventually("superseded relayed migration task exits", || {
+                a.active_relay_migrations() == 0
+            })
+            .await;
+
+            // Kill winner -> WinnerUnavailableFallback restores gen_relayed and respawns migration.
+            let probes_before = a.migration_stats().paths_probed.load(Ordering::Relaxed);
+            winner.close(crate::VarInt::from_u32(0), b"#437-winner-failed");
+            let restored = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("WinnerUnavailableFallback restores gen_relayed");
+            assert_eq!(restored.stable_id(), gen_relayed.stable_id());
+            eventually(
+                "migration task respawns after WinnerUnavailableFallback",
+                || a.active_relay_migrations() == 1,
+            )
+            .await;
+            eventually("respawned migration task resumes probing", || {
+                a.migration_stats().paths_probed.load(Ordering::Relaxed) > probes_before
+            })
+            .await;
+
+            // Supersede again and restore via FollowArbiter -> migration respawns again.
+            a.try_relay_connection(target, relay_addr, Some(b_id), vec![target])
+                .await
+                .expect("third relay dial");
+            eventually("second superseded migration task exits", || {
+                a.active_relay_migrations() == 0
+            })
+            .await;
+            assert_eq!(
+                a.inner.follow_connection(&b_id, gen_relayed.stable_id()),
+                crate::nat_traversal_api::FollowOutcome::Followed
+            );
+            eventually("migration task respawns after FollowArbiter", || {
+                a.active_relay_migrations() == 1
+            })
+            .await;
+
+            a.disconnect(&b_id).await.expect("disconnect b");
+            eventually("relayed migration task stops on disconnect", || {
+                a.active_relay_migrations() == 0
+            })
+            .await;
+
+            // Re-promoting a DIRECT connection must NOT spawn a relay migration task.
+            let d0 =
+                tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(c_addr))
+                    .await
+                    .expect("d0 timeout")
+                    .expect("d0 handshake");
+            let d1 =
+                tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(c_addr))
+                    .await
+                    .expect("d1 timeout")
+                    .expect("d1 handshake");
+            a.inner
+                .add_connection_with_outcome(c_id, d0.clone())
+                .expect("register d0");
+            a.inner
+                .add_connection_with_outcome(c_id, d1.clone())
+                .expect("register d1");
+            d1.close(crate::VarInt::from_u32(0), b"#437-direct-winner-failed");
+            let restored_direct = a
+                .inner
+                .get_connection(&c_id)
+                .expect("lookup")
+                .expect("WinnerUnavailableFallback restores direct gen");
+            assert_eq!(restored_direct.stable_id(), d0.stable_id());
+            let deadline = Instant::now() + WITHIN;
+            loop {
+                if a.connected_peers
+                    .read()
+                    .await
+                    .get(&c_id)
+                    .is_some_and(|peer| matches!(peer.traversal_method, TraversalMethod::Direct))
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "direct promotion must re-register"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(
+                a.active_relay_migrations(),
+                0,
+                "re-promoted direct connection must not spawn relay migration"
+            );
+
+            proxy.abort();
+            for pump in pumps {
+                pump.abort();
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+            c.shutdown().await;
+            relay.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn migration_fallback_respects_auto_migrate_disabled() {
+            let relay = node(v4_loopback(), None).await;
+            let relay_addr = localhost_addr(relay.local_addr().expect("relay addr"));
+            let b = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(v4_loopback())
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("b config"),
+            )
+            .await
+            .expect("b binds");
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(v4_loopback())
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("a config"),
+            )
+            .await
+            .expect("a binds");
+            let a_addr = localhost_addr(a.local_addr().expect("a addr"));
+            let (target, _dropped, proxy) = filtering_proxy(b_addr, a_addr).await;
+            let pumps = [accept_pump(&b), accept_pump(&relay)];
+
+            let (conn, _) = tokio::time::timeout(
+                Duration::from_secs(30),
+                a.connect_with_fallback(
+                    Some(target),
+                    None,
+                    Some(relay_only(relay_addr)),
+                    Some(b_id),
+                ),
+            )
+            .await
+            .expect("relay connect bounded")
+            .expect("relay connect");
+            assert!(matches!(conn.traversal_method, TraversalMethod::Relay));
+            assert_eq!(a.active_relay_migrations(), 0);
+            let gen_relayed = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("relayed connection live");
+
+            a.try_relay_connection(target, relay_addr, Some(b_id), vec![target])
+                .await
+                .expect("second relay dial");
+            let winner = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("winner live");
+            assert_ne!(winner.stable_id(), gen_relayed.stable_id());
+
+            winner.close(crate::VarInt::from_u32(0), b"#437-no-auto-migrate");
+            let restored = a
+                .inner
+                .get_connection(&b_id)
+                .expect("lookup")
+                .expect("WinnerUnavailableFallback restores gen_relayed");
+            assert_eq!(restored.stable_id(), gen_relayed.stable_id());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                a.active_relay_migrations(),
+                0,
+                "auto_migrate=false must not spawn migration on fallback"
+            );
 
             proxy.abort();
             for pump in pumps {
