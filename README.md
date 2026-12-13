@@ -493,6 +493,8 @@ Licensed under either of:
 
 at your option.
 
+Note: Some source files in ant-quic releases before 0.37.0 carried GPLv3 headers by mistake; those stray headers were removed in 0.37.0 and do not change the license. ant-quic has always been, and every release is, licensed under `MIT OR Apache-2.0` at your option, governed by [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and the `license` field in `Cargo.toml`. See [NOTICE](NOTICE) for details.
+
 ## Acknowledgments
 
 - Built on [Quinn](https://github.com/quinn-rs/quinn) QUIC implementation
