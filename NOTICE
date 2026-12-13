@@ -1,0 +1,11 @@
+ant-quic licence notice
+
+ant-quic, maintained by Saorsa Labs Ltd, has always been, and every release
+is, licensed under MIT OR Apache-2.0, at your option.
+
+Some source files in ant-quic releases before 0.37.0 carried GPLv3 licence
+headers by mistake. Those stray headers were removed in 0.37.0 and do not
+change the licence of ant-quic or any release.
+
+The LICENSE-MIT and LICENSE-APACHE files in this repository and the license
+field in Cargo.toml ("MIT OR Apache-2.0") govern.
