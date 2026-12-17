@@ -823,8 +823,11 @@ struct PeerGenerationHistory {
 impl PeerGenerationHistory {
     /// Record `generation` as live and return the previously live generation.
     fn record_live(&mut self, generation: u64) -> Option<u64> {
-        self.closed.retain(|&g| g != generation);
-        self.live.replace(generation)
+        let previous = self.live.replace(generation);
+        if previous != Some(generation) {
+            self.closed.retain(|&g| g != generation);
+        }
+        previous
     }
 
     /// Claim the single `Closed` emission for `generation`.
@@ -3880,38 +3883,42 @@ async fn do_cleanup_connection(
         }
         stop_peer_readers(&mut handles, peer_id)
     };
-    let live_generation = peer_event_generations
-        .read()
-        .get(peer_id)
-        .and_then(|history| history.live);
-    if let Some(generation) = live_generation.filter(|live| stopped_generations.contains(live)) {
-        emit_peer_closed_once(
+
+    let (removed_peer, closed_generation) = {
+        let mut peers = connected_peers.write().await;
+        if if_unroutable && inner.is_peer_connected(peer_id) {
+            return false;
+        }
+        let removed_peer = peers.remove(peer_id);
+        let closed_generation = if lifecycle_snapshot.is_none() {
+            claim_live_generation_closed(
+                peer_event_generations,
+                peer_id,
+                removed_peer.is_some(),
+                &stopped_generations,
+            )
+        } else {
+            None
+        };
+        (removed_peer, closed_generation)
+    };
+
+    if let Some(generation) = closed_generation {
+        emit_peer_lifecycle_event(
             peer_event_tx,
             peer_event_channels,
-            peer_event_generations,
             *peer_id,
-            generation,
-            close_reason,
+            PeerLifecycleEvent::Closed {
+                generation,
+                reason: close_reason,
+            },
         );
     }
 
-    let removed = if if_unroutable {
-        remove_connected_peer_if_unroutable(
-            connected_peers,
-            inner,
-            stats,
-            event_tx,
-            peer_id,
-            reason,
-        )
-        .await
-    } else {
-        remove_connected_peer(connected_peers, stats, event_tx, peer_id, reason).await
-    };
+    let removed =
+        record_connected_peer_removed(stats, event_tx, peer_id, reason, removed_peer).await;
     if removed {
         direct_path_statuses.write().remove(peer_id);
-    }
-    if removed {
         info!("Cleaned up connection for peer {:?}", peer_id);
     }
     removed
@@ -4033,28 +4040,6 @@ async fn remove_connected_peer(
     reason: DisconnectReason,
 ) -> bool {
     let removed = connected_peers.write().await.remove(peer_id);
-    record_connected_peer_removed(stats, event_tx, peer_id, reason, removed).await
-}
-
-/// Remove the outer peer record only while the inner transport remains
-/// unroutable. Holding the outer write lock across the final inner check makes
-/// a concurrent registration land after this removal rather than be erased by
-/// stale cleanup.
-async fn remove_connected_peer_if_unroutable(
-    connected_peers: &RwLock<HashMap<PeerId, PeerConnection>>,
-    inner: &NatTraversalEndpoint,
-    stats: &RwLock<EndpointStats>,
-    event_tx: &broadcast::Sender<P2pEvent>,
-    peer_id: &PeerId,
-    reason: DisconnectReason,
-) -> bool {
-    let removed = {
-        let mut peers = connected_peers.write().await;
-        if inner.is_peer_connected(peer_id) {
-            return false;
-        }
-        peers.remove(peer_id)
-    };
     record_connected_peer_removed(stats, event_tx, peer_id, reason, removed).await
 }
 
@@ -4219,6 +4204,21 @@ fn emit_peer_closed_once(
             PeerLifecycleEvent::Closed { generation, reason },
         );
     }
+}
+
+fn claim_live_generation_closed(
+    peer_event_generations: &PeerGenerationMap,
+    peer_id: &PeerId,
+    removed_peer: bool,
+    stopped_generations: &[u64],
+) -> Option<u64> {
+    let mut generations = peer_event_generations.write();
+    let history = generations.get_mut(peer_id)?;
+    let generation = history.live?;
+    if !removed_peer && !stopped_generations.contains(&generation) {
+        return None;
+    }
+    history.mark_closed(generation).then_some(generation)
 }
 
 fn register_ack_waiter(
@@ -15715,12 +15715,30 @@ mod tests {
     }
 
     #[cfg(feature = "network-discovery")]
+    fn drain_lifecycle_events(
+        events: &mut broadcast::Receiver<(PeerId, PeerLifecycleEvent)>,
+    ) -> Vec<(PeerId, PeerLifecycleEvent)> {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let mut drained = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(event) => drained.push(event),
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        drained
+    }
+
+    #[cfg(feature = "network-discovery")]
     fn count_closed_events(
         events: &mut broadcast::Receiver<(PeerId, PeerLifecycleEvent)>,
         peer_id: PeerId,
         generation: u64,
     ) -> usize {
-        std::iter::from_fn(|| events.try_recv().ok())
+        drain_lifecycle_events(events)
+            .into_iter()
             .filter(|(id, event)| {
                 *id == peer_id
                     && matches!(
@@ -15782,7 +15800,7 @@ mod tests {
             .await
             .expect("reconnect timeout")
             .expect("reconnect");
-        let post_reconnect: Vec<_> = std::iter::from_fn(|| lifecycle.try_recv().ok()).collect();
+        let post_reconnect = drain_lifecycle_events(&mut lifecycle);
         assert!(
             post_reconnect.iter().any(|(id, event)| {
                 *id == b_id
@@ -15876,11 +15894,76 @@ mod tests {
         b.shutdown().await;
     }
 
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reaper_unroutable_cleanup_emits_closed_without_reader_handle() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
+
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+                .await
+                .expect("handshake timeout")
+                .expect("handshake");
+        a.inner
+            .add_connection_with_outcome(b_id, connection.clone())
+            .expect("register");
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        })
+        .await;
+
+        let generation = a
+            .current_connection_generation(&b_id)
+            .expect("live generation");
+        assert!(a.reader_handles.read().await.get(&b_id).is_none());
+        let mut lifecycle = a.subscribe_all_peer_events();
+
+        connection.close(crate::VarInt::from_u32(0), b"transport lost");
+        let removed = do_cleanup_connection(
+            &*a.connected_peers,
+            &*a.inner,
+            &*a.reader_handles,
+            &*a.direct_path_statuses,
+            &*a.stats,
+            &a.event_tx,
+            &a.peer_event_tx,
+            a.peer_event_channels.as_ref(),
+            a.peer_event_generations.as_ref(),
+            a.ack_waiters.as_ref(),
+            &b_id,
+            DisconnectReason::Timeout,
+            ConnectionCloseReason::TimedOut,
+            CleanupScope::IfUnroutable,
+        )
+        .await;
+
+        assert!(removed);
+        assert_eq!(count_closed_events(&mut lifecycle, b_id, generation), 1);
+
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
     #[test]
     fn generation_history_deduplicates_closed_and_allows_repromotion() {
         let mut history = PeerGenerationHistory::default();
         assert_eq!(history.record_live(10), None);
         assert!(history.mark_closed(10));
+        assert!(!history.mark_closed(10));
+
+        assert_eq!(history.record_live(10), Some(10));
         assert!(!history.mark_closed(10));
 
         assert_eq!(history.record_live(11), Some(10));
