@@ -3890,7 +3890,7 @@ async fn do_cleanup_connection(
             return false;
         }
         let removed_peer = peers.remove(peer_id);
-        let closed_generation = if lifecycle_snapshot.is_none() {
+        let closed_generation = if if_unroutable || !inner.is_peer_connected(peer_id) {
             claim_live_generation_closed(
                 peer_event_generations,
                 peer_id,
@@ -15789,12 +15789,19 @@ mod tests {
         .expect("peer removed without reaper");
 
         assert_eq!(count_closed_events(&mut lifecycle, b_id, generation), 1);
-        assert!(collect_broadcast_events(&mut events).iter().any(|event| {
-            matches!(
-                event,
-                P2pEvent::PeerDisconnected { peer_id, .. } if *peer_id == b_id
-            )
-        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(P2pEvent::PeerDisconnected { peer_id, .. }) if peer_id == b_id => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        panic!("event channel closed before PeerDisconnected");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("PeerDisconnected timeout");
 
         tokio::time::timeout(Duration::from_secs(10), a.connect_addr(shim_addr(&b)))
             .await
@@ -15950,6 +15957,180 @@ mod tests {
 
         assert!(removed);
         assert_eq!(count_closed_events(&mut lifecycle, b_id, generation), 1);
+
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn peer_cleanup_emits_closed_for_swept_replacement_generation() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
+
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+                .await
+                .expect("handshake timeout")
+                .expect("handshake");
+        a.inner
+            .add_connection_with_outcome(b_id, connection)
+            .expect("register");
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        })
+        .await;
+
+        let generation = a
+            .current_connection_generation(&b_id)
+            .expect("live generation");
+        let swept_generation = generation + 1;
+        {
+            let mut generations = a.peer_event_generations.write();
+            let history = generations.entry(b_id).or_default();
+            assert_eq!(history.record_live(swept_generation), Some(generation));
+            assert!(history.mark_closed(generation));
+        }
+        let mut lifecycle = a.subscribe_all_peer_events();
+
+        let removed = do_cleanup_connection(
+            &*a.connected_peers,
+            &*a.inner,
+            &*a.reader_handles,
+            &*a.direct_path_statuses,
+            &*a.stats,
+            &a.event_tx,
+            &a.peer_event_tx,
+            a.peer_event_channels.as_ref(),
+            a.peer_event_generations.as_ref(),
+            a.ack_waiters.as_ref(),
+            &b_id,
+            DisconnectReason::Normal,
+            ConnectionCloseReason::LifecycleCleanup,
+            CleanupScope::Peer,
+        )
+        .await;
+
+        assert!(removed);
+        let drained = drain_lifecycle_events(&mut lifecycle);
+        let closed_for = |target: u64| {
+            drained
+                .iter()
+                .filter(|(id, event)| {
+                    *id == b_id
+                        && matches!(
+                            event,
+                            PeerLifecycleEvent::Closed {
+                                generation: closed_gen,
+                                ..
+                            } if *closed_gen == target
+                        )
+                })
+                .count()
+        };
+        assert_eq!(closed_for(swept_generation), 1);
+        assert_eq!(closed_for(generation), 0);
+
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn peer_cleanup_does_not_emit_closed_for_post_sweep_live_replacement() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
+
+        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c1 handshake timeout")
+            .expect("c1 handshake");
+        a.inner
+            .add_connection_with_outcome(b_id, c1)
+            .expect("register c1");
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        })
+        .await;
+        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
+        let mut lifecycle = a.subscribe_all_peer_events();
+
+        let reader_guard = a.reader_handles.write().await;
+        let cleanup_endpoint = Arc::clone(&a);
+        let cleanup = tokio::spawn(async move {
+            cleanup_endpoint
+                .cleanup_connection(&b_id, DisconnectReason::Normal)
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match lifecycle.recv().await {
+                    Ok((id, PeerLifecycleEvent::Closed { generation, .. }))
+                        if id == b_id && generation == gen1 =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        panic!("lifecycle channel closed before gen1 Closed");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("gen1 Closed timeout");
+
+        let c2 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c2 handshake timeout")
+            .expect("c2 handshake");
+        a.inner
+            .add_connection_with_outcome(b_id, c2)
+            .expect("register c2");
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        })
+        .await;
+        let gen2 = a.current_connection_generation(&b_id).expect("gen2");
+        assert_ne!(gen2, gen1);
+
+        drop(reader_guard);
+        tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .expect("cleanup timeout")
+            .expect("cleanup join");
+
+        assert!(a.inner.is_peer_connected(&b_id));
+        assert_eq!(count_closed_events(&mut lifecycle, b_id, gen2), 0);
 
         reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
         a.shutdown().await;
