@@ -28,6 +28,22 @@ fn allow_loopback_from_env() -> bool {
     )
 }
 
+pub(super) const MAX_CONCURRENT_VALIDATIONS: usize = 10;
+pub(super) const MAX_VALIDATION_ATTEMPTS: u32 = 10;
+pub(super) const MIN_VALIDATION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Outcome of attempting to start validation for the next eligible candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NextValidationOutcome {
+    Started {
+        sequence: VarInt,
+        address: SocketAddr,
+    },
+    NoCandidates,
+    CapacityReached,
+    AllDeferred,
+}
+
 /// NAT traversal state for a QUIC connection
 ///
 /// This manages address candidate discovery, validation, and coordination
@@ -2392,47 +2408,162 @@ impl NatTraversalState {
             .filter(|(_, c)| c.state == CandidateState::New)
             .map(|(k, v)| (*k, v))
             .collect();
-        // Sort by priority (higher priority first)
-        candidates.sort_by_key(|(_, candidate)| std::cmp::Reverse(candidate.priority));
+        // Sort deterministically by priority (higher priority first), then sequence
+        candidates.sort_by_key(|(seq, candidate)| (std::cmp::Reverse(candidate.priority), *seq));
         candidates
     }
 
-    /// Start validation for a candidate address with security checks
+    /// Returns true if another concurrent validation can be started
+    pub(super) fn has_validation_capacity(&self) -> bool {
+        self.active_validations.len() < MAX_CONCURRENT_VALIDATIONS
+    }
+
+    /// Returns true if any remote candidate is currently waiting in `New` state
+    pub(super) fn has_pending_validation_candidates(&self) -> bool {
+        self.remote_candidates
+            .values()
+            .any(|c| c.state == CandidateState::New)
+    }
+
+    /// Transition any `New` candidates that have exceeded `MAX_VALIDATION_ATTEMPTS` to `Failed`
+    fn fail_exhausted_candidates(&mut self) {
+        for (seq, candidate) in &mut self.remote_candidates {
+            if candidate.state == CandidateState::New
+                && candidate.attempt_count > MAX_VALIDATION_ATTEMPTS
+            {
+                candidate.state = CandidateState::Failed;
+                self.stats.validations_failed += 1;
+                debug!(
+                    "Marking remote candidate {} (seq {}) as Failed after {} attempts",
+                    candidate.address, seq, candidate.attempt_count
+                );
+            }
+        }
+    }
+
+    /// Select and start validation for the highest-priority eligible `New` candidate.
+    ///
+    /// Handles expected back-pressure cleanly:
+    /// - When the concurrent validation cap is reached, returns `CapacityReached` without
+    ///   mutating or starving candidates or emitting warnings.
+    /// - When a candidate is in retry backoff (`ValidationRetryTooSoon`), skips it and tries
+    ///   the next eligible lower-priority `New` candidate.
+    /// - When a candidate has exceeded `MAX_VALIDATION_ATTEMPTS`, marks it `Failed` and moves on.
+    pub(super) fn try_start_next_validation(
+        &mut self,
+        challenge: u64,
+        now: Instant,
+    ) -> NextValidationOutcome {
+        self.fail_exhausted_candidates();
+
+        if !self.has_pending_validation_candidates() {
+            return NextValidationOutcome::NoCandidates;
+        }
+
+        if !self.has_validation_capacity() {
+            debug!(
+                "NAT traversal validation concurrency cap ({}) reached; deferring pending candidates",
+                MAX_CONCURRENT_VALIDATIONS
+            );
+            return NextValidationOutcome::CapacityReached;
+        }
+
+        let candidates: Vec<(VarInt, SocketAddr)> = self
+            .get_validation_candidates()
+            .into_iter()
+            .map(|(seq, candidate)| (seq, candidate.address))
+            .collect();
+
+        let mut deferred = false;
+
+        for (sequence, address) in candidates {
+            match self.start_validation(sequence, challenge, now) {
+                Ok(()) => return NextValidationOutcome::Started { sequence, address },
+                Err(NatTraversalError::ValidationCapacityReached) => {
+                    return NextValidationOutcome::CapacityReached;
+                }
+                Err(NatTraversalError::MaxValidationAttemptsExceeded) => continue,
+                Err(NatTraversalError::ValidationRetryTooSoon) => {
+                    deferred = true;
+                }
+                Err(e) => {
+                    debug!(
+                        "Skipping candidate {} (seq {}) during validation selection: {}",
+                        address, sequence, e
+                    );
+                }
+            }
+        }
+
+        if deferred {
+            NextValidationOutcome::AllDeferred
+        } else {
+            NextValidationOutcome::NoCandidates
+        }
+    }
+
+    /// Start validation for a candidate address with back-pressure and retry guards
     pub(super) fn start_validation(
         &mut self,
         sequence: VarInt,
         challenge: u64,
         now: Instant,
     ) -> Result<(), NatTraversalError> {
+        let (target_addr, attempt_count, last_attempt) = {
+            let candidate = self
+                .remote_candidates
+                .get_mut(&sequence)
+                .ok_or(NatTraversalError::UnknownCandidate)?;
+            if candidate.state != CandidateState::New {
+                return Err(NatTraversalError::InvalidCandidateState);
+            }
+
+            if candidate.attempt_count > MAX_VALIDATION_ATTEMPTS {
+                candidate.state = CandidateState::Failed;
+                self.stats.validations_failed += 1;
+                debug!(
+                    "Candidate {} (seq {}) exceeded max validation attempts ({}), marked Failed",
+                    candidate.address, sequence, candidate.attempt_count
+                );
+                return Err(NatTraversalError::MaxValidationAttemptsExceeded);
+            }
+
+            (
+                candidate.address,
+                candidate.attempt_count,
+                candidate.last_attempt,
+            )
+        };
+
+        // Back-pressure: limit concurrent validations
+        if self.active_validations.len() >= MAX_CONCURRENT_VALIDATIONS {
+            debug!(
+                "Validation concurrency limit ({}) reached, deferring candidate {} (seq {})",
+                MAX_CONCURRENT_VALIDATIONS, target_addr, sequence
+            );
+            return Err(NatTraversalError::ValidationCapacityReached);
+        }
+
+        // Back-pressure: avoid rapid retries of the same candidate
+        if let Some(last_attempt) = last_attempt {
+            let time_since_last = now.saturating_duration_since(last_attempt);
+            if time_since_last < MIN_VALIDATION_RETRY_INTERVAL {
+                debug!(
+                    "Deferring validation for {} (seq {}): {}ms since last attempt (attempt {})",
+                    target_addr,
+                    sequence,
+                    time_since_last.as_millis(),
+                    attempt_count
+                );
+                return Err(NatTraversalError::ValidationRetryTooSoon);
+            }
+        }
+
+        // Update candidate state
         let candidate = self
             .remote_candidates
             .get_mut(&sequence)
             .ok_or(NatTraversalError::UnknownCandidate)?;
-        if candidate.state != CandidateState::New {
-            return Err(NatTraversalError::InvalidCandidateState);
-        }
-
-        // Security validation: Check for validation abuse patterns
-        if Self::is_validation_suspicious(candidate, now) {
-            self.stats.security_rejections += 1;
-            debug!(
-                "Suspicious validation attempt rejected for address {}",
-                candidate.address
-            );
-            return Err(NatTraversalError::SecurityValidationFailed);
-        }
-
-        // Security validation: Limit concurrent validations
-        if self.active_validations.len() >= 10 {
-            debug!(
-                "Too many concurrent validations, rejecting new validation for {}",
-                candidate.address
-            );
-            return Err(NatTraversalError::SecurityValidationFailed);
-        }
-
-        // Update candidate state
-        let target_addr = candidate.address;
         candidate.state = CandidateState::Validating;
         candidate.attempt_count += 1;
         candidate.last_attempt = Some(now);
@@ -2457,31 +2588,6 @@ impl NatTraversalState {
             target_addr, sequence, challenge
         );
         Ok(())
-    }
-
-    /// Check if a validation request shows suspicious patterns
-    fn is_validation_suspicious(candidate: &AddressCandidate, now: Instant) -> bool {
-        // Check for excessive retry attempts
-        if candidate.attempt_count > 10 {
-            return true;
-        }
-        // Check for rapid retry patterns
-        if let Some(last_attempt) = candidate.last_attempt {
-            let time_since_last = now.duration_since(last_attempt);
-            if time_since_last < Duration::from_millis(100) {
-                return true; // Too frequent attempts
-            }
-        }
-
-        // Check if this candidate was recently failed
-        if candidate.state == CandidateState::Failed {
-            let time_since_discovery = now.duration_since(candidate.discovered_at);
-            if time_since_discovery < Duration::from_secs(60) {
-                return true; // Recently failed, shouldn't retry so soon
-            }
-        }
-
-        false
     }
 
     /// Handle successful validation response
@@ -3241,6 +3347,24 @@ impl NatTraversalState {
             next_timeout = Some(next_timeout.map_or(timeout_at, |t: Instant| t.min(timeout_at)));
         }
 
+        // If validation capacity is available, schedule wake-up for any candidate in retry backoff
+        if self.has_validation_capacity() {
+            for candidate in self.remote_candidates.values() {
+                if candidate.state == CandidateState::New
+                    && candidate.attempt_count <= MAX_VALIDATION_ATTEMPTS
+                {
+                    if let Some(last_attempt) = candidate.last_attempt {
+                        let eligible_at = last_attempt + MIN_VALIDATION_RETRY_INTERVAL;
+                        if eligible_at > now {
+                            next_timeout = Some(
+                                next_timeout.map_or(eligible_at, |t: Instant| t.min(eligible_at)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // Check resource cleanup interval
         if self.resource_manager.should_cleanup(now) {
             // Schedule cleanup soon
@@ -3541,6 +3665,12 @@ pub(crate) enum NatTraversalError {
     NoActiveCoordination,
     /// Security validation failed
     SecurityValidationFailed,
+    /// Concurrent path validation limit reached
+    ValidationCapacityReached,
+    /// Candidate validation retried before minimum backoff interval elapsed
+    ValidationRetryTooSoon,
+    /// Candidate exceeded maximum validation attempts
+    MaxValidationAttemptsExceeded,
     /// Rate limit exceeded
     RateLimitExceeded,
     /// Invalid address format
@@ -3561,6 +3691,9 @@ impl std::fmt::Display for NatTraversalError {
             Self::ChallengeMismatch => write!(f, "challenge mismatch"),
             Self::NoActiveCoordination => write!(f, "no active coordination"),
             Self::SecurityValidationFailed => write!(f, "security validation failed"),
+            Self::ValidationCapacityReached => write!(f, "validation concurrency limit reached"),
+            Self::ValidationRetryTooSoon => write!(f, "validation retry interval not elapsed"),
+            Self::MaxValidationAttemptsExceeded => write!(f, "max validation attempts exceeded"),
             Self::RateLimitExceeded => write!(f, "rate limit exceeded"),
             Self::InvalidAddress => write!(f, "invalid address"),
             Self::SuspiciousCoordination => write!(f, "suspicious coordination request"),
@@ -4789,5 +4922,231 @@ mod tests {
             state.candidate_pairs.len() <= 200,
             "Should handle limit gracefully without panic"
         );
+    }
+
+    #[test]
+    fn issue_2654_saturated_validation_cap_backpressures_without_warn_and_tries_lower_priority_when_slot_frees()
+     {
+        let mut state = NatTraversalState::new(20, Duration::from_secs(30));
+        let now = Instant::now();
+
+        let total_candidates = (MAX_CONCURRENT_VALIDATIONS + 2) as u32;
+        for i in 1..=total_candidates {
+            let seq = VarInt::from_u32(i);
+            let addr = SocketAddr::from(([93, 184, 215, i as u8], 6000 + i as u16));
+            let priority = VarInt::from_u32(1000 - i * 10);
+            state
+                .add_remote_candidate(seq, addr, priority, now)
+                .expect("valid remote candidate should be added");
+        }
+
+        // Saturate active_validations with the top MAX_CONCURRENT_VALIDATIONS candidates.
+        let mut started_challenges = Vec::new();
+        for i in 1..=MAX_CONCURRENT_VALIDATIONS as u32 {
+            let challenge = 10_000 + u64::from(i);
+            let outcome = state.try_start_next_validation(challenge, now);
+            assert_eq!(
+                outcome,
+                NextValidationOutcome::Started {
+                    sequence: VarInt::from_u32(i),
+                    address: SocketAddr::from(([93, 184, 215, i as u8], 6000 + i as u16)),
+                }
+            );
+            started_challenges.push((
+                challenge,
+                SocketAddr::from(([93, 184, 215, i as u8], 6000 + i as u16)),
+            ));
+        }
+        assert_eq!(state.active_validations.len(), MAX_CONCURRENT_VALIDATIONS);
+
+        let seq_11 = VarInt::from_u32(11);
+        let seq_12 = VarInt::from_u32(12);
+
+        // Repeated polls while saturated must back-pressure cleanly without selecting or mutating
+        // remaining New candidates or incrementing security_rejections.
+        for poll_idx in 1..=20u64 {
+            let t = now + Duration::from_millis(poll_idx * 10);
+            assert_eq!(
+                state.try_start_next_validation(20_000 + poll_idx, t),
+                NextValidationOutcome::CapacityReached
+            );
+            assert_eq!(state.remote_candidates[&seq_11].state, CandidateState::New);
+            assert_eq!(state.remote_candidates[&seq_11].attempt_count, 0);
+            assert_eq!(state.remote_candidates[&seq_12].state, CandidateState::New);
+            assert_eq!(state.remote_candidates[&seq_12].attempt_count, 0);
+            assert_eq!(state.stats.security_rejections, 0);
+        }
+
+        // Free one slot and confirm the next lower-priority candidate (seq 11) is started.
+        let (challenge_1, addr_1) = started_challenges[0];
+        let after_slot = now + Duration::from_millis(250);
+        state
+            .handle_validation_success(addr_1, challenge_1, after_slot)
+            .expect("completing active validation frees one slot");
+        assert_eq!(
+            state.try_start_next_validation(30_001, after_slot),
+            NextValidationOutcome::Started {
+                sequence: seq_11,
+                address: SocketAddr::from(([93, 184, 215, 11], 6011)),
+            }
+        );
+        assert_eq!(
+            state.remote_candidates[&seq_11].state,
+            CandidateState::Validating
+        );
+        assert_eq!(state.remote_candidates[&seq_11].attempt_count, 1);
+
+        // Free a second slot and confirm the lowest-priority candidate (seq 12) is started.
+        let (challenge_2, addr_2) = started_challenges[1];
+        state
+            .handle_validation_success(addr_2, challenge_2, after_slot)
+            .expect("completing second active validation frees another slot");
+        assert_eq!(
+            state.try_start_next_validation(30_002, after_slot),
+            NextValidationOutcome::Started {
+                sequence: seq_12,
+                address: SocketAddr::from(([93, 184, 215, 12], 6012)),
+            }
+        );
+        assert_eq!(
+            state.try_start_next_validation(30_003, after_slot),
+            NextValidationOutcome::NoCandidates
+        );
+    }
+
+    #[test]
+    fn issue_2654_retry_too_soon_skips_blocked_candidate_and_tries_next_lower_priority() {
+        let mut state = NatTraversalState::new(20, Duration::from_secs(30));
+        let now = Instant::now();
+
+        let seq_high = VarInt::from_u32(1);
+        let addr_high = SocketAddr::from(([93, 184, 215, 1], 6001));
+        let seq_low = VarInt::from_u32(2);
+        let addr_low = SocketAddr::from(([93, 184, 215, 2], 6002));
+
+        state
+            .add_remote_candidate(seq_high, addr_high, VarInt::from_u32(900), now)
+            .unwrap();
+        state
+            .add_remote_candidate(seq_low, addr_low, VarInt::from_u32(100), now)
+            .unwrap();
+
+        // Simulate seq_high recently attempted so it is in retry backoff.
+        state
+            .remote_candidates
+            .get_mut(&seq_high)
+            .unwrap()
+            .last_attempt = Some(now);
+
+        // At now + 10ms, seq_high is skipped and lower-priority seq_low starts immediately.
+        let t1 = now + Duration::from_millis(10);
+        assert_eq!(
+            state.try_start_next_validation(101, t1),
+            NextValidationOutcome::Started {
+                sequence: seq_low,
+                address: addr_low,
+            }
+        );
+        assert_eq!(state.stats.security_rejections, 0);
+
+        // At now + 20ms, only seq_high remains New and is still in backoff -> AllDeferred,
+        // with get_next_timeout strictly in the future (no busy poll).
+        let t2 = now + Duration::from_millis(20);
+        let expected_eligible_at = now + MIN_VALIDATION_RETRY_INTERVAL;
+        assert_eq!(
+            state.try_start_next_validation(102, t2),
+            NextValidationOutcome::AllDeferred
+        );
+        let timeout = state
+            .get_next_timeout(t2)
+            .expect("backoff wake-up must be scheduled");
+        assert!(timeout > t2);
+        assert!(timeout <= expected_eligible_at);
+
+        // Once the backoff interval elapses, seq_high is eligible and starts.
+        assert_eq!(
+            state.try_start_next_validation(103, expected_eligible_at),
+            NextValidationOutcome::Started {
+                sequence: seq_high,
+                address: addr_high,
+            }
+        );
+    }
+
+    #[test]
+    fn issue_2654_excessive_attempts_marks_candidate_failed_and_advances_to_next() {
+        let mut state = NatTraversalState::new(20, Duration::from_secs(30));
+        let now = Instant::now();
+
+        let seq_exhausted = VarInt::from_u32(1);
+        let addr_exhausted = SocketAddr::from(([93, 184, 215, 1], 6001));
+        let seq_next = VarInt::from_u32(2);
+        let addr_next = SocketAddr::from(([93, 184, 215, 2], 6002));
+        let seq_direct = VarInt::from_u32(3);
+        let addr_direct = SocketAddr::from(([93, 184, 215, 3], 6003));
+
+        state
+            .add_remote_candidate(seq_exhausted, addr_exhausted, VarInt::from_u32(900), now)
+            .unwrap();
+        state
+            .add_remote_candidate(seq_next, addr_next, VarInt::from_u32(100), now)
+            .unwrap();
+        state
+            .add_remote_candidate(seq_direct, addr_direct, VarInt::from_u32(50), now)
+            .unwrap();
+
+        state
+            .remote_candidates
+            .get_mut(&seq_exhausted)
+            .unwrap()
+            .attempt_count = MAX_VALIDATION_ATTEMPTS + 1;
+        state
+            .remote_candidates
+            .get_mut(&seq_direct)
+            .unwrap()
+            .attempt_count = MAX_VALIDATION_ATTEMPTS + 1;
+
+        // try_start_next_validation marks exhausted candidates Failed and starts seq_next.
+        assert_eq!(
+            state.try_start_next_validation(201, now),
+            NextValidationOutcome::Started {
+                sequence: seq_next,
+                address: addr_next,
+            }
+        );
+        assert_eq!(
+            state.remote_candidates[&seq_exhausted].state,
+            CandidateState::Failed
+        );
+        assert_eq!(
+            state.remote_candidates[&seq_direct].state,
+            CandidateState::Failed
+        );
+        assert_eq!(state.stats.validations_failed, 2);
+
+        // Direct start_validation on an over-limit New candidate also transitions it to Failed.
+        let seq_direct_2 = VarInt::from_u32(4);
+        state
+            .add_remote_candidate(
+                seq_direct_2,
+                SocketAddr::from(([93, 184, 215, 4], 6004)),
+                VarInt::from_u32(40),
+                now,
+            )
+            .unwrap();
+        state
+            .remote_candidates
+            .get_mut(&seq_direct_2)
+            .unwrap()
+            .attempt_count = MAX_VALIDATION_ATTEMPTS + 1;
+        assert_eq!(
+            state.start_validation(seq_direct_2, 202, now),
+            Err(NatTraversalError::MaxValidationAttemptsExceeded)
+        );
+        assert_eq!(
+            state.remote_candidates[&seq_direct_2].state,
+            CandidateState::Failed
+        );
+        assert_eq!(state.stats.validations_failed, 3);
     }
 }

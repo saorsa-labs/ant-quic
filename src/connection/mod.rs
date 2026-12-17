@@ -72,7 +72,7 @@ pub(crate) const SEED_LOCAL_CANDIDATES_CAP: usize = 8;
 pub(crate) mod nat_traversal;
 use nat_traversal::NatTraversalState;
 // v0.13.0: NatTraversalRole removed - all nodes are symmetric P2P nodes
-use nat_traversal::{CandidateSource, CandidateState};
+use nat_traversal::{CandidateSource, CandidateState, NextValidationOutcome};
 pub(crate) use nat_traversal::{CoordinationPhase, NatTraversalError};
 
 mod assembler;
@@ -1789,28 +1789,28 @@ impl Connection {
         }
 
         // Priority 3: Regular candidate validation (fallback)
-        let (remote_addr, remote_sequence) = {
-            let nat_traversal = self.nat_traversal.as_ref()?;
-            let candidates = nat_traversal.get_validation_candidates();
-            if candidates.is_empty() {
-                return None;
-            }
-            // Get the highest priority candidate
-            let (sequence, candidate) = candidates[0];
-            (candidate.address, sequence)
-        };
+        if self
+            .nat_traversal
+            .as_ref()
+            .is_none_or(|n| !n.has_pending_validation_candidates())
+        {
+            return None;
+        }
 
         let challenge = self.rng.r#gen::<u64>();
 
-        // Start validation for this candidate
-        if let Err(e) =
-            self.nat_traversal
-                .as_mut()?
-                .start_validation(remote_sequence, challenge, now)
+        // Start validation for the highest-priority eligible candidate, skipping
+        // backed-off or exhausted candidates and backing off cleanly at capacity.
+        let remote_addr = match self
+            .nat_traversal
+            .as_mut()?
+            .try_start_next_validation(challenge, now)
         {
-            warn!("Failed to start NAT traversal validation: {}", e);
-            return None;
-        }
+            NextValidationOutcome::Started { address, .. } => address,
+            NextValidationOutcome::NoCandidates
+            | NextValidationOutcome::CapacityReached
+            | NextValidationOutcome::AllDeferred => return None,
+        };
 
         debug_assert_eq!(
             self.highest_space,
@@ -8006,39 +8006,22 @@ impl Connection {
 
     /// Generate PATH_CHALLENGE frames for NAT traversal candidate validation
     fn generate_nat_traversal_challenges(&mut self, now: Instant) {
-        // Get candidates ready for validation first
-        let candidates: Vec<(VarInt, SocketAddr)> = if let Some(nat_state) = &self.nat_traversal {
-            nat_state
-                .get_validation_candidates()
-                .into_iter()
-                .take(3) // Validate up to 3 candidates in parallel
-                .map(|(seq, candidate)| (seq, candidate.address))
-                .collect()
-        } else {
-            return;
-        };
-
-        if candidates.is_empty() {
-            return;
-        }
-
-        // Now process candidates with mutable access
-        if let Some(nat_state) = &mut self.nat_traversal {
-            for (seq, address) in candidates {
-                // Generate a random challenge token
-                let challenge: u64 = self.rng.r#gen();
-
-                // Start validation for this candidate
-                if let Err(e) = nat_state.start_validation(seq, challenge, now) {
-                    debug!("Failed to start validation for candidate {}: {}", seq, e);
-                    continue;
+        for _ in 0..3 {
+            let challenge: u64 = self.rng.r#gen();
+            let Some(nat_state) = &mut self.nat_traversal else {
+                return;
+            };
+            match nat_state.try_start_next_validation(challenge, now) {
+                NextValidationOutcome::Started { sequence, address } => {
+                    // NAT traversal PATH_CHALLENGE frames are sent via send_nat_traversal_challenge()
+                    trace!(
+                        "Started NAT validation for {} (seq {}) with token {:08x}",
+                        address, sequence, challenge
+                    );
                 }
-
-                // NAT traversal PATH_CHALLENGE frames are sent via send_nat_traversal_challenge()
-                trace!(
-                    "Started NAT validation for {} with token {:08x}",
-                    address, challenge
-                );
+                NextValidationOutcome::NoCandidates
+                | NextValidationOutcome::CapacityReached
+                | NextValidationOutcome::AllDeferred => break,
             }
         }
     }
