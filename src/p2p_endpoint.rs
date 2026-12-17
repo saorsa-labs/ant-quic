@@ -713,16 +713,15 @@ struct PeerHintRecord {
 
 #[derive(Debug)]
 struct ReaderTaskHandle {
-    /// Monotonic id used by the reader-exit handler to locate the exiting task
-    /// within the per-peer vector. A peer may briefly have multiple live QUIC
-    /// connections (simultaneous-open races, coordinated + direct paths
-    /// converging); each has its own reader, uniquely identified by this id.
+    /// Generation of the lifecycle-tracked connection (or `conn_stable_id` fallback for raw readers).
     generation: u64,
     /// The connection's stable id — readers spawned from
     /// `session_connection()` carry `generation = conn_stable_id`, which can
     /// differ from the lifecycle generation after registration; the
     /// reader-liveness probe matches EITHER (F3, #368 r1).
     conn_stable_id: usize,
+    /// Whether this reader belongs to a lifecycle-tracked connection.
+    tracked: bool,
     /// #313: identity of the reader task that owns this connection's reader
     /// slot. Exit events carry it, so only the owning task's exit removes the
     /// handle or runs lifecycle cleanup.
@@ -969,7 +968,7 @@ fn reap_reader_handles(handles: &mut HashMap<PeerId, Vec<ReaderTaskHandle>>) {
 /// aborted and marked Stopping; their records stay until reaped, so no other
 /// reader can be admitted for those connections before they have stopped.
 ///
-/// Returns the generations of the running readers it stopped.
+/// Returns the generations of the tracked running readers it stopped.
 fn stop_peer_readers(
     handles: &mut HashMap<PeerId, Vec<ReaderTaskHandle>>,
     peer_id: &PeerId,
@@ -980,7 +979,9 @@ fn stop_peer_readers(
             handle.state = ReaderOwnerState::Stopping;
             handle.cancel.cancel();
             handle.abort_handle.abort();
-            stopped.push(handle.generation);
+            if handle.tracked {
+                stopped.push(handle.generation);
+            }
         }
     }
     stopped
@@ -1010,6 +1011,8 @@ pub(crate) mod reader_test_hooks {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock};
     use std::time::Duration;
+
+    use super::{PeerGenerationMap, PeerId};
 
     #[derive(Default)]
     pub(crate) struct ReaderHooks {
@@ -1298,6 +1301,121 @@ pub(crate) mod reader_test_hooks {
                 return;
             }
         }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct CleanupClaimHook {
+        paused: AtomicBool,
+        released: AtomicBool,
+        paused_notify: tokio::sync::Notify,
+        release_notify: tokio::sync::Notify,
+    }
+
+    impl CleanupClaimHook {
+        pub(crate) async fn wait_paused(&self) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let notified = self.paused_notify.notified();
+                if self.paused.load(Ordering::SeqCst) {
+                    return;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        pub(crate) fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+            self.release_notify.notify_one();
+        }
+
+        async fn wait_released(&self) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let notified = self.release_notify.notified();
+                if self.released.load(Ordering::SeqCst) {
+                    return;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    static CLEANUP_HOOKS: LazyLock<
+        parking_lot::Mutex<HashMap<(usize, PeerId), Arc<CleanupClaimHook>>>,
+    > = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+    pub(crate) fn arm_cleanup_claim(
+        peer_event_generations: &PeerGenerationMap,
+        peer_id: PeerId,
+    ) -> Arc<CleanupClaimHook> {
+        let hook = Arc::new(CleanupClaimHook::default());
+        let key = (std::ptr::from_ref(peer_event_generations) as usize, peer_id);
+        CLEANUP_HOOKS.lock().insert(key, Arc::clone(&hook));
+        hook
+    }
+
+    pub(crate) fn disarm_cleanup_claim(
+        peer_event_generations: &PeerGenerationMap,
+        peer_id: PeerId,
+    ) {
+        let key = (std::ptr::from_ref(peer_event_generations) as usize, peer_id);
+        if let Some(hook) = CLEANUP_HOOKS.lock().remove(&key) {
+            hook.release();
+        }
+    }
+
+    pub(crate) async fn cleanup_before_claim_point(
+        peer_event_generations: &PeerGenerationMap,
+        peer_id: PeerId,
+    ) {
+        let key = (std::ptr::from_ref(peer_event_generations) as usize, peer_id);
+        let Some(hook) = CLEANUP_HOOKS.lock().remove(&key) else {
+            return;
+        };
+        hook.paused.store(true, Ordering::SeqCst);
+        hook.paused_notify.notify_one();
+        hook.wait_released().await;
+    }
+
+    static REGISTER_PUBLISH_HOOKS: LazyLock<
+        parking_lot::Mutex<HashMap<(usize, PeerId), Arc<CleanupClaimHook>>>,
+    > = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+    pub(crate) fn arm_register_publish(
+        peer_event_generations: &PeerGenerationMap,
+        peer_id: PeerId,
+    ) -> Arc<CleanupClaimHook> {
+        let hook = Arc::new(CleanupClaimHook::default());
+        let key = (std::ptr::from_ref(peer_event_generations) as usize, peer_id);
+        REGISTER_PUBLISH_HOOKS.lock().insert(key, Arc::clone(&hook));
+        hook
+    }
+
+    pub(crate) fn disarm_register_publish(
+        peer_event_generations: &PeerGenerationMap,
+        peer_id: PeerId,
+    ) {
+        let key = (std::ptr::from_ref(peer_event_generations) as usize, peer_id);
+        if let Some(hook) = REGISTER_PUBLISH_HOOKS.lock().remove(&key) {
+            hook.release();
+        }
+    }
+
+    pub(crate) async fn register_before_publish_point(
+        peer_event_generations: &PeerGenerationMap,
+        peer_id: PeerId,
+    ) {
+        let key = (std::ptr::from_ref(peer_event_generations) as usize, peer_id);
+        let Some(hook) = REGISTER_PUBLISH_HOOKS.lock().remove(&key) else {
+            return;
+        };
+        hook.paused.store(true, Ordering::SeqCst);
+        hook.paused_notify.notify_one();
+        hook.wait_released().await;
     }
 }
 
@@ -3861,8 +3979,14 @@ async fn do_cleanup_connection(
         );
     }
 
+    let mut swept_generations = Vec::new();
     if !if_unroutable {
-        let _ = inner.remove_connection_with_reason(peer_id, close_reason);
+        if let Ok(Some(removed_conn)) = inner.remove_connection_with_reason(peer_id, close_reason)
+            && let Some(snapshot) =
+                inner.connection_snapshot_by_stable_id(peer_id, removed_conn.stable_id())
+        {
+            swept_generations.push(snapshot.generation);
+        }
         // #278: `remove_connection_with_reason` tears down only the winner
         // generation. Surviving (superseded) generations stay open with
         // `close_reason() == None` and remain promotable, so a concurrent
@@ -3873,11 +3997,13 @@ async fn do_cleanup_connection(
         // surfaced (x0x#277). Sweep every remaining generation so the peer is
         // unobservable as live before the `connected_peers` removal below.
         let swept = inner.close_all_connection_generations(peer_id, close_reason);
-        if swept > 0 {
+        if !swept.is_empty() {
             info!(
                 "disconnect: closed {} surviving connection generation(s) for peer {:?}",
-                swept, peer_id
+                swept.len(),
+                peer_id
             );
+            swept_generations.extend(swept);
         }
     }
 
@@ -3914,26 +4040,50 @@ async fn do_cleanup_connection(
         stop_peer_readers(&mut handles, peer_id)
     };
 
-    let (removed_peer, closed_generation) = {
+    let (removed_peer, closed_generations) = {
         let mut peers = connected_peers.write().await;
         if if_unroutable && inner.is_peer_connected(peer_id) {
+            let claimed: Vec<u64> = if stopped_generations.is_empty() {
+                Vec::new()
+            } else {
+                let mut generations = peer_event_generations.write();
+                let history = generations.entry(*peer_id).or_default();
+                stopped_generations
+                    .iter()
+                    .copied()
+                    .filter(|&generation| history.mark_closed(generation))
+                    .collect()
+            };
+            drop(peers);
+            for generation in claimed {
+                emit_peer_lifecycle_event(
+                    peer_event_tx,
+                    peer_event_channels,
+                    *peer_id,
+                    PeerLifecycleEvent::Closed {
+                        generation,
+                        reason: close_reason,
+                    },
+                );
+            }
             return false;
         }
         let removed_peer = peers.remove(peer_id);
-        let closed_generation = if if_unroutable || !inner.is_peer_connected(peer_id) {
-            claim_live_generation_closed(
-                peer_event_generations,
-                peer_id,
-                removed_peer.is_some(),
-                &stopped_generations,
-            )
-        } else {
-            None
-        };
-        (removed_peer, closed_generation)
+        #[cfg(all(test, feature = "network-discovery"))]
+        reader_test_hooks::cleanup_before_claim_point(peer_event_generations, *peer_id).await;
+        let closed_generations = claim_live_generation_closed(
+            inner,
+            peer_event_generations,
+            peer_id,
+            removed_peer.is_some(),
+            if_unroutable,
+            &swept_generations,
+            &stopped_generations,
+        );
+        (removed_peer, closed_generations)
     };
 
-    if let Some(generation) = closed_generation {
+    for generation in closed_generations {
         emit_peer_lifecycle_event(
             peer_event_tx,
             peer_event_channels,
@@ -4269,18 +4419,39 @@ fn emit_peer_closing_and_closed_once(
 }
 
 fn claim_live_generation_closed(
+    inner: &NatTraversalEndpoint,
     peer_event_generations: &PeerGenerationMap,
     peer_id: &PeerId,
     removed_peer: bool,
+    if_unroutable: bool,
+    swept_generations: &[u64],
     stopped_generations: &[u64],
-) -> Option<u64> {
+) -> Vec<u64> {
     let mut generations = peer_event_generations.write();
-    let history = generations.get_mut(peer_id)?;
-    let generation = history.live?;
-    if !removed_peer && !stopped_generations.contains(&generation) {
-        return None;
+    let still_connected = inner.is_peer_connected(peer_id);
+    let dead_stopped = if if_unroutable || !still_connected {
+        stopped_generations
+    } else {
+        &[]
+    };
+    let mut claimed = Vec::new();
+    if !swept_generations.is_empty() || !dead_stopped.is_empty() {
+        let history = generations.entry(*peer_id).or_default();
+        for &generation in swept_generations.iter().chain(dead_stopped.iter()) {
+            if history.mark_closed(generation) {
+                claimed.push(generation);
+            }
+        }
     }
-    history.mark_closed(generation).then_some(generation)
+    if !still_connected
+        && let Some(history) = generations.get_mut(peer_id)
+        && let Some(generation) = history.live
+        && (removed_peer || stopped_generations.contains(&generation))
+        && history.mark_closed(generation)
+    {
+        claimed.push(generation);
+    }
+    claimed
 }
 
 fn sweep_orphan_connections(
@@ -9923,6 +10094,13 @@ impl P2pEndpoint {
         )
         .await;
 
+        #[cfg(all(test, feature = "network-discovery"))]
+        reader_test_hooks::register_before_publish_point(
+            self.peer_event_generations.as_ref(),
+            peer_conn.peer_id,
+        )
+        .await;
+
         if let Some(snapshot) = self.live_connection_snapshot(&peer_conn.peer_id) {
             let mut spawn_watcher = false;
             let lifecycle_events = {
@@ -14604,6 +14782,7 @@ impl P2pEndpoint {
         handles.entry(peer_id).or_default().push(ReaderTaskHandle {
             generation,
             conn_stable_id,
+            tracked,
             owner_id,
             state: ReaderOwnerState::Running,
             exit_sent,
@@ -16481,6 +16660,331 @@ mod tests {
         reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cleanup_rechecks_live_connection_under_generation_lock() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
+
+        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c1 handshake timeout")
+            .expect("c1 handshake");
+        let c2 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c2 handshake timeout")
+            .expect("c2 handshake");
+
+        a.inner
+            .add_connection_with_outcome(b_id, c1.clone())
+            .expect("register c1");
+        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
+
+        let peer_conn = PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        };
+        let stats_guard = a.stats.write().await;
+        let register_endpoint = Arc::clone(&a);
+        let in_flight_register = tokio::spawn(async move {
+            register_endpoint.register_connected_peer(peer_conn).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !a.connected_peers.read().await.contains_key(&b_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("register_connected_peer store timeout");
+
+        c1.close(crate::VarInt::from_u32(0), b"transport lost");
+        assert!(!a.inner.is_peer_connected(&b_id));
+
+        let mut lifecycle = a.subscribe_all_peer_events();
+        let hook = reader_test_hooks::arm_cleanup_claim(a.peer_event_generations.as_ref(), b_id);
+        let cleanup_endpoint = Arc::clone(&a);
+        let cleanup = tokio::spawn(async move {
+            do_cleanup_connection(
+                &*cleanup_endpoint.connected_peers,
+                &*cleanup_endpoint.inner,
+                &*cleanup_endpoint.reader_handles,
+                &*cleanup_endpoint.direct_path_statuses,
+                &*cleanup_endpoint.stats,
+                &cleanup_endpoint.event_tx,
+                &cleanup_endpoint.peer_event_tx,
+                cleanup_endpoint.peer_event_channels.as_ref(),
+                cleanup_endpoint.peer_event_generations.as_ref(),
+                cleanup_endpoint.ack_waiters.as_ref(),
+                &b_id,
+                DisconnectReason::Timeout,
+                ConnectionCloseReason::TimedOut,
+                CleanupScope::IfUnroutable,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), hook.wait_paused())
+            .await
+            .expect("cleanup pause timeout");
+
+        a.inner
+            .add_connection_with_outcome(b_id, c2.clone())
+            .expect("register c2");
+        let gen2 = a.current_connection_generation(&b_id).expect("gen2");
+        assert_ne!(gen2, gen1);
+
+        drop(stats_guard);
+        tokio::time::timeout(Duration::from_secs(5), in_flight_register)
+            .await
+            .expect("register_connected_peer timeout")
+            .expect("register_connected_peer join");
+
+        assert_eq!(
+            a.peer_event_generations
+                .read()
+                .get(&b_id)
+                .and_then(|history| history.live),
+            Some(gen2)
+        );
+
+        hook.release();
+        let removed = tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .expect("cleanup timeout")
+            .expect("cleanup join");
+
+        assert!(removed);
+        assert!(a.inner.is_peer_connected(&b_id));
+        assert_eq!(count_closed_events(&mut lifecycle, b_id, gen2), 0);
+        {
+            let generations = a.peer_event_generations.read();
+            let history = generations.get(&b_id).expect("history present");
+            assert_eq!(history.live, Some(gen2));
+            assert!(!history.closed.contains(&gen2));
+        }
+
+        reader_test_hooks::disarm_cleanup_claim(a.peer_event_generations.as_ref(), b_id);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cleanup_claims_unpublished_tracked_generations_from_reader_abort_and_sweep() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
+
+        // Part A: reader aborted by `stop_peer_readers` before `register_connected_peer`
+        // publishes `history.live` still emits `Closed` once and stays closed.
+        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c1 handshake timeout")
+            .expect("c1 handshake");
+        let stable_1 = c1.stable_id();
+        let hooks = reader_test_hooks::arm(a.reader_hooks_key(), stable_1);
+        hooks.pause_first_attempt_loop.store(true, Ordering::SeqCst);
+
+        a.inner
+            .add_connection_with_outcome(b_id, c1.clone())
+            .expect("register c1");
+        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            a.spawn_reader_task(b_id, c1.clone()),
+        )
+        .await
+        .expect("spawn_reader_task timeout");
+
+        let peer_conn = PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        };
+        let register_hook =
+            reader_test_hooks::arm_register_publish(a.peer_event_generations.as_ref(), b_id);
+        let register_endpoint = Arc::clone(&a);
+        let in_flight_register = tokio::spawn(async move {
+            register_endpoint.register_connected_peer(peer_conn).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), register_hook.wait_paused())
+            .await
+            .expect("register_connected_peer pause timeout");
+
+        let has_peer = tokio::time::timeout(Duration::from_secs(5), a.connected_peers.read())
+            .await
+            .expect("connected_peers read timeout")
+            .contains_key(&b_id);
+        assert!(has_peer);
+        assert!(a.peer_event_generations.read().get(&b_id).is_none());
+        let mut lifecycle = a.subscribe_all_peer_events();
+
+        c1.close(crate::VarInt::from_u32(0), b"transport lost");
+        let removed = tokio::time::timeout(
+            Duration::from_secs(5),
+            do_cleanup_connection(
+                &*a.connected_peers,
+                &*a.inner,
+                &*a.reader_handles,
+                &*a.direct_path_statuses,
+                &*a.stats,
+                &a.event_tx,
+                &a.peer_event_tx,
+                a.peer_event_channels.as_ref(),
+                a.peer_event_generations.as_ref(),
+                a.ack_waiters.as_ref(),
+                &b_id,
+                DisconnectReason::Timeout,
+                ConnectionCloseReason::TimedOut,
+                CleanupScope::IfUnroutable,
+            ),
+        )
+        .await
+        .expect("part A cleanup timeout");
+
+        assert!(removed);
+        assert_eq!(count_closed_events(&mut lifecycle, b_id, gen1), 1);
+        {
+            let mut generations = a.peer_event_generations.write();
+            let history = generations.get_mut(&b_id).expect("history present");
+            assert!(history.closed.contains(&gen1));
+            assert_eq!(history.live, None);
+            assert_eq!(history.record_live(gen1), LiveGenerationUpdate::Unchanged);
+        }
+
+        register_hook.release();
+        tokio::time::timeout(Duration::from_secs(5), in_flight_register)
+            .await
+            .expect("register_connected_peer timeout")
+            .expect("register_connected_peer join");
+        reader_test_hooks::disarm_register_publish(a.peer_event_generations.as_ref(), b_id);
+
+        let post_part_a = drain_lifecycle_events(&mut lifecycle);
+        assert!(
+            !post_part_a.iter().any(|(id, event)| {
+                *id == b_id
+                    && matches!(
+                        event,
+                        PeerLifecycleEvent::Established { .. }
+                            | PeerLifecycleEvent::Replaced { .. }
+                            | PeerLifecycleEvent::Closed { .. }
+                    )
+            }),
+            "aborted unpublished generation must not publish Established/Replaced/Closed: {post_part_a:?}"
+        );
+        reader_test_hooks::disarm(a.reader_hooks_key(), stable_1);
+
+        // Part B: unpublished surviving generation swept by `close_all_connection_generations`
+        // under `CleanupScope::Peer` still emits `Closed` once and stays closed.
+        let c2 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c2 handshake timeout")
+            .expect("c2 handshake");
+        let c3 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c3 handshake timeout")
+            .expect("c3 handshake");
+
+        a.inner
+            .add_connection_with_outcome(b_id, c2.clone())
+            .expect("register c2");
+        let gen2 = a.current_connection_generation(&b_id).expect("gen2");
+        a.inner
+            .add_connection_with_outcome(b_id, c3.clone())
+            .expect("register c3");
+        let gen3 = a.current_connection_generation(&b_id).expect("gen3");
+        assert_ne!(gen3, gen2);
+
+        let c2_snapshot = a
+            .inner
+            .connection_snapshot_by_stable_id(&b_id, c2.stable_id())
+            .expect("c2 snapshot");
+        assert_eq!(c2_snapshot.generation, gen2);
+        assert!(matches!(
+            c2_snapshot.state,
+            crate::connection_lifecycle::ConnectionLifecycleState::Superseded { .. }
+        ));
+
+        let _ = drain_lifecycle_events(&mut lifecycle);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            do_cleanup_connection(
+                &*a.connected_peers,
+                &*a.inner,
+                &*a.reader_handles,
+                &*a.direct_path_statuses,
+                &*a.stats,
+                &a.event_tx,
+                &a.peer_event_tx,
+                a.peer_event_channels.as_ref(),
+                a.peer_event_generations.as_ref(),
+                a.ack_waiters.as_ref(),
+                &b_id,
+                DisconnectReason::Normal,
+                ConnectionCloseReason::LifecycleCleanup,
+                CleanupScope::Peer,
+            ),
+        )
+        .await
+        .expect("part B cleanup timeout");
+
+        assert!(c2.close_reason().is_some());
+        assert!(c3.close_reason().is_some());
+        let drained = drain_lifecycle_events(&mut lifecycle);
+        let closed_for = |target: u64| {
+            drained
+                .iter()
+                .filter(|(id, event)| {
+                    *id == b_id
+                        && matches!(
+                            event,
+                            PeerLifecycleEvent::Closed {
+                                generation,
+                                ..
+                            } if *generation == target
+                        )
+                })
+                .count()
+        };
+        assert_eq!(closed_for(gen2), 1, "drained={drained:?}");
+        assert_eq!(closed_for(gen3), 1, "drained={drained:?}");
+        {
+            let mut generations = a.peer_event_generations.write();
+            let history = generations.get_mut(&b_id).expect("history present");
+            assert!(history.closed.contains(&gen2));
+            assert!(history.closed.contains(&gen3));
+            assert_eq!(history.record_live(gen2), LiveGenerationUpdate::Unchanged);
+            assert_eq!(history.live, None);
+        }
+
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
+        tokio::time::timeout(Duration::from_secs(5), a.shutdown())
+            .await
+            .expect("a shutdown timeout");
+        tokio::time::timeout(Duration::from_secs(5), b.shutdown())
+            .await
+            .expect("b shutdown timeout");
     }
 
     #[test]
@@ -24997,6 +25501,7 @@ mod tests {
                 vec![ReaderTaskHandle {
                     generation: 1,
                     conn_stable_id: 0,
+                    tracked: true,
                     owner_id: 0,
                     state: ReaderOwnerState::Running,
                     exit_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -25255,6 +25760,7 @@ mod tests {
                 vec![ReaderTaskHandle {
                     generation: 1,
                     conn_stable_id: 0,
+                    tracked: true,
                     owner_id: 0,
                     state: ReaderOwnerState::Running,
                     exit_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
