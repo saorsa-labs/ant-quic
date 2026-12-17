@@ -560,6 +560,56 @@ pub(crate) struct ConnectionLifecycleSnapshot {
     pub origin: ConnectionOrigin,
 }
 
+#[derive(Default)]
+struct ConnectionLifecycleTable {
+    entries: HashMap<PeerId, Vec<TrackedConnection>>,
+    latest_live_generation: HashMap<PeerId, u64>,
+}
+
+impl ConnectionLifecycleTable {
+    fn winner_generation(&self, peer_id: &PeerId) -> Option<u64> {
+        self.entries
+            .get(peer_id)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.state, ConnectionLifecycleState::Live) && entry.is_open()
+                    })
+                    .map(|entry| entry.generation)
+                    .max()
+            })
+            .or_else(|| self.latest_live_generation.get(peer_id).copied())
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.latest_live_generation.clear();
+    }
+}
+
+impl std::ops::Deref for ConnectionLifecycleTable {
+    type Target = HashMap<PeerId, Vec<TrackedConnection>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for ConnectionLifecycleTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl std::ops::Index<&PeerId> for ConnectionLifecycleTable {
+    type Output = Vec<TrackedConnection>;
+
+    fn index(&self, peer_id: &PeerId) -> &Self::Output {
+        &self.entries[peer_id]
+    }
+}
+
 /// #368 F6 test helper: build a tracked lifecycle entry with an explicit
 /// generation and establishment time (0 = aged past every grace).
 #[cfg(all(test, feature = "network-discovery"))]
@@ -1780,7 +1830,7 @@ pub struct NatTraversalEndpoint {
     connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
     /// Lifecycle state for all tracked connections, including superseded/closed
     /// entries retained briefly for diagnostics and deterministic replacement.
-    connection_lifecycle: Arc<ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>>,
+    connection_lifecycle: Arc<ParkingRwLock<ConnectionLifecycleTable>>,
     /// #368: reader-liveness probe installed by the p2p layer (which owns
     /// reader_handles). `(&PeerId, generation) -> true` when a live,
     /// non-cancelled reader exists for that generation. Consulted at
@@ -3407,7 +3457,7 @@ impl NatTraversalEndpoint {
             pending_accepts: Arc::new(ParkingMutex::new(std::collections::VecDeque::new())),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             connections: Arc::new(dashmap::DashMap::new()),
-            connection_lifecycle: Arc::new(ParkingRwLock::new(HashMap::new())),
+            connection_lifecycle: Arc::new(ParkingRwLock::new(ConnectionLifecycleTable::default())),
             reader_liveness_probe: ParkingRwLock::new(None),
             generation_promoted_hook: ParkingRwLock::new(None),
             connection_promoted_tx: ParkingRwLock::new(None),
@@ -4026,7 +4076,7 @@ impl NatTraversalEndpoint {
             pending_accepts: Arc::new(ParkingMutex::new(std::collections::VecDeque::new())),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             connections: Arc::new(dashmap::DashMap::new()),
-            connection_lifecycle: Arc::new(ParkingRwLock::new(HashMap::new())),
+            connection_lifecycle: Arc::new(ParkingRwLock::new(ConnectionLifecycleTable::default())),
             reader_liveness_probe: ParkingRwLock::new(None),
             generation_promoted_hook: ParkingRwLock::new(None),
             connection_promoted_tx: ParkingRwLock::new(None),
@@ -6444,7 +6494,7 @@ impl NatTraversalEndpoint {
     fn materialize_authenticated_connection(
         local_peer_id: PeerId,
         connections: &dashmap::DashMap<PeerId, InnerConnection>,
-        connection_lifecycle: &ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>,
+        connection_lifecycle: &ParkingRwLock<ConnectionLifecycleTable>,
         next_connection_generation: &AtomicU64,
         emitted_established_events: &dashmap::DashSet<PeerId>,
         shutting_down: &AtomicBool,
@@ -7478,7 +7528,7 @@ impl NatTraversalEndpoint {
         shutdown: Arc<AtomicBool>,
         event_tx: PollEventQueue,
         connections: Arc<dashmap::DashMap<PeerId, InnerConnection>>,
-        connection_lifecycle: Arc<ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>>,
+        connection_lifecycle: Arc<ParkingRwLock<ConnectionLifecycleTable>>,
         next_connection_generation: Arc<AtomicU64>,
         local_peer_id: Arc<ParkingRwLock<PeerId>>,
         emitted_events: Arc<dashmap::DashSet<PeerId>>,
@@ -9421,7 +9471,7 @@ impl NatTraversalEndpoint {
     fn register_connection_lifecycle_parts(
         local_peer_id: PeerId,
         connections: &dashmap::DashMap<PeerId, InnerConnection>,
-        connection_lifecycle: &ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>,
+        connection_lifecycle: &ParkingRwLock<ConnectionLifecycleTable>,
         next_connection_generation: &AtomicU64,
         emitted_established_events: &dashmap::DashSet<PeerId>,
         shutting_down: &AtomicBool,
@@ -9459,7 +9509,7 @@ impl NatTraversalEndpoint {
     fn register_connection_with_policy_parts(
         local_peer_id: PeerId,
         connections: &dashmap::DashMap<PeerId, InnerConnection>,
-        connection_lifecycle: &ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>,
+        connection_lifecycle: &ParkingRwLock<ConnectionLifecycleTable>,
         next_connection_generation: &AtomicU64,
         emitted_established_events: &dashmap::DashSet<PeerId>,
         shutting_down: &AtomicBool,
@@ -9565,7 +9615,8 @@ impl NatTraversalEndpoint {
                 // lifecycle write lock.
                 gate.wait_for_release();
             }
-            let entries = lifecycle.entry(peer_id).or_default();
+            let table = &mut *lifecycle;
+            let entries = table.entries.entry(peer_id).or_default();
             // #277 (x0x#510): a lifecycle-Live entry whose connection is
             // dead at the transport level must never win the
             // simultaneous-open tiebreaker — it would reject and close the
@@ -9635,6 +9686,9 @@ impl NatTraversalEndpoint {
                         );
                         connections.insert(peer_id, connection.clone());
                     }
+                    table
+                        .latest_live_generation
+                        .insert(peer_id, existing_generation);
                     return (
                         ConnectionRegistrationOutcome::Live {
                             generation: existing_generation,
@@ -9752,6 +9806,7 @@ impl NatTraversalEndpoint {
                     generation,
                 );
                 connections.insert(peer_id, connection.clone());
+                table.latest_live_generation.insert(peer_id, generation);
                 // A raw winner-map insert never cleared the emitted set; keep
                 // the established-event behaviour of those paths unchanged.
                 if origin == ConnectionOrigin::Registered {
@@ -9920,13 +9975,12 @@ impl NatTraversalEndpoint {
             .map(TrackedConnection::snapshot)
     }
 
-    pub(crate) fn with_live_connection_snapshot<R>(
+    fn live_connection_snapshot_locked(
         &self,
+        lifecycle: &ConnectionLifecycleTable,
         peer_id: &PeerId,
-        f: impl FnOnce(Option<ConnectionLifecycleSnapshot>) -> R,
-    ) -> R {
-        let lifecycle = self.connection_lifecycle.read();
-        let snapshot = lifecycle.get(peer_id).and_then(|entries| {
+    ) -> Option<ConnectionLifecycleSnapshot> {
+        lifecycle.get(peer_id).and_then(|entries| {
             let winner_stable_id = self
                 .connections
                 .get(peer_id)
@@ -9944,8 +9998,39 @@ impl NatTraversalEndpoint {
                 })
                 .max_by_key(|entry| entry.generation)
                 .map(TrackedConnection::snapshot)
-        });
+        })
+    }
+
+    pub(crate) fn with_live_connection_snapshot<R>(
+        &self,
+        peer_id: &PeerId,
+        f: impl FnOnce(Option<ConnectionLifecycleSnapshot>) -> R,
+    ) -> R {
+        let lifecycle = self.connection_lifecycle.read();
+        let snapshot = self.live_connection_snapshot_locked(&lifecycle, peer_id);
         f(snapshot)
+    }
+
+    pub(crate) fn with_lifecycle_winner_generation<R>(
+        &self,
+        peer_id: &PeerId,
+        f: impl FnOnce(Option<u64>) -> R,
+    ) -> R {
+        let lifecycle = self.connection_lifecycle.read();
+        f(lifecycle.winner_generation(peer_id))
+    }
+
+    pub(crate) fn with_live_connection_state<R>(
+        &self,
+        peer_id: &PeerId,
+        f: impl FnOnce(Option<ConnectionLifecycleSnapshot>, Option<u64>) -> R,
+    ) -> R {
+        let lifecycle = self.connection_lifecycle.read();
+        let snapshot = self.live_connection_snapshot_locked(&lifecycle, peer_id);
+        let winner_generation = snapshot
+            .map(|snap| snap.generation)
+            .or_else(|| lifecycle.winner_generation(peer_id));
+        f(snapshot, winner_generation)
     }
 
     pub(crate) fn recent_close_reason_for_peer(
@@ -10599,7 +10684,8 @@ impl NatTraversalEndpoint {
             if self.shutdown.load(Ordering::Relaxed) {
                 return FollowOutcome::NotEligible("shutting down");
             }
-            let Some(entries) = lifecycle.get_mut(peer_id) else {
+            let table = &mut *lifecycle;
+            let Some(entries) = table.entries.get_mut(peer_id) else {
                 return FollowOutcome::NotEligible("no lifecycle entries");
             };
             let Some(target_index) = entries
@@ -10656,6 +10742,9 @@ impl NatTraversalEndpoint {
                 "connection lifecycle transition"
             );
             target.become_live();
+            table
+                .latest_live_generation
+                .insert(*peer_id, target_generation);
             if let Some(hook) = self.generation_promoted_hook.read().as_ref() {
                 hook(peer_id, target_generation);
             }
@@ -10877,7 +10966,8 @@ impl NatTraversalEndpoint {
         if self.shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let entries = lifecycle.get_mut(peer_id)?;
+        let table = &mut *lifecycle;
+        let entries = table.entries.get_mut(peer_id)?;
         if let Some(exiting_stable_id) = exiting_stable_id {
             entries.retain(|entry| entry.stable_id() != exiting_stable_id);
         }
@@ -11032,6 +11122,9 @@ impl NatTraversalEndpoint {
                 .get(peer_id)
                 .is_some_and(|current| current.stable_id() == replacement_stable_id)
         {
+            table
+                .latest_live_generation
+                .insert(*peer_id, replacement_generation);
             let connection = candidate.connection.clone();
             drop(lifecycle);
             self.finalize_orphan_closures(peer_id, orphan_closures);
@@ -11048,6 +11141,9 @@ impl NatTraversalEndpoint {
             replacement_stable_id,
             replacement_generation,
         );
+        table
+            .latest_live_generation
+            .insert(*peer_id, replacement_generation);
         let replacement = &mut entries[replacement_index];
         if matches!(replacement.state, ConnectionLifecycleState::Retiring { .. }) {
             // #313 round 2 (P1-1, P1-3): this promotion ends a retirement
@@ -12286,6 +12382,11 @@ impl NatTraversalEndpoint {
     pub(crate) fn seed_winner_for_test(&self, peer_id: PeerId, entry: TrackedConnection) {
         let mut lifecycle = self.connection_lifecycle.write();
         self.connections.insert(peer_id, entry.connection.clone());
+        if matches!(entry.state, ConnectionLifecycleState::Live) {
+            lifecycle
+                .latest_live_generation
+                .insert(peer_id, entry.generation);
+        }
         lifecycle.insert(peer_id, vec![entry]);
     }
 
@@ -15169,7 +15270,7 @@ impl NatTraversalEndpoint {
         // re-checked under the lifecycle write lock (linearized against the
         // shutdown sweep).
         shutdown_flag: Arc<AtomicBool>,
-        sweep_lock_source: Arc<ParkingRwLock<HashMap<PeerId, Vec<TrackedConnection>>>>,
+        sweep_lock_source: Arc<ParkingRwLock<ConnectionLifecycleTable>>,
         // #313: the p2p layer's reader-adoption receiver (see `ReaderAdoption`).
         reader_adoption_tx: Option<mpsc::UnboundedSender<ReaderAdoption>>,
         // #313 R1: the lifecycle registration inputs.
