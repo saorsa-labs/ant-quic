@@ -9928,7 +9928,7 @@ impl P2pEndpoint {
         peer_conn: PeerConnection,
         expected_stable_id: Option<usize>,
     ) -> bool {
-        let (previous, snapshot_events) = {
+        let (previous, watcher_stable_id) = {
             let mut peers = self.connected_peers.write().await;
             let snapshot_events =
                 self.inner
@@ -9987,7 +9987,16 @@ impl P2pEndpoint {
                 return false;
             }
             let previous = peers.insert(peer_conn.peer_id, peer_conn.clone());
-            (previous, snapshot_events)
+            let mut watcher_stable_id = None;
+            if let Some((snapshot, spawn_watcher, lifecycle_events)) = snapshot_events {
+                for event in lifecycle_events {
+                    self.emit_peer_lifecycle_event(peer_conn.peer_id, event);
+                }
+                if spawn_watcher {
+                    watcher_stable_id = Some(snapshot.stable_id);
+                }
+            }
+            (previous, watcher_stable_id)
         };
 
         record_connection_established(
@@ -9998,17 +10007,11 @@ impl P2pEndpoint {
         )
         .await;
 
-        if let Some((snapshot, spawn_watcher, lifecycle_events)) = snapshot_events {
-            for event in lifecycle_events {
-                self.emit_peer_lifecycle_event(peer_conn.peer_id, event);
-            }
-
-            if spawn_watcher
-                && let Ok(Some(live_conn)) = self.inner.get_connection(&peer_conn.peer_id)
-                && live_conn.stable_id() == snapshot.stable_id
-            {
-                self.spawn_path_migration_watcher(peer_conn.peer_id, live_conn);
-            }
+        if let Some(stable_id) = watcher_stable_id
+            && let Ok(Some(live_conn)) = self.inner.get_connection(&peer_conn.peer_id)
+            && live_conn.stable_id() == stable_id
+        {
+            self.spawn_path_migration_watcher(peer_conn.peer_id, live_conn);
         }
 
         if peer_conn.remote_addr.as_socket_addr().is_some() {
@@ -16717,10 +16720,10 @@ mod tests {
             loop {
                 let done = {
                     let handles = a.reader_handles.read().await;
-                    !handles.get(&b_id).is_some_and(|entries| {
-                        entries.iter().any(|handle| {
-                            handle.conn_stable_id == stable_id
-                                && handle.state != ReaderOwnerState::Exited
+                    handles.get(&b_id).is_none_or(|entries| {
+                        entries.iter().all(|handle| {
+                            handle.conn_stable_id != stable_id
+                                || handle.state == ReaderOwnerState::Exited
                         })
                     })
                 };
@@ -16776,6 +16779,71 @@ mod tests {
             post_register_gen1_closed, 0,
             "post_register={post_register:?}"
         );
+
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn register_connected_peer_emits_established_before_stats_lock() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
+
+        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+            .await
+            .expect("c1 handshake timeout")
+            .expect("c1 handshake");
+        a.inner
+            .add_connection_with_outcome(b_id, c1)
+            .expect("register c1");
+        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
+        let mut lifecycle = a.subscribe_all_peer_events();
+
+        let peer_conn = PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        };
+
+        let stats_guard = a.stats.write().await;
+        let a_reg = Arc::clone(&a);
+        let reg_task = tokio::spawn(async move {
+            a_reg.register_connected_peer(peer_conn).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match lifecycle.recv().await {
+                    Ok((id, PeerLifecycleEvent::Established { generation }))
+                        if id == b_id && generation == gen1 =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        panic!("lifecycle channel closed before gen1 Established");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Established must be emitted before awaiting stats lock");
+
+        drop(stats_guard);
+        tokio::time::timeout(Duration::from_secs(5), reg_task)
+            .await
+            .expect("register task timeout")
+            .expect("register task");
 
         reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
         a.shutdown().await;
