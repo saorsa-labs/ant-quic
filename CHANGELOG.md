@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.4] - 2026-12-17
+
+### Fixed
+
+- **`PeerLifecycleEvent::Closed` is emitted exactly once per lost connection generation (#452, #453).** A read that retired a dead connection first, the 30 s stale-connection reaper and peer-scope teardown could each drop the `Closed` for a generation, and a re-registered peer could get a second `Closed` for an old generation, which made consumers redial a link that was already back. Each peer now keeps its live generation and a bounded record of generations that already emitted `Closed`, and every path claims the single emission. Cleanup re-checks liveness under the generation lock, a generation aborted or swept before it was published still gets its `Closed`, and `Established`/`Replaced` is published only for a live generation. No wire or public API change.
+- **NAT traversal no longer floods warnings or spins retries when path validation is back-pressured (#454).** Backport to 0.37 of the per-poll warn flood and retry loop fix.
+- **Clippy `nonminimal_bool` in `masque/relay_socket.rs` on Rust 1.95/1.96 (#453).** Same logic via `is_none_or`; MSRV unchanged.
+
 ## [0.37.3] - 2026-12-12
 
 ### Fixed
