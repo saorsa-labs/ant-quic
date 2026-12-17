@@ -821,63 +821,40 @@ enum LiveGenerationUpdate {
 }
 
 /// Per-peer lifecycle generation state published to subscribers.
+///
+/// Closed claims are monotone: once a generation is marked closed, it is never
+/// re-armed or republished live, so a generation repromoted after `Closed` is
+/// lifecycle-silent (`P2pEvent::PeerDisconnected` is unaffected).
 #[derive(Debug, Default)]
 struct PeerGenerationHistory {
     live: Option<u64>,
-    repromoted: Option<u64>,
     closed: VecDeque<u64>,
 }
 
 impl PeerGenerationHistory {
     /// Record `generation` as live unless it already closed or is a stale
-    /// lower generation that was not repromoted.
+    /// lower generation.
     fn record_live(&mut self, generation: u64) -> LiveGenerationUpdate {
-        let is_repromoted = self.repromoted == Some(generation);
-        if !is_repromoted && self.closed.contains(&generation) {
+        if self.closed.contains(&generation) {
             return LiveGenerationUpdate::Unchanged;
         }
-        let update = match self.live {
+        match self.live {
             None => {
                 self.live = Some(generation);
-                self.repromoted = None;
                 LiveGenerationUpdate::Established
             }
-            Some(current) if generation == current => {
-                self.repromoted = None;
-                LiveGenerationUpdate::Unchanged
-            }
-            Some(current) if generation > current || is_repromoted => {
+            Some(current) if generation > current => {
                 self.live = Some(generation);
-                self.repromoted = None;
                 LiveGenerationUpdate::Replaced(current)
             }
-            Some(_) => return LiveGenerationUpdate::Unchanged,
-        };
-        if is_repromoted {
-            self.closed.retain(|&g| g != generation);
+            Some(_) => LiveGenerationUpdate::Unchanged,
         }
-        update
-    }
-
-    /// Record a pending repromotion without clearing `closed` or changing `live`;
-    /// `closed` is only cleared once `record_live` publishes `generation` live.
-    fn record_repromoted(&mut self, generation: u64) {
-        self.repromoted = Some(generation);
     }
 
     /// Claim the single `Closed` emission for `generation`.
-    fn mark_closed(&mut self, generation: u64, lifecycle_winner: Option<u64>) -> bool {
-        let is_repromoted = self.repromoted == Some(generation);
-        let honour_repromoted = is_repromoted && lifecycle_winner == Some(generation);
-        if is_repromoted
-            || self
-                .repromoted
-                .is_some_and(|rep| lifecycle_winner != Some(rep))
-        {
-            self.repromoted = None;
-        }
+    fn mark_closed(&mut self, generation: u64) -> bool {
         if self.closed.contains(&generation) {
-            return honour_repromoted;
+            return false;
         }
         self.closed.push_back(generation);
         while self.closed.len() > CLOSED_GENERATION_HISTORY_CAP {
@@ -3867,7 +3844,7 @@ async fn do_cleanup_connection(
     };
 
     let claimed_snapshot_close = lifecycle_snapshot.is_some_and(|snapshot| {
-        claim_peer_closed(inner, peer_event_generations, *peer_id, snapshot.generation)
+        claim_peer_closed(peer_event_generations, *peer_id, snapshot.generation)
     });
 
     if let Some(snapshot) = lifecycle_snapshot
@@ -3937,34 +3914,26 @@ async fn do_cleanup_connection(
         stop_peer_readers(&mut handles, peer_id)
     };
 
-    let cleanup_result = {
+    let (removed_peer, closed_generation) = {
         let mut peers = connected_peers.write().await;
         if if_unroutable && inner.is_peer_connected(peer_id) {
             return false;
         }
-        inner.with_live_connection_state(peer_id, |snapshot, winner_generation| {
-            if snapshot.is_some() {
-                if if_unroutable {
-                    return None;
-                }
-                return Some((peers.remove(peer_id), Vec::new()));
-            }
-            let removed_peer = peers.remove(peer_id);
-            let closed_generations = claim_live_generation_closed(
+        let removed_peer = peers.remove(peer_id);
+        let closed_generation = if if_unroutable || !inner.is_peer_connected(peer_id) {
+            claim_live_generation_closed(
                 peer_event_generations,
                 peer_id,
                 removed_peer.is_some(),
                 &stopped_generations,
-                winner_generation,
-            );
-            Some((removed_peer, closed_generations))
-        })
-    };
-    let Some((removed_peer, closed_generations)) = cleanup_result else {
-        return false;
+            )
+        } else {
+            None
+        };
+        (removed_peer, closed_generation)
     };
 
-    for generation in closed_generations {
+    if let Some(generation) = closed_generation {
         emit_peer_lifecycle_event(
             peer_event_tx,
             peer_event_channels,
@@ -4244,23 +4213,19 @@ fn emit_peer_lifecycle_event(
 }
 
 fn claim_peer_closed(
-    inner: &NatTraversalEndpoint,
     peer_event_generations: &PeerGenerationMap,
     peer_id: PeerId,
     generation: u64,
 ) -> bool {
-    inner.with_lifecycle_winner_generation(&peer_id, |winner_generation| {
-        peer_event_generations
-            .write()
-            .entry(peer_id)
-            .or_default()
-            .mark_closed(generation, winner_generation)
-    })
+    peer_event_generations
+        .write()
+        .entry(peer_id)
+        .or_default()
+        .mark_closed(generation)
 }
 
 /// Emit `PeerLifecycleEvent::Closed` at most once per `(peer_id, generation)`.
 fn emit_peer_closed_once(
-    inner: &NatTraversalEndpoint,
     peer_event_tx: &broadcast::Sender<(PeerId, PeerLifecycleEvent)>,
     peer_event_channels: &ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>,
     peer_event_generations: &PeerGenerationMap,
@@ -4268,7 +4233,7 @@ fn emit_peer_closed_once(
     generation: u64,
     reason: ConnectionCloseReason,
 ) {
-    if claim_peer_closed(inner, peer_event_generations, peer_id, generation) {
+    if claim_peer_closed(peer_event_generations, peer_id, generation) {
         emit_peer_lifecycle_event(
             peer_event_tx,
             peer_event_channels,
@@ -4280,7 +4245,6 @@ fn emit_peer_closed_once(
 
 /// Emit `Closing` and `Closed` together at most once per `(peer_id, generation)`.
 fn emit_peer_closing_and_closed_once(
-    inner: &NatTraversalEndpoint,
     peer_event_tx: &broadcast::Sender<(PeerId, PeerLifecycleEvent)>,
     peer_event_channels: &ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>,
     peer_event_generations: &PeerGenerationMap,
@@ -4288,7 +4252,7 @@ fn emit_peer_closing_and_closed_once(
     generation: u64,
     reason: ConnectionCloseReason,
 ) {
-    if claim_peer_closed(inner, peer_event_generations, peer_id, generation) {
+    if claim_peer_closed(peer_event_generations, peer_id, generation) {
         emit_peer_lifecycle_event(
             peer_event_tx,
             peer_event_channels,
@@ -4309,21 +4273,68 @@ fn claim_live_generation_closed(
     peer_id: &PeerId,
     removed_peer: bool,
     stopped_generations: &[u64],
-    winner_generation: Option<u64>,
-) -> Vec<u64> {
+) -> Option<u64> {
     let mut generations = peer_event_generations.write();
-    let Some(history) = generations.get_mut(peer_id) else {
-        return Vec::new();
-    };
-    let mut claimed = Vec::new();
-    for generation in [history.live, history.repromoted].into_iter().flatten() {
-        if (removed_peer || stopped_generations.contains(&generation))
-            && history.mark_closed(generation, winner_generation)
-        {
-            claimed.push(generation);
+    let history = generations.get_mut(peer_id)?;
+    let generation = history.live?;
+    if !removed_peer && !stopped_generations.contains(&generation) {
+        return None;
+    }
+    history.mark_closed(generation).then_some(generation)
+}
+
+fn sweep_orphan_connections(
+    inner: &NatTraversalEndpoint,
+    event_tx: &broadcast::Sender<P2pEvent>,
+    peer_event_tx: &broadcast::Sender<(PeerId, PeerLifecycleEvent)>,
+    peer_event_channels: &ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>,
+    peer_event_generations: &PeerGenerationMap,
+    min_age_ms: u64,
+) {
+    let orphans = inner.orphaned_open_generations(min_age_ms);
+    for (peer_id, stable_id) in orphans {
+        // #313 R2: every record on the lifecycle target carries the
+        // structured transition fields.
+        let snapshot = inner.connection_snapshot_by_stable_id(&peer_id, stable_id);
+        info!(
+            target: "ant_quic::p2p_endpoint::lifecycle",
+            peer_id = %format!("{:02x}{:02x}", peer_id.0[0], peer_id.0[1]),
+            generation = snapshot.as_ref().map_or(0, |snapshot| snapshot.generation),
+            from_state = snapshot
+                .as_ref()
+                .map_or("Unknown", |snapshot| snapshot.state.name()),
+            to_state = "Closed",
+            reason = "NoReader",
+            connection_id = %snapshot.as_ref().map_or_else(String::new, |snapshot| {
+                hex::encode(&snapshot.connection_id[..8])
+            }),
+            stable_id,
+            "#368 orphan janitor: closing readerless open connection"
+        );
+        if !inner.remove_connection_generation_with_reason(
+            &peer_id,
+            stable_id,
+            ConnectionCloseReason::NoReader,
+        ) {
+            continue;
+        }
+        // F7 (#368 r1): surface the disconnect so x0x's redial
+        // does not wait for the 30 s IfUnroutable reaper.
+        let _ = event_tx.send(P2pEvent::PeerDisconnected {
+            peer_id,
+            reason: DisconnectReason::ConnectionLost,
+        });
+        if let Some(snapshot) = snapshot {
+            emit_peer_closed_once(
+                peer_event_tx,
+                peer_event_channels,
+                peer_event_generations,
+                peer_id,
+                snapshot.generation,
+                ConnectionCloseReason::NoReader,
+            );
         }
     }
-    claimed
 }
 
 fn register_ack_waiter(
@@ -4898,7 +4909,6 @@ impl P2pEndpoint {
         // #368: give the inner endpoint a reader-liveness probe (we own
         // reader_handles) and start the orphan-connection janitor.
         endpoint.install_reader_liveness_probe();
-        endpoint.install_generation_promoted_hook();
         endpoint.spawn_connection_promoted_consumer();
         endpoint.spawn_reader_adoption_consumer();
         endpoint.spawn_orphan_connection_janitor();
@@ -9022,12 +9032,6 @@ impl P2pEndpoint {
         });
     }
 
-    #[cfg(all(
-        test,
-        unix,
-        feature = "platform-verifier",
-        feature = "network-discovery"
-    ))]
     fn live_connection_snapshot(
         &self,
         peer_id: &PeerId,
@@ -9911,113 +9915,65 @@ impl P2pEndpoint {
     }
 
     async fn register_connected_peer(&self, peer_conn: PeerConnection) {
-        let _ = self.register_connected_peer_inner(peer_conn, None).await;
-    }
-
-    async fn register_connected_peer_if_current(
-        &self,
-        peer_conn: PeerConnection,
-        expected_stable_id: usize,
-    ) -> bool {
-        self.register_connected_peer_inner(peer_conn, Some(expected_stable_id))
-            .await
-    }
-
-    async fn register_connected_peer_inner(
-        &self,
-        peer_conn: PeerConnection,
-        expected_stable_id: Option<usize>,
-    ) -> bool {
-        let (previous, watcher_stable_id) = {
-            let mut peers = self.connected_peers.write().await;
-            let snapshot_events =
-                self.inner
-                    .with_live_connection_snapshot(&peer_conn.peer_id, |snapshot| {
-                        let snapshot = snapshot?;
-                        if expected_stable_id.is_some_and(|expected| snapshot.stable_id != expected)
-                        {
-                            return None;
-                        }
-                        let mut spawn_watcher = false;
-                        let lifecycle_events = {
-                            let mut generations = self.peer_event_generations.write();
-                            let history = generations.entry(peer_conn.peer_id).or_default();
-                            match history.record_live(snapshot.generation) {
-                                LiveGenerationUpdate::Established => {
-                                    spawn_watcher = true;
-                                    vec![PeerLifecycleEvent::Established {
-                                        generation: snapshot.generation,
-                                    }]
-                                }
-                                LiveGenerationUpdate::Replaced(previous_generation) => {
-                                    spawn_watcher = true;
-                                    let mut events = vec![PeerLifecycleEvent::Replaced {
-                                        old_generation: previous_generation,
-                                        new_generation: snapshot.generation,
-                                    }];
-                                    if history
-                                        .mark_closed(previous_generation, Some(snapshot.generation))
-                                    {
-                                        events.extend([
-                                            PeerLifecycleEvent::Closing {
-                                                generation: previous_generation,
-                                                reason: ConnectionCloseReason::Superseded,
-                                            },
-                                            PeerLifecycleEvent::Closed {
-                                                generation: previous_generation,
-                                                reason: ConnectionCloseReason::Superseded,
-                                            },
-                                        ]);
-                                    }
-                                    events
-                                }
-                                LiveGenerationUpdate::Unchanged => Vec::new(),
-                            }
-                        };
-                        Some((snapshot, spawn_watcher, lifecycle_events))
-                    });
-            if let Some(expected) = expected_stable_id
-                && snapshot_events.is_none()
-            {
-                debug!(
-                    peer_id = ?peer_conn.peer_id,
-                    expected_stable_id = expected,
-                    "dropping stale promotion signal: survivor closed or replaced"
-                );
-                return false;
-            }
-            let previous = peers.insert(peer_conn.peer_id, peer_conn.clone());
-            let mut watcher_stable_id = None;
-            if let Some((snapshot, spawn_watcher, lifecycle_events)) = snapshot_events {
-                for event in lifecycle_events {
-                    self.emit_peer_lifecycle_event(peer_conn.peer_id, event);
-                }
-                if spawn_watcher {
-                    watcher_stable_id = Some(snapshot.stable_id);
-                }
-            }
-            (previous, watcher_stable_id)
-        };
-
-        record_connection_established(
+        store_connected_peer(
+            self.connected_peers.as_ref(),
             self.stats.as_ref(),
             &self.event_tx,
-            &peer_conn,
-            previous.as_ref(),
+            peer_conn.clone(),
         )
         .await;
 
-        if let Some(stable_id) = watcher_stable_id
-            && let Ok(Some(live_conn)) = self.inner.get_connection(&peer_conn.peer_id)
-            && live_conn.stable_id() == stable_id
-        {
-            self.spawn_path_migration_watcher(peer_conn.peer_id, live_conn);
+        if let Some(snapshot) = self.live_connection_snapshot(&peer_conn.peer_id) {
+            let mut spawn_watcher = false;
+            let lifecycle_events = {
+                let mut generations = self.peer_event_generations.write();
+                let history = generations.entry(peer_conn.peer_id).or_default();
+                match history.record_live(snapshot.generation) {
+                    LiveGenerationUpdate::Established => {
+                        spawn_watcher = true;
+                        vec![PeerLifecycleEvent::Established {
+                            generation: snapshot.generation,
+                        }]
+                    }
+                    LiveGenerationUpdate::Replaced(previous_generation) => {
+                        spawn_watcher = true;
+                        let mut events = vec![PeerLifecycleEvent::Replaced {
+                            old_generation: previous_generation,
+                            new_generation: snapshot.generation,
+                        }];
+                        if history.mark_closed(previous_generation) {
+                            events.extend([
+                                PeerLifecycleEvent::Closing {
+                                    generation: previous_generation,
+                                    reason: ConnectionCloseReason::Superseded,
+                                },
+                                PeerLifecycleEvent::Closed {
+                                    generation: previous_generation,
+                                    reason: ConnectionCloseReason::Superseded,
+                                },
+                            ]);
+                        }
+                        events
+                    }
+                    LiveGenerationUpdate::Unchanged => Vec::new(),
+                }
+            };
+
+            if spawn_watcher
+                && let Ok(Some(live_conn)) = self.inner.get_connection(&peer_conn.peer_id)
+                && live_conn.stable_id() == snapshot.stable_id
+            {
+                self.spawn_path_migration_watcher(peer_conn.peer_id, live_conn);
+            }
+
+            for event in lifecycle_events {
+                self.emit_peer_lifecycle_event(peer_conn.peer_id, event);
+            }
         }
 
         if peer_conn.remote_addr.as_socket_addr().is_some() {
             let _ = self.inner.publish_active_relay_to_peer(peer_conn.peer_id);
         }
-        true
     }
 
     /// Check if we're connected to a specific address
@@ -10224,7 +10180,6 @@ impl P2pEndpoint {
             return;
         }
         emit_peer_closing_and_closed_once(
-            &*self.inner,
             &self.peer_event_tx,
             self.peer_event_channels.as_ref(),
             self.peer_event_generations.as_ref(),
@@ -11934,18 +11889,6 @@ impl P2pEndpoint {
             }));
     }
 
-    fn install_generation_promoted_hook(&self) {
-        let peer_event_generations = Arc::clone(&self.peer_event_generations);
-        self.inner
-            .set_generation_promoted_hook(Arc::new(move |peer_id, generation| {
-                peer_event_generations
-                    .write()
-                    .entry(*peer_id)
-                    .or_default()
-                    .record_repromoted(generation);
-            }));
-    }
-
     /// #277: wire the p2p re-registration consumer for promoted survivors.
     /// When the inner layer lazily promotes a surviving connection back to
     /// the winner slot (from `get_connection` / `is_peer_connected` reads),
@@ -12010,15 +11953,7 @@ impl P2pEndpoint {
                             connected_at: Instant::now(),
                             last_activity: Instant::now(),
                         };
-                        if !endpoint
-                            .register_connected_peer_if_current(
-                                peer_conn.clone(),
-                                promoted_stable_id,
-                            )
-                            .await
-                        {
-                            continue;
-                        }
+                        endpoint.register_connected_peer(peer_conn.clone()).await;
                         // Respawn relay→direct migration for a re-promoted relayed survivor (#437).
                         if matches!(promoted.traversal_method, TraversalMethod::Relay)
                             && let Some(relay_migration) = promoted.relay_migration
@@ -12785,6 +12720,8 @@ impl P2pEndpoint {
         let inner = Arc::clone(&self.inner);
         let event_tx = self.event_tx.clone();
         let peer_event_tx = self.peer_event_tx.clone();
+        let peer_event_channels = Arc::clone(&self.peer_event_channels);
+        let peer_event_generations = Arc::clone(&self.peer_event_generations);
         let shutdown = self.shutdown_token();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -12794,45 +12731,14 @@ impl P2pEndpoint {
                     _ = shutdown.cancelled() => break,
                     _ = interval.tick() => {}
                 }
-                let orphans = inner.orphaned_open_generations(10_000);
-                for (peer_id, stable_id) in orphans {
-                    // #313 R2: every record on the lifecycle target carries the
-                    // structured transition fields.
-                    let snapshot = inner.connection_snapshot_by_stable_id(&peer_id, stable_id);
-                    info!(
-                        target: "ant_quic::p2p_endpoint::lifecycle",
-                        peer_id = %format!("{:02x}{:02x}", peer_id.0[0], peer_id.0[1]),
-                        generation = snapshot.as_ref().map_or(0, |snapshot| snapshot.generation),
-                        from_state = snapshot
-                            .as_ref()
-                            .map_or("Unknown", |snapshot| snapshot.state.name()),
-                        to_state = "Closed",
-                        reason = "NoReader",
-                        connection_id = %snapshot.as_ref().map_or_else(String::new, |snapshot| {
-                            hex::encode(&snapshot.connection_id[..8])
-                        }),
-                        stable_id,
-                        "#368 orphan janitor: closing readerless open connection"
-                    );
-                    inner.remove_connection_generation_with_reason(
-                        &peer_id,
-                        stable_id,
-                        crate::connection_lifecycle::ConnectionCloseReason::NoReader,
-                    );
-                    // F7 (#368 r1): surface the disconnect so x0x's redial
-                    // does not wait for the 30 s IfUnroutable reaper.
-                    let _ = event_tx.send(P2pEvent::PeerDisconnected {
-                        peer_id,
-                        reason: DisconnectReason::ConnectionLost,
-                    });
-                    let _ = peer_event_tx.send((
-                        peer_id,
-                        crate::PeerLifecycleEvent::Closed {
-                            generation: 0,
-                            reason: crate::connection_lifecycle::ConnectionCloseReason::NoReader,
-                        },
-                    ));
-                }
+                sweep_orphan_connections(
+                    &inner,
+                    &event_tx,
+                    &peer_event_tx,
+                    peer_event_channels.as_ref(),
+                    peer_event_generations.as_ref(),
+                    10_000,
+                );
             }
         });
     }
@@ -15182,7 +15088,6 @@ impl P2pEndpoint {
                                 close_reason,
                             );
                             emit_peer_closed_once(
-                                &*inner,
                                 &peer_event_tx,
                                 peer_event_channels.as_ref(),
                                 peer_event_generations.as_ref(),
@@ -15240,7 +15145,6 @@ impl P2pEndpoint {
                             let closed_generation =
                                 snapshot_before.map_or(generation, |snapshot| snapshot.generation);
                             emit_peer_closing_and_closed_once(
-                                &*inner,
                                 &peer_event_tx,
                                 peer_event_channels.as_ref(),
                                 peer_event_generations.as_ref(),
@@ -16169,7 +16073,7 @@ mod tests {
                 history.record_live(swept_generation),
                 LiveGenerationUpdate::Replaced(generation)
             );
-            assert!(history.mark_closed(generation, Some(swept_generation)));
+            assert!(history.mark_closed(generation));
         }
         let mut lifecycle = a.subscribe_all_peer_events();
 
@@ -16308,544 +16212,114 @@ mod tests {
 
     #[cfg(feature = "network-discovery")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn repromoted_generation_emits_closed_on_final_death() {
+    async fn orphan_janitor_emits_closed_once_with_snapshot_generation() {
         let a = shim_node().await;
         let b = shim_node().await;
         let b_addr = shim_addr(&b);
-        let b_id = b.peer_id();
         let _accept_b = shim_accept(&b);
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
 
         let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
             .await
             .expect("c1 handshake timeout")
             .expect("c1 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c1.clone())
-            .expect("register c1");
-        a.spawn_reader_task(b_id, c1.clone()).await;
-        a.register_connected_peer(PeerConnection {
-            peer_id: b_id,
-            remote_addr: TransportAddr::Udp(b_addr),
-            traversal_method: TraversalMethod::Direct,
-            side: Side::Client,
-            authenticated: true,
-            connected_at: Instant::now(),
-            last_activity: Instant::now(),
-        })
-        .await;
-        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
-        let mut lifecycle = a.subscribe_all_peer_events();
-
         let c2 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
             .await
             .expect("c2 handshake timeout")
             .expect("c2 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c2)
-            .expect("register c2");
-        a.register_connected_peer(PeerConnection {
-            peer_id: b_id,
-            remote_addr: TransportAddr::Udp(b_addr),
-            traversal_method: TraversalMethod::Direct,
-            side: Side::Client,
-            authenticated: true,
-            connected_at: Instant::now(),
-            last_activity: Instant::now(),
-        })
-        .await;
-        let gen2 = a.current_connection_generation(&b_id).expect("gen2");
-        assert!(gen2 > gen1);
-        assert_eq!(count_closed_events(&mut lifecycle, b_id, gen1), 1);
-        assert!(c1.close_reason().is_none());
 
-        // Block the async promotion consumer so only the synchronous promotion
-        // hook can re-arm `gen1` before `c1` closes for good.
-        let peers_guard = a.connected_peers.write().await;
-        let _ = a
-            .inner
-            .remove_connection_with_reason(&b_id, ConnectionCloseReason::ConnectionClosed);
-        let promoted = a.inner.repromote_for_test(&b_id).expect("repromote c1");
-        assert_eq!(promoted.stable_id(), c1.stable_id());
-        c1.close(crate::VarInt::from_u32(0), b"final close");
-        drop(peers_guard);
-
-        let mut post_repromote = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match lifecycle.recv().await {
-                    Ok((id, event)) if id == b_id => {
-                        let done = matches!(
-                            event,
-                            PeerLifecycleEvent::Closed { generation, .. } if generation == gen1
-                        );
-                        post_repromote.push(event);
-                        if done {
-                            break;
-                        }
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("lifecycle channel closed before repromoted gen1 Closed");
-                    }
-                }
-            }
-        })
-        .await
-        .expect("repromoted gen1 Closed timeout");
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while a.connected_peers_map_len().await != 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("connected_peers cleanup timeout");
-
-        post_repromote.extend(
-            drain_lifecycle_events(&mut lifecycle)
-                .into_iter()
-                .filter(|(id, _)| *id == b_id)
-                .map(|(_, event)| event),
-        );
-        let closing_count = post_repromote
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    PeerLifecycleEvent::Closing { generation, .. } if *generation == gen1
-                )
-            })
-            .count();
-        let closed_count = post_repromote
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    PeerLifecycleEvent::Closed { generation, .. } if *generation == gen1
-                )
-            })
-            .count();
-        assert_eq!(closing_count, 1, "post_repromote={post_repromote:?}");
-        assert_eq!(closed_count, 1, "post_repromote={post_repromote:?}");
-
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
-        a.shutdown().await;
-        b.shutdown().await;
-    }
-
-    #[cfg(feature = "network-discovery")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn repromoted_generation_emits_replaced_and_final_closed() {
-        let a = shim_node().await;
-        let b = shim_node().await;
-        let b_addr = shim_addr(&b);
-        let b_id = b.peer_id();
-        let _accept_b = shim_accept(&b);
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
-
-        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
-            .await
-            .expect("c1 handshake timeout")
-            .expect("c1 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c1.clone())
-            .expect("register c1");
-        a.spawn_reader_task(b_id, c1.clone()).await;
-        a.register_connected_peer(PeerConnection {
-            peer_id: b_id,
-            remote_addr: TransportAddr::Udp(b_addr),
-            traversal_method: TraversalMethod::Direct,
-            side: Side::Client,
-            authenticated: true,
-            connected_at: Instant::now(),
-            last_activity: Instant::now(),
-        })
-        .await;
-        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
-        let mut lifecycle = a.subscribe_all_peer_events();
-
-        let c2 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
-            .await
-            .expect("c2 handshake timeout")
-            .expect("c2 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c2.clone())
-            .expect("register c2");
-        a.spawn_reader_task(b_id, c2.clone()).await;
-        a.register_connected_peer(PeerConnection {
-            peer_id: b_id,
-            remote_addr: TransportAddr::Udp(b_addr),
-            traversal_method: TraversalMethod::Direct,
-            side: Side::Client,
-            authenticated: true,
-            connected_at: Instant::now(),
-            last_activity: Instant::now(),
-        })
-        .await;
-        let gen2 = a.current_connection_generation(&b_id).expect("gen2");
-        assert!(gen2 > gen1);
-        assert_eq!(count_closed_events(&mut lifecycle, b_id, gen1), 1);
-        assert!(c1.close_reason().is_none());
-
-        c2.close(crate::VarInt::from_u32(0), b"drop winner");
-
-        let mut post_repromote = Vec::new();
-        let mut saw_replaced = false;
-        let mut saw_gen2_closed = false;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match lifecycle.recv().await {
-                    Ok((id, event)) if id == b_id => {
-                        if matches!(
-                            event,
-                            PeerLifecycleEvent::Replaced {
-                                old_generation,
-                                new_generation,
-                            } if old_generation == gen2 && new_generation == gen1
-                        ) {
-                            saw_replaced = true;
-                        }
-                        if matches!(
-                            event,
-                            PeerLifecycleEvent::Closed { generation, .. } if generation == gen2
-                        ) {
-                            saw_gen2_closed = true;
-                        }
-                        post_repromote.push(event);
-                        if saw_replaced && saw_gen2_closed {
-                            break;
-                        }
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("lifecycle channel closed before repromotion Replaced");
-                    }
-                }
-            }
-        })
-        .await
-        .expect("repromotion Replaced/Closed timeout");
-
+        let peer_one = PeerId([0xE1; 32]);
+        let peer_two = PeerId([0xE2; 32]);
         {
-            let generations = a.peer_event_generations.read();
-            let history = generations.get(&b_id).expect("history present");
-            assert_eq!(history.live, Some(gen1));
-            assert_eq!(history.repromoted, None);
+            let mut generations = a.peer_event_generations.write();
+            assert!(generations.entry(peer_two).or_default().mark_closed(43));
         }
 
-        c1.close(crate::VarInt::from_u32(0), b"final close");
+        let mut all_lifecycle = a.subscribe_all_peer_events();
+        let mut peer_one_lifecycle = a.subscribe_peer_events(&peer_one);
 
-        let mut post_final_close = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match lifecycle.recv().await {
-                    Ok((id, event)) if id == b_id => {
-                        let done = matches!(
+        a.inner.seed_lifecycle_entry_for_test(
+            peer_one,
+            tracked_connection_for_test(c1.clone(), 42, 0),
+        );
+        a.inner.seed_lifecycle_entry_for_test(
+            peer_two,
+            tracked_connection_for_test(c2.clone(), 43, 0),
+        );
+
+        sweep_orphan_connections(
+            &a.inner,
+            &a.event_tx,
+            &a.peer_event_tx,
+            a.peer_event_channels.as_ref(),
+            a.peer_event_generations.as_ref(),
+            10_000,
+        );
+
+        assert!(c1.close_reason().is_some());
+        assert!(c2.close_reason().is_some());
+        assert!(a.inner.lifecycle_empty_for_test(&peer_one));
+        assert!(a.inner.lifecycle_empty_for_test(&peer_two));
+
+        let drained_all = drain_lifecycle_events(&mut all_lifecycle);
+        let closed_for = |target_peer: PeerId, target_gen: u64| {
+            drained_all
+                .iter()
+                .filter(|(id, event)| {
+                    *id == target_peer
+                        && matches!(
                             event,
-                            PeerLifecycleEvent::Closed { generation, .. } if generation == gen1
-                        );
-                        post_final_close.push(event);
-                        if done {
-                            break;
-                        }
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("lifecycle channel closed before final gen1 Closed");
-                    }
-                }
-            }
-        })
-        .await
-        .expect("final gen1 Closed timeout");
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while a.connected_peers_map_len().await != 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("connected_peers cleanup timeout");
-
-        post_final_close.extend(
-            drain_lifecycle_events(&mut lifecycle)
-                .into_iter()
-                .filter(|(id, _)| *id == b_id)
-                .map(|(_, event)| event),
-        );
-
-        let gen2_closed_count = post_repromote
-            .iter()
-            .chain(post_final_close.iter())
-            .filter(|event| {
-                matches!(
-                    event,
-                    PeerLifecycleEvent::Closed { generation, .. } if *generation == gen2
-                )
-            })
-            .count();
-        let gen1_closing_count = post_final_close
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    PeerLifecycleEvent::Closing { generation, .. } if *generation == gen1
-                )
-            })
-            .count();
-        let gen1_closed_count = post_final_close
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    PeerLifecycleEvent::Closed { generation, .. } if *generation == gen1
-                )
-            })
-            .count();
-        assert_eq!(gen2_closed_count, 1, "post_repromote={post_repromote:?}");
-        assert_eq!(
-            gen1_closing_count, 1,
-            "post_final_close={post_final_close:?}"
-        );
-        assert_eq!(
-            gen1_closed_count, 1,
-            "post_final_close={post_final_close:?}"
-        );
-
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
-        a.shutdown().await;
-        b.shutdown().await;
-    }
-
-    #[cfg(feature = "network-discovery")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn unpublished_repromotion_superseded_in_inner_does_not_duplicate_closed() {
-        let a = shim_node().await;
-        let b = shim_node().await;
-        let b_addr = shim_addr(&b);
-        let b_id = b.peer_id();
-        let _accept_b = shim_accept(&b);
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
-
-        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
-            .await
-            .expect("c1 handshake timeout")
-            .expect("c1 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c1.clone())
-            .expect("register c1");
-        a.spawn_reader_task(b_id, c1.clone()).await;
-        let peer_conn = PeerConnection {
-            peer_id: b_id,
-            remote_addr: TransportAddr::Udp(b_addr),
-            traversal_method: TraversalMethod::Direct,
-            side: Side::Client,
-            authenticated: true,
-            connected_at: Instant::now(),
-            last_activity: Instant::now(),
+                            PeerLifecycleEvent::Closed {
+                                generation,
+                                reason: ConnectionCloseReason::NoReader,
+                            } if *generation == target_gen
+                        )
+                })
+                .count()
         };
-        a.register_connected_peer(peer_conn.clone()).await;
-        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
-        let mut lifecycle = a.subscribe_all_peer_events();
-
-        let c2 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
-            .await
-            .expect("c2 handshake timeout")
-            .expect("c2 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c2)
-            .expect("register c2");
-        a.register_connected_peer(peer_conn.clone()).await;
-        let gen2 = a.current_connection_generation(&b_id).expect("gen2");
-        assert!(gen2 > gen1);
-        assert_eq!(count_closed_events(&mut lifecycle, b_id, gen1), 1);
-        assert!(c1.close_reason().is_none());
-
-        let c3 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
-            .await
-            .expect("c3 handshake timeout")
-            .expect("c3 handshake");
-
-        // Hold `connected_peers.write()` so `register_connected_peer` cannot run
-        // for either the repromotion or `c3` until `c1`'s reader exit finishes.
-        let peers_guard = a.connected_peers.write().await;
-        let _ = a
-            .inner
-            .remove_connection_with_reason(&b_id, ConnectionCloseReason::ConnectionClosed);
-        let promoted = a.inner.repromote_for_test(&b_id).expect("repromote c1");
-        assert_eq!(promoted.stable_id(), c1.stable_id());
-        assert_eq!(
-            a.peer_event_generations
-                .read()
-                .get(&b_id)
-                .and_then(|h| h.repromoted),
-            Some(gen1)
-        );
-
-        let outcome = a
-            .inner
-            .add_connection_with_outcome(b_id, c3)
-            .expect("register c3");
-        let crate::nat_traversal_api::ConnectionRegistrationOutcome::Live {
-            generation: gen3, ..
-        } = outcome
-        else {
-            panic!("expected c3 to supersede repromoted c1, got {outcome:?}");
-        };
-        assert!(gen3 > gen2);
-
-        c1.close(crate::VarInt::from_u32(0), b"superseded close");
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match lifecycle.recv().await {
-                    Ok((id, PeerLifecycleEvent::ReaderExited { generation }))
-                        if id == b_id && generation == gen1 =>
-                    {
-                        break;
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("lifecycle channel closed before gen1 ReaderExited");
-                    }
-                }
-            }
-        })
-        .await
-        .expect("gen1 ReaderExited timeout");
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let stable_id = c1.stable_id();
-            loop {
-                let done = {
-                    let handles = a.reader_handles.read().await;
-                    handles.get(&b_id).is_none_or(|entries| {
-                        entries.iter().all(|handle| {
-                            handle.conn_stable_id != stable_id
-                                || handle.state == ReaderOwnerState::Exited
-                        })
-                    })
-                };
-                if done {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("c1 reader exit side effects timeout");
-
-        let pre_register_closed = count_closed_events(&mut lifecycle, b_id, gen1);
-        assert_eq!(
-            pre_register_closed, 0,
-            "superseded unpublished repromotion must not re-emit Closed on reader exit"
-        );
-        {
-            let generations = a.peer_event_generations.read();
-            let history = generations.get(&b_id).expect("history present");
-            assert_eq!(history.repromoted, None);
-            assert!(history.closed.contains(&gen1));
-        }
-        drop(peers_guard);
-
-        a.register_connected_peer(peer_conn).await;
-        let post_register = drain_lifecycle_events(&mut lifecycle);
-        let saw_replaced = post_register.iter().any(|(id, event)| {
-            *id == b_id
-                && matches!(
-                    event,
-                    PeerLifecycleEvent::Replaced {
-                        old_generation,
-                        new_generation,
-                    } if *old_generation == gen2 && *new_generation == gen3
-                )
-        });
+        assert_eq!(closed_for(peer_one, 42), 1, "drained={drained_all:?}");
+        assert_eq!(closed_for(peer_one, 0), 0, "drained={drained_all:?}");
         assert!(
-            saw_replaced,
-            "register_connected_peer(c3) must emit Replaced({gen2} -> {gen3}): {post_register:?}"
-        );
-        let post_register_gen1_closed = post_register
-            .iter()
-            .filter(|(id, event)| {
-                *id == b_id
-                    && matches!(
-                        event,
-                        PeerLifecycleEvent::Closed { generation, .. } if *generation == gen1
-                    )
-            })
-            .count();
-        assert_eq!(
-            post_register_gen1_closed, 0,
-            "post_register={post_register:?}"
+            !drained_all.iter().any(|(id, event)| {
+                *id == peer_two && matches!(event, PeerLifecycleEvent::Closed { .. })
+            }),
+            "pre-closed peer_two must not emit a duplicate Closed: {drained_all:?}"
         );
 
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
-        a.shutdown().await;
-        b.shutdown().await;
-    }
-
-    #[cfg(feature = "network-discovery")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn register_connected_peer_emits_established_before_stats_lock() {
-        let a = shim_node().await;
-        let b = shim_node().await;
-        let b_addr = shim_addr(&b);
-        let b_id = b.peer_id();
-        let _accept_b = shim_accept(&b);
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), true);
-
-        let c1 = tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
-            .await
-            .expect("c1 handshake timeout")
-            .expect("c1 handshake");
-        a.inner
-            .add_connection_with_outcome(b_id, c1)
-            .expect("register c1");
-        let gen1 = a.current_connection_generation(&b_id).expect("gen1");
-        let mut lifecycle = a.subscribe_all_peer_events();
-
-        let peer_conn = PeerConnection {
-            peer_id: b_id,
-            remote_addr: TransportAddr::Udp(b_addr),
-            traversal_method: TraversalMethod::Direct,
-            side: Side::Client,
-            authenticated: true,
-            connected_at: Instant::now(),
-            last_activity: Instant::now(),
-        };
-
-        let stats_guard = a.stats.write().await;
-        let a_reg = Arc::clone(&a);
-        let reg_task = tokio::spawn(async move {
-            a_reg.register_connected_peer(peer_conn).await;
-        });
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match lifecycle.recv().await {
-                    Ok((id, PeerLifecycleEvent::Established { generation }))
-                        if id == b_id && generation == gen1 =>
-                    {
-                        break;
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("lifecycle channel closed before gen1 Established");
-                    }
-                }
+        let mut drained_peer_one = Vec::new();
+        loop {
+            match peer_one_lifecycle.try_recv() {
+                Ok(event) => drained_peer_one.push(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
             }
-        })
-        .await
-        .expect("Established must be emitted before awaiting stats lock");
+        }
+        assert_eq!(
+            drained_peer_one
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    PeerLifecycleEvent::Closed {
+                        generation: 42,
+                        reason: ConnectionCloseReason::NoReader,
+                    }
+                ))
+                .count(),
+            1,
+            "drained_peer_one={drained_peer_one:?}"
+        );
 
-        drop(stats_guard);
-        tokio::time::timeout(Duration::from_secs(5), reg_task)
-            .await
-            .expect("register task timeout")
-            .expect("register task");
+        emit_peer_closed_once(
+            &a.peer_event_tx,
+            a.peer_event_channels.as_ref(),
+            a.peer_event_generations.as_ref(),
+            peer_one,
+            42,
+            ConnectionCloseReason::NoReader,
+        );
+        assert_eq!(count_closed_events(&mut all_lifecycle, peer_one, 42), 0);
 
-        reader_test_hooks::suppress_adoption(a.reader_hooks_key(), false);
         a.shutdown().await;
         b.shutdown().await;
     }
@@ -16880,12 +16354,7 @@ mod tests {
         let gen1 = a.current_connection_generation(&b_id).expect("gen1");
         {
             let mut generations = a.peer_event_generations.write();
-            assert!(
-                generations
-                    .entry(b_id)
-                    .or_default()
-                    .mark_closed(gen1, Some(gen1))
-            );
+            assert!(generations.entry(b_id).or_default().mark_closed(gen1));
         }
 
         let mut lifecycle = a.subscribe_all_peer_events();
@@ -16952,8 +16421,7 @@ mod tests {
             .expect("register c1");
         let gen1 = a.current_connection_generation(&b_id).expect("gen1");
         assert_eq!(
-            a.inner
-                .with_live_connection_snapshot(&b_id, |snapshot| snapshot.map(|s| s.generation)),
+            a.live_connection_snapshot(&b_id).map(|s| s.generation),
             Some(gen1)
         );
 
@@ -16961,12 +16429,7 @@ mod tests {
         // refuse to publish or clear the closed mark.
         {
             let mut generations = a.peer_event_generations.write();
-            assert!(
-                generations
-                    .entry(b_id)
-                    .or_default()
-                    .mark_closed(gen1, Some(gen1))
-            );
+            assert!(generations.entry(b_id).or_default().mark_closed(gen1));
         }
         let mut lifecycle = a.subscribe_all_peer_events();
         let peer_conn = PeerConnection {
@@ -17021,210 +16484,35 @@ mod tests {
     }
 
     #[test]
-    fn generation_history_deduplicates_closed_and_allows_repromotion() {
+    fn generation_history_deduplicates_closed_without_rearm() {
         let mut history = PeerGenerationHistory::default();
         assert_eq!(history.record_live(10), LiveGenerationUpdate::Established);
-        assert!(history.mark_closed(10, Some(10)));
-        assert!(!history.mark_closed(10, Some(10)));
+        assert!(history.mark_closed(10));
+        assert!(!history.mark_closed(10));
 
         assert_eq!(history.record_live(10), LiveGenerationUpdate::Unchanged);
-        assert!(!history.mark_closed(10, Some(10)));
+        assert!(!history.mark_closed(10));
 
         assert_eq!(history.record_live(11), LiveGenerationUpdate::Replaced(10));
-        assert!(!history.mark_closed(10, Some(11)));
+        assert!(!history.mark_closed(10));
 
-        // Stale lower generation must neither roll back `live` nor clear `closed`.
+        // Stale lower generation must neither roll back `live` nor re-arm `closed`.
         assert_eq!(history.record_live(10), LiveGenerationUpdate::Unchanged);
         assert_eq!(history.live, Some(11));
-        assert!(!history.mark_closed(10, Some(11)));
+        assert!(!history.mark_closed(10));
         assert_eq!(history.record_live(9), LiveGenerationUpdate::Unchanged);
         assert_eq!(history.live, Some(11));
 
         // Early-closed higher generation must stay closed and not become `live`.
-        assert!(history.mark_closed(12, Some(12)));
+        assert!(history.mark_closed(12));
         assert_eq!(history.record_live(12), LiveGenerationUpdate::Unchanged);
         assert_eq!(history.live, Some(11));
-        assert!(!history.mark_closed(12, Some(12)));
-
-        // Inner repromotion re-arms without clobbering `live`, so `record_live`
-        // still emits `Replaced` and final death emits `Closed` once.
-        history.record_repromoted(10);
-        assert_eq!(history.live, Some(11));
-        assert_eq!(history.repromoted, Some(10));
-        assert_eq!(history.record_live(10), LiveGenerationUpdate::Replaced(11));
-        assert_eq!(history.live, Some(10));
-        assert_eq!(history.repromoted, None);
-        assert!(history.mark_closed(11, Some(10)));
-        assert!(history.mark_closed(10, Some(10)));
-        assert!(!history.mark_closed(10, Some(10)));
-
-        // Unregistered repromotion preserves `Established` on `record_live` and
-        // still allows immediate pre-registration death to claim `Closed`.
-        let mut fresh = PeerGenerationHistory::default();
-        fresh.record_repromoted(5);
-        assert_eq!(fresh.live, None);
-        assert_eq!(fresh.record_live(5), LiveGenerationUpdate::Established);
-        assert_eq!(fresh.live, Some(5));
-        assert_eq!(fresh.repromoted, None);
-
-        assert!(fresh.mark_closed(5, Some(5)));
-        fresh.record_repromoted(5);
-        assert!(fresh.mark_closed(5, Some(5)));
-        assert_eq!(fresh.repromoted, None);
-        assert_eq!(fresh.record_live(5), LiveGenerationUpdate::Unchanged);
+        assert!(!history.mark_closed(12));
 
         for generation in 100..200 {
-            assert!(history.mark_closed(generation, Some(generation)));
+            assert!(history.mark_closed(generation));
         }
         assert!(history.closed.len() <= CLOSED_GENERATION_HISTORY_CAP);
-    }
-
-    #[test]
-    fn unpublished_repromotion_stays_closed_when_superseded_or_overwritten() {
-        // (a) Newer generation supersedes an unpublished repromotion.
-        let mut superseded = PeerGenerationHistory::default();
-        assert_eq!(superseded.record_live(1), LiveGenerationUpdate::Established);
-        assert_eq!(superseded.record_live(2), LiveGenerationUpdate::Replaced(1));
-        assert!(superseded.mark_closed(1, Some(2)));
-
-        superseded.record_repromoted(1);
-        assert_eq!(superseded.live, Some(2));
-        assert_eq!(superseded.repromoted, Some(1));
-        assert!(superseded.closed.contains(&1));
-
-        // If `1` closes after `3` already won in the lifecycle (before
-        // `record_live(3)` runs), `mark_closed` ignores and clears `repromoted`.
-        assert!(!superseded.mark_closed(1, Some(3)));
-        assert_eq!(superseded.repromoted, None);
-        assert!(superseded.closed.contains(&1));
-
-        superseded.record_repromoted(1);
-        assert!(!superseded.mark_closed(1, None));
-        assert_eq!(superseded.repromoted, None);
-
-        superseded.record_repromoted(1);
-        assert_eq!(superseded.record_live(3), LiveGenerationUpdate::Replaced(2));
-        assert_eq!(superseded.live, Some(3));
-        assert_eq!(superseded.repromoted, None);
-        assert!(superseded.closed.contains(&1));
-        assert!(!superseded.mark_closed(1, Some(3)));
-        assert_eq!(superseded.record_live(1), LiveGenerationUpdate::Unchanged);
-
-        // Same-generation `record_live` while `3` is still open clears a stale
-        // `repromoted` marker unconditionally.
-        superseded.record_repromoted(1);
-        assert_eq!(superseded.record_live(3), LiveGenerationUpdate::Unchanged);
-        assert_eq!(superseded.repromoted, None);
-
-        assert!(superseded.mark_closed(3, Some(3)));
-        assert!(!superseded.mark_closed(3, Some(3)));
-
-        // Once `3` has closed, a late `record_live(3)` must not clear a newly
-        // repromoted `1`, which can still become live via `Replaced(3)`.
-        superseded.record_repromoted(1);
-        assert_eq!(superseded.record_live(3), LiveGenerationUpdate::Unchanged);
-        assert_eq!(superseded.repromoted, Some(1));
-        assert_eq!(superseded.record_live(1), LiveGenerationUpdate::Replaced(3));
-        assert_eq!(superseded.repromoted, None);
-        assert!(!superseded.closed.contains(&1));
-
-        // Same interleaving when no generation has been published live yet.
-        let mut fresh_superseded = PeerGenerationHistory::default();
-        assert!(fresh_superseded.mark_closed(1, Some(1)));
-        fresh_superseded.record_repromoted(1);
-        assert_eq!(
-            fresh_superseded.record_live(3),
-            LiveGenerationUpdate::Established
-        );
-        assert_eq!(fresh_superseded.live, Some(3));
-        assert_eq!(fresh_superseded.repromoted, None);
-        assert!(!fresh_superseded.mark_closed(1, Some(3)));
-
-        // `claim_live_generation_closed` with a newer lifecycle winner must not
-        // claim a stale unpublished `repromoted` generation when `3` dies early.
-        let peer = PeerId([0x7A; 32]);
-        let map: PeerGenerationMap = ParkingRwLock::new(HashMap::new());
-        {
-            let mut guard = map.write();
-            let history = guard.entry(peer).or_default();
-            assert_eq!(history.record_live(1), LiveGenerationUpdate::Established);
-            assert_eq!(history.record_live(2), LiveGenerationUpdate::Replaced(1));
-            assert!(history.mark_closed(1, Some(2)));
-            assert!(history.mark_closed(2, Some(2)));
-            history.record_repromoted(1);
-        }
-        assert!(claim_live_generation_closed(&map, &peer, true, &[], Some(3)).is_empty());
-        assert_eq!(map.read().get(&peer).and_then(|h| h.repromoted), None);
-
-        // (b) Another survivor is repromoted before the first is published live.
-        let mut overwritten = PeerGenerationHistory::default();
-        assert_eq!(
-            overwritten.record_live(0),
-            LiveGenerationUpdate::Established
-        );
-        assert_eq!(
-            overwritten.record_live(1),
-            LiveGenerationUpdate::Replaced(0)
-        );
-        assert!(overwritten.mark_closed(0, Some(1)));
-        assert_eq!(
-            overwritten.record_live(2),
-            LiveGenerationUpdate::Replaced(1)
-        );
-        assert!(overwritten.mark_closed(1, Some(2)));
-
-        overwritten.record_repromoted(1);
-        overwritten.record_repromoted(0);
-        assert_eq!(overwritten.live, Some(2));
-        assert_eq!(overwritten.repromoted, Some(0));
-        assert!(overwritten.closed.contains(&1));
-        assert!(overwritten.closed.contains(&0));
-        assert!(!overwritten.mark_closed(1, Some(0)));
-        assert_eq!(overwritten.record_live(1), LiveGenerationUpdate::Unchanged);
-        assert_eq!(overwritten.repromoted, Some(0));
-
-        assert_eq!(
-            overwritten.record_live(0),
-            LiveGenerationUpdate::Replaced(2)
-        );
-        assert_eq!(overwritten.live, Some(0));
-        assert_eq!(overwritten.repromoted, None);
-        assert!(!overwritten.closed.contains(&0));
-        assert!(overwritten.closed.contains(&1));
-        assert!(overwritten.mark_closed(0, Some(0)));
-        assert!(!overwritten.mark_closed(0, Some(0)));
-        assert!(!overwritten.mark_closed(1, Some(0)));
-
-        // Pre-registration death of the overwriting survivor.
-        let mut overwritten_death = PeerGenerationHistory::default();
-        assert!(overwritten_death.mark_closed(0, Some(0)));
-        assert!(overwritten_death.mark_closed(1, Some(1)));
-        overwritten_death.record_repromoted(1);
-        overwritten_death.record_repromoted(0);
-        assert!(!overwritten_death.mark_closed(1, Some(0)));
-        assert!(overwritten_death.mark_closed(0, Some(0)));
-        assert!(!overwritten_death.mark_closed(0, Some(0)));
-        assert_eq!(overwritten_death.repromoted, None);
-        assert!(overwritten_death.closed.contains(&0));
-        assert!(overwritten_death.closed.contains(&1));
-
-        // Publishing a previously closed repromoted generation clears `closed` on both
-        // `Established` and same-generation `Unchanged` commits.
-        let mut rearmed = PeerGenerationHistory::default();
-        assert!(rearmed.mark_closed(5, Some(5)));
-        rearmed.record_repromoted(5);
-        assert_eq!(rearmed.record_live(5), LiveGenerationUpdate::Established);
-        assert_eq!(rearmed.live, Some(5));
-        assert_eq!(rearmed.repromoted, None);
-        assert!(!rearmed.closed.contains(&5));
-        assert!(rearmed.mark_closed(5, Some(5)));
-
-        rearmed.record_repromoted(5);
-        assert_eq!(rearmed.record_live(5), LiveGenerationUpdate::Unchanged);
-        assert_eq!(rearmed.repromoted, None);
-        assert!(!rearmed.closed.contains(&5));
-        assert!(rearmed.mark_closed(5, Some(5)));
-        assert!(!rearmed.mark_closed(5, Some(5)));
     }
 
     fn collect_broadcast_events(
