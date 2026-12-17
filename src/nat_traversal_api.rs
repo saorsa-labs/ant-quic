@@ -1549,6 +1549,7 @@ pub(crate) mod lifecycle_points {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ReaderExitOutcome {
     Noop,
+    AlreadyRetired,
     ConnectionReaped { close_reason: ConnectionCloseReason },
     PeerDisconnected { close_reason: ConnectionCloseReason },
 }
@@ -11139,7 +11140,7 @@ impl NatTraversalEndpoint {
             .lifecycle_snapshot_for_generation(peer_id, generation)
             .or_else(|| self.connection_snapshot_by_stable_id(peer_id, stable_id));
         let Some(snapshot) = snapshot else {
-            return ReaderExitOutcome::Noop;
+            return ReaderExitOutcome::AlreadyRetired;
         };
         // #313 R1: before R1 the reader exit of a raw winner was a Noop, and
         // the connection stayed open. A connection of origin `Raw` that is
@@ -11502,17 +11503,17 @@ impl NatTraversalEndpoint {
     /// Only a replacement registering after the lock section releases
     /// survives untouched.
     ///
-    /// Returns the number of generations swept.
+    /// Returns the swept lifecycle generation IDs.
     pub(crate) fn close_all_connection_generations(
         &self,
         peer_id: &PeerId,
         close_reason: ConnectionCloseReason,
-    ) -> usize {
-        let mut swept: Vec<(usize, InnerConnection)> = Vec::new();
+    ) -> Vec<u64> {
+        let mut swept: Vec<(u64, usize, InnerConnection)> = Vec::new();
         {
             let mut lifecycle = self.connection_lifecycle.write();
             let Some(entries) = lifecycle.get_mut(peer_id) else {
-                return 0;
+                return Vec::new();
             };
             for entry in entries.iter_mut() {
                 if matches!(
@@ -11536,7 +11537,11 @@ impl NatTraversalEndpoint {
                     entry.state.name(),
                     close_reason,
                 );
-                swept.push((entry.stable_id(), entry.connection.clone()));
+                swept.push((
+                    entry.generation,
+                    entry.stable_id(),
+                    entry.connection.clone(),
+                ));
             }
         }
 
@@ -11545,7 +11550,7 @@ impl NatTraversalEndpoint {
         // `mark_connection_closed` already pairs lifecycle →
         // connection-state locking; keeping driver work out of the critical
         // section preserves that order trivially.
-        for (_, connection) in &swept {
+        for (_, _, connection) in &swept {
             if connection.close_reason().is_none()
                 && let Some(code) = close_reason.app_error_code()
             {
@@ -11560,13 +11565,16 @@ impl NatTraversalEndpoint {
             if let Some((_, removed)) = self.connections.remove_if(peer_id, |_, current| {
                 swept
                     .iter()
-                    .any(|(stable_id, _)| current.stable_id() == *stable_id)
+                    .any(|(_, stable_id, _)| current.stable_id() == *stable_id)
             }) {
                 self.release_unused_virtual_route(removed.remote_address());
             }
             self.emitted_established_events.remove(peer_id);
         }
-        swept.len()
+        swept
+            .into_iter()
+            .map(|(generation, _, _)| generation)
+            .collect()
     }
 
     /// Spawn the NAT traversal handler loop for an existing connection referenced by the endpoint.
@@ -19780,6 +19788,28 @@ mod tests {
                 state.name()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn handle_reader_exit_returns_already_retired_after_read_retirement() {
+        let (_server, client, conn) = loopback_quic_connection().await;
+        let peer_id = PeerId([0xAC; 32]);
+        let stable_id = conn.stable_id();
+        seed_lifecycle_entry(
+            &client,
+            peer_id,
+            5,
+            conn.clone(),
+            ConnectionLifecycleState::Live,
+        );
+        client.connections.insert(peer_id, conn.clone());
+        conn.close(VarInt::from_u32(0), b"peer gone");
+
+        assert!(!client.is_peer_connected(&peer_id));
+        assert!(matches!(
+            client.handle_reader_exit(&peer_id, 5, stable_id),
+            ReaderExitOutcome::AlreadyRetired
+        ));
     }
 
     /// #368: a readerless survivor must NOT be promoted — that would create

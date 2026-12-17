@@ -402,10 +402,9 @@ impl ConnectionDatagramMux {
         // retain their older `freed_at`), checking `back()` is exact for the
         // newest quarantine entry (and slightly conservative only if an older
         // overlapped block was re-queued behind a newer one).
-        !self
-            .free_local_blocks
+        self.free_local_blocks
             .back()
-            .is_some_and(|&(_, freed_at)| freed_at.elapsed() < CTX_BLOCK_REUSE_COOLDOWN)
+            .is_none_or(|&(_, freed_at)| freed_at.elapsed() >= CTX_BLOCK_REUSE_COOLDOWN)
     }
 
     fn needs_dispatcher(&self) -> bool {
