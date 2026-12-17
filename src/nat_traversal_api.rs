@@ -1794,6 +1794,9 @@ pub struct NatTraversalEndpoint {
     /// its stable_id) count as the reader of the tracked generation.
     reader_liveness_probe:
         ParkingRwLock<Option<Arc<dyn Fn(&PeerId, u64, usize) -> bool + Send + Sync>>>,
+    /// Invoked under `connection_lifecycle` when a non-`Live` generation is
+    /// promoted back to `Live` so p2p lifecycle deduplication re-arms it.
+    generation_promoted_hook: ParkingRwLock<Option<Arc<dyn Fn(&PeerId, u64) + Send + Sync>>>,
     /// #277: p2p-layer re-registration channel, signalled whenever a
     /// surviving connection is promoted back to the winner slot. Repromotion
     /// repairs the inner winner map lazily (from get_connection /
@@ -3406,6 +3409,7 @@ impl NatTraversalEndpoint {
             connections: Arc::new(dashmap::DashMap::new()),
             connection_lifecycle: Arc::new(ParkingRwLock::new(HashMap::new())),
             reader_liveness_probe: ParkingRwLock::new(None),
+            generation_promoted_hook: ParkingRwLock::new(None),
             connection_promoted_tx: ParkingRwLock::new(None),
             reader_adoption_tx: ParkingRwLock::new(None),
             orphan_connections_closed: std::sync::atomic::AtomicU64::new(0),
@@ -4024,6 +4028,7 @@ impl NatTraversalEndpoint {
             connections: Arc::new(dashmap::DashMap::new()),
             connection_lifecycle: Arc::new(ParkingRwLock::new(HashMap::new())),
             reader_liveness_probe: ParkingRwLock::new(None),
+            generation_promoted_hook: ParkingRwLock::new(None),
             connection_promoted_tx: ParkingRwLock::new(None),
             reader_adoption_tx: ParkingRwLock::new(None),
             orphan_connections_closed: std::sync::atomic::AtomicU64::new(0),
@@ -9915,6 +9920,34 @@ impl NatTraversalEndpoint {
             .map(TrackedConnection::snapshot)
     }
 
+    pub(crate) fn with_live_connection_snapshot<R>(
+        &self,
+        peer_id: &PeerId,
+        f: impl FnOnce(Option<ConnectionLifecycleSnapshot>) -> R,
+    ) -> R {
+        let lifecycle = self.connection_lifecycle.read();
+        let snapshot = lifecycle.get(peer_id).and_then(|entries| {
+            let winner_stable_id = self
+                .connections
+                .get(peer_id)
+                .filter(|entry| {
+                    let conn = entry.value();
+                    conn.is_alive() && conn.close_reason().is_none()
+                })
+                .map(|entry| entry.value().stable_id())?;
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.stable_id() == winner_stable_id
+                        && matches!(entry.state, ConnectionLifecycleState::Live)
+                        && entry.is_open()
+                })
+                .max_by_key(|entry| entry.generation)
+                .map(TrackedConnection::snapshot)
+        });
+        f(snapshot)
+    }
+
     pub(crate) fn recent_close_reason_for_peer(
         &self,
         peer_id: &PeerId,
@@ -10623,6 +10656,9 @@ impl NatTraversalEndpoint {
                 "connection lifecycle transition"
             );
             target.become_live();
+            if let Some(hook) = self.generation_promoted_hook.read().as_ref() {
+                hook(peer_id, target_generation);
+            }
             let connection = target.connection.clone();
             self.connections.insert(*peer_id, connection.clone());
             self.emitted_established_events.insert(*peer_id);
@@ -10648,6 +10684,13 @@ impl NatTraversalEndpoint {
         probe: Arc<dyn Fn(&PeerId, u64, usize) -> bool + Send + Sync>,
     ) {
         *self.reader_liveness_probe.write() = Some(probe);
+    }
+
+    pub(crate) fn set_generation_promoted_hook(
+        &self,
+        hook: Arc<dyn Fn(&PeerId, u64) + Send + Sync>,
+    ) {
+        *self.generation_promoted_hook.write() = Some(hook);
     }
 
     /// #277: install the p2p-layer receiver for promoted survivors. Must be
@@ -11011,7 +11054,8 @@ impl NatTraversalEndpoint {
             // claim; the drain owns the reader restart.
             replacement.reader_restart_pending_since = Some(Instant::now());
         }
-        if !matches!(replacement.state, ConnectionLifecycleState::Live) {
+        let transitioned_to_live = !matches!(replacement.state, ConnectionLifecycleState::Live);
+        if transitioned_to_live {
             info!(
                 target: "ant_quic::p2p_endpoint::lifecycle",
                 peer_id = %Self::lifecycle_peer_prefix(peer_id),
@@ -11024,6 +11068,9 @@ impl NatTraversalEndpoint {
                 "connection lifecycle transition"
             );
             replacement.become_live();
+            if let Some(hook) = self.generation_promoted_hook.read().as_ref() {
+                hook(peer_id, replacement_generation);
+            }
         }
         let connection = replacement.connection.clone();
         let promoted = PromotedConnection {
