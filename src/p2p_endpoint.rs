@@ -106,7 +106,7 @@ pub use crate::nat_traversal_api::TraversalPhase;
 use crate::nat_traversal_api::UNAUTHENTICATED_GENERATION;
 use crate::nat_traversal_api::{
     ConstrainedEventWithAddr, NatTraversalEndpoint, NatTraversalError, NatTraversalEvent, PeerId,
-    TraversalFailureReason,
+    ReaderExitOutcome, TraversalFailureReason,
 };
 use crate::peer_directory::{PeerDirectorySnapshot, PeerDiscoverySource};
 use crate::port_mapping::{
@@ -811,11 +811,44 @@ impl Drop for UniReadInFlight {
 /// #368 F2: per-peer bound on exited-reader tombstones.
 const EXITED_READER_TOMBSTONE_CAP: usize = 64;
 
+const CLOSED_GENERATION_HISTORY_CAP: usize = 64;
+
+/// Per-peer lifecycle generation state published to subscribers.
+#[derive(Debug, Default)]
+struct PeerGenerationHistory {
+    live: Option<u64>,
+    closed: VecDeque<u64>,
+}
+
+impl PeerGenerationHistory {
+    /// Record `generation` as live and return the previously live generation.
+    fn record_live(&mut self, generation: u64) -> Option<u64> {
+        self.closed.retain(|&g| g != generation);
+        self.live.replace(generation)
+    }
+
+    /// Claim the single `Closed` emission for `generation`.
+    fn mark_closed(&mut self, generation: u64) -> bool {
+        if self.closed.contains(&generation) {
+            return false;
+        }
+        self.closed.push_back(generation);
+        while self.closed.len() > CLOSED_GENERATION_HISTORY_CAP {
+            self.closed.pop_front();
+        }
+        true
+    }
+}
+
+type PeerGenerationMap = ParkingRwLock<HashMap<PeerId, PeerGenerationHistory>>;
+
 #[derive(Debug, Clone, Copy)]
 struct ReaderExitEvent {
     peer_id: PeerId,
     generation: u64,
     conn_stable_id: usize,
+    tracked: bool,
+    transport_close: Option<ConnectionCloseReason>,
     /// #313: the exiting task's owner id (see [`ReaderTaskHandle::owner_id`]).
     owner_id: u64,
 }
@@ -911,14 +944,22 @@ fn reap_reader_handles(handles: &mut HashMap<PeerId, Vec<ReaderTaskHandle>>) {
 /// #313: teardown of a peer's readers. Running owners are cancelled and
 /// aborted and marked Stopping; their records stay until reaped, so no other
 /// reader can be admitted for those connections before they have stopped.
-fn stop_peer_readers(handles: &mut HashMap<PeerId, Vec<ReaderTaskHandle>>, peer_id: &PeerId) {
+///
+/// Returns the generations of the running readers it stopped.
+fn stop_peer_readers(
+    handles: &mut HashMap<PeerId, Vec<ReaderTaskHandle>>,
+    peer_id: &PeerId,
+) -> Vec<u64> {
+    let mut stopped = Vec::new();
     if let Some(entries) = handles.get_mut(peer_id) {
         for handle in entries.iter_mut().filter(|handle| handle.is_running()) {
             handle.state = ReaderOwnerState::Stopping;
             handle.cancel.cancel();
             handle.abort_handle.abort();
+            stopped.push(handle.generation);
         }
     }
+    stopped
 }
 
 #[cfg(all(test, feature = "network-discovery"))]
@@ -930,6 +971,8 @@ impl ReaderExitEvent {
             peer_id,
             generation,
             conn_stable_id,
+            tracked: false,
+            transport_close: None,
             owner_id: u64::MAX,
         }
     }
@@ -2071,8 +2114,8 @@ pub struct P2pEndpoint {
     /// Peer-scoped lifecycle broadcast channels, created lazily on subscribe.
     peer_event_channels: Arc<ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>>,
 
-    /// Last live generation published for each peer.
-    peer_event_generations: Arc<ParkingRwLock<HashMap<PeerId, u64>>>,
+    /// Per-peer lifecycle generation state published to subscribers.
+    peer_event_generations: Arc<PeerGenerationMap>,
 
     /// Circuit-breaker for coordinator peers (tracks failures by address).
     pub(crate) coordinator_health: Arc<crate::coordinator_health::CoordinatorHealth>,
@@ -3753,7 +3796,7 @@ async fn do_cleanup_connection(
     event_tx: &broadcast::Sender<P2pEvent>,
     peer_event_tx: &broadcast::Sender<(PeerId, PeerLifecycleEvent)>,
     peer_event_channels: &ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>,
-    peer_event_generations: &ParkingRwLock<HashMap<PeerId, u64>>,
+    peer_event_generations: &PeerGenerationMap,
     ack_waiters: &ParkingRwLock<HashMap<usize, AckWaiterMap>>,
     peer_id: &PeerId,
     reason: DisconnectReason,
@@ -3809,20 +3852,18 @@ async fn do_cleanup_connection(
     }
 
     if let Some(snapshot) = lifecycle_snapshot {
-        emit_peer_lifecycle_event(
+        emit_peer_closed_once(
             peer_event_tx,
             peer_event_channels,
+            peer_event_generations,
             *peer_id,
-            PeerLifecycleEvent::Closed {
-                generation: snapshot.generation,
-                reason: close_reason,
-            },
+            snapshot.generation,
+            close_reason,
         );
         fail_ack_waiters_for_connection(ack_waiters, snapshot.stable_id, close_reason);
         // Keep the generation recorded in `peer_event_generations` so the next
         // registration emits Replaced{old,new} when a replacement races the close.
         // The entry will be overwritten when a new connection registers.
-        let _ = peer_event_generations;
     }
 
     // Tear down all background readers for this peer. Cooperative cancel first
@@ -3832,12 +3873,26 @@ async fn do_cleanup_connection(
     // #313: the readers' records are kept (Stopping) until each task has
     // terminated, so no reader can be admitted for those connections while a
     // torn-down reader may still accept or dispatch streams.
-    {
+    let stopped_generations = {
         let mut handles = reader_handles.write().await;
         if if_unroutable && inner.is_peer_connected(peer_id) {
             return false;
         }
-        stop_peer_readers(&mut handles, peer_id);
+        stop_peer_readers(&mut handles, peer_id)
+    };
+    let live_generation = peer_event_generations
+        .read()
+        .get(peer_id)
+        .and_then(|history| history.live);
+    if let Some(generation) = live_generation.filter(|live| stopped_generations.contains(live)) {
+        emit_peer_closed_once(
+            peer_event_tx,
+            peer_event_channels,
+            peer_event_generations,
+            *peer_id,
+            generation,
+            close_reason,
+        );
     }
 
     let removed = if if_unroutable {
@@ -4139,6 +4194,30 @@ fn emit_peer_lifecycle_event(
                 "silent drop"
             );
         }
+    }
+}
+
+/// Emit `PeerLifecycleEvent::Closed` at most once per `(peer_id, generation)`.
+fn emit_peer_closed_once(
+    peer_event_tx: &broadcast::Sender<(PeerId, PeerLifecycleEvent)>,
+    peer_event_channels: &ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>,
+    peer_event_generations: &PeerGenerationMap,
+    peer_id: PeerId,
+    generation: u64,
+    reason: ConnectionCloseReason,
+) {
+    let claimed = peer_event_generations
+        .write()
+        .entry(peer_id)
+        .or_default()
+        .mark_closed(generation);
+    if claimed {
+        emit_peer_lifecycle_event(
+            peer_event_tx,
+            peer_event_channels,
+            peer_id,
+            PeerLifecycleEvent::Closed { generation, reason },
+        );
     }
 }
 
@@ -9732,7 +9811,8 @@ impl P2pEndpoint {
             let mut spawn_watcher = false;
             let lifecycle_events = {
                 let mut generations = self.peer_event_generations.write();
-                match generations.insert(peer_conn.peer_id, snapshot.generation) {
+                let history = generations.entry(peer_conn.peer_id).or_default();
+                match history.record_live(snapshot.generation) {
                     None => {
                         spawn_watcher = true;
                         vec![PeerLifecycleEvent::Established {
@@ -9741,20 +9821,23 @@ impl P2pEndpoint {
                     }
                     Some(previous_generation) if previous_generation != snapshot.generation => {
                         spawn_watcher = true;
-                        vec![
-                            PeerLifecycleEvent::Replaced {
-                                old_generation: previous_generation,
-                                new_generation: snapshot.generation,
-                            },
-                            PeerLifecycleEvent::Closing {
-                                generation: previous_generation,
-                                reason: ConnectionCloseReason::Superseded,
-                            },
-                            PeerLifecycleEvent::Closed {
-                                generation: previous_generation,
-                                reason: ConnectionCloseReason::Superseded,
-                            },
-                        ]
+                        let mut events = vec![PeerLifecycleEvent::Replaced {
+                            old_generation: previous_generation,
+                            new_generation: snapshot.generation,
+                        }];
+                        if history.mark_closed(previous_generation) {
+                            events.extend([
+                                PeerLifecycleEvent::Closing {
+                                    generation: previous_generation,
+                                    reason: ConnectionCloseReason::Superseded,
+                                },
+                                PeerLifecycleEvent::Closed {
+                                    generation: previous_generation,
+                                    reason: ConnectionCloseReason::Superseded,
+                                },
+                            ]);
+                        }
+                        events
                     }
                     Some(_) => Vec::new(),
                 }
@@ -9990,14 +10073,13 @@ impl P2pEndpoint {
         {
             return;
         }
-        emit_peer_lifecycle_event(
+        emit_peer_closed_once(
             &self.peer_event_tx,
             self.peer_event_channels.as_ref(),
+            self.peer_event_generations.as_ref(),
             *peer_id,
-            PeerLifecycleEvent::Closed {
-                generation: snapshot.generation,
-                reason: close_reason,
-            },
+            snapshot.generation,
+            close_reason,
         );
         fail_ack_waiters_for_connection(self.ack_waiters.as_ref(), stable_id, close_reason);
 
@@ -13152,7 +13234,7 @@ impl P2pEndpoint {
             let mut handles = self.reader_handles.write().await;
             let peers: Vec<PeerId> = handles.keys().copied().collect();
             for peer_id in &peers {
-                stop_peer_readers(&mut handles, peer_id);
+                let _ = stop_peer_readers(&mut handles, peer_id);
             }
         }
 
@@ -13936,6 +14018,7 @@ impl P2pEndpoint {
         {
             return ReaderStart::NotStarted;
         }
+        let tracked = lifecycle_snapshot.is_some();
         let generation = lifecycle_snapshot
             .map(|snapshot| snapshot.generation)
             .unwrap_or(conn_stable_id as u64);
@@ -14428,6 +14511,11 @@ impl P2pEndpoint {
                     peer_id,
                     generation,
                     conn_stable_id,
+                    tracked,
+                    transport_close: connection
+                        .close_reason()
+                        .as_ref()
+                        .map(ConnectionCloseReason::from_connection_error),
                     owner_id,
                 })
                 .is_err()
@@ -14800,6 +14888,8 @@ impl P2pEndpoint {
                     peer_id,
                     generation,
                     conn_stable_id,
+                    tracked,
+                    transport_close,
                     owner_id,
                 }) = maybe_reader_exit
                 else {
@@ -14897,42 +14987,37 @@ impl P2pEndpoint {
                     );
 
                     let exit_outcome =
-                        inner.handle_reader_exit(&peer_id, generation, conn_stable_id);
+                        match inner.handle_reader_exit(&peer_id, generation, conn_stable_id) {
+                            ReaderExitOutcome::AlreadyRetired if tracked => {
+                                ReaderExitOutcome::ConnectionReaped {
+                                    close_reason: transport_close
+                                        .unwrap_or(ConnectionCloseReason::ReaderExit),
+                                }
+                            }
+                            outcome => outcome,
+                        };
                     match exit_outcome {
-                        crate::nat_traversal_api::ReaderExitOutcome::Noop => {
+                        ReaderExitOutcome::Noop | ReaderExitOutcome::AlreadyRetired => {
                             debug!(
                                 "Reader task exited for peer {:?} (generation {}, conn stable_id {}); no lifecycle entry remained",
                                 peer_id, generation, conn_stable_id
                             );
                             break 'side_effects;
                         }
-                        crate::nat_traversal_api::ReaderExitOutcome::ConnectionReaped {
-                            close_reason,
-                        } => {
-                            if let Some(snapshot) = snapshot_before {
-                                fail_ack_waiters_for_connection(
-                                    ack_waiters.as_ref(),
-                                    snapshot.stable_id,
-                                    close_reason,
-                                );
-                                match snapshot.state {
-                                crate::connection_lifecycle::ConnectionLifecycleState::Superseded { .. }
-                                | crate::connection_lifecycle::ConnectionLifecycleState::Live => {
-                                    emit_peer_lifecycle_event(
-                                        &peer_event_tx,
-                                        peer_event_channels.as_ref(),
-                                        peer_id,
-                                        PeerLifecycleEvent::Closed {
-                                            generation: snapshot.generation,
-                                            reason: close_reason,
-                                        },
-                                    );
-                                }
-                                crate::connection_lifecycle::ConnectionLifecycleState::Retiring { .. }
-                                | crate::connection_lifecycle::ConnectionLifecycleState::Closing { .. }
-                                | crate::connection_lifecycle::ConnectionLifecycleState::Closed { .. } => {}
-                            }
-                            }
+                        ReaderExitOutcome::ConnectionReaped { close_reason } => {
+                            fail_ack_waiters_for_connection(
+                                ack_waiters.as_ref(),
+                                conn_stable_id,
+                                close_reason,
+                            );
+                            emit_peer_closed_once(
+                                &peer_event_tx,
+                                peer_event_channels.as_ref(),
+                                peer_event_generations.as_ref(),
+                                peer_id,
+                                snapshot_before.map_or(generation, |snapshot| snapshot.generation),
+                                close_reason,
+                            );
                             // `ConnectionReaped` means this generation lost the
                             // connection race (superseded / closing / closed). That
                             // must NOT suppress peer-wide cleanup unless a live
@@ -14979,9 +15064,7 @@ impl P2pEndpoint {
                             )
                             .await;
                         }
-                        crate::nat_traversal_api::ReaderExitOutcome::PeerDisconnected {
-                            close_reason,
-                        } => {
+                        ReaderExitOutcome::PeerDisconnected { close_reason } => {
                             emit_peer_lifecycle_event(
                                 &peer_event_tx,
                                 peer_event_channels.as_ref(),
@@ -14991,14 +15074,13 @@ impl P2pEndpoint {
                                     reason: close_reason,
                                 },
                             );
-                            emit_peer_lifecycle_event(
+                            emit_peer_closed_once(
                                 &peer_event_tx,
                                 peer_event_channels.as_ref(),
+                                peer_event_generations.as_ref(),
                                 peer_id,
-                                PeerLifecycleEvent::Closed {
-                                    generation,
-                                    reason: close_reason,
-                                },
+                                generation,
+                                close_reason,
                             );
                             fail_ack_waiters_for_connection(
                                 ack_waiters.as_ref(),
@@ -15630,6 +15712,188 @@ mod tests {
         );
         let _ = a.shutdown().await;
         let _ = b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    fn count_closed_events(
+        events: &mut broadcast::Receiver<(PeerId, PeerLifecycleEvent)>,
+        peer_id: PeerId,
+        generation: u64,
+    ) -> usize {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|(id, event)| {
+                *id == peer_id
+                    && matches!(
+                        event,
+                        PeerLifecycleEvent::Closed {
+                            generation: closed_gen,
+                            ..
+                        } if *closed_gen == generation
+                    )
+            })
+            .count()
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reader_exit_emits_closed_after_read_retires_dead_connection() {
+        let (a, b, connection) = loopback_quic_pair().await;
+        let (a_id, b_id) = (a.peer_id(), b.peer_id());
+        let generation = a
+            .current_connection_generation(&b_id)
+            .expect("live generation");
+        let stable_id = connection.stable_id();
+        let hooks = reader_test_hooks::arm(a.reader_hooks_key(), stable_id);
+        hooks.pause_exit_side_effects.store(true, Ordering::SeqCst);
+        let mut lifecycle = a.subscribe_all_peer_events();
+        let mut events = a.subscribe();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while b.disconnect(&a_id).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while !hooks.exit_paused.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reader exit paused");
+
+        assert!(!a.inner.is_peer_connected(&b_id));
+        hooks.release_exit();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.connected_peers_map_len().await != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("peer removed without reaper");
+
+        assert_eq!(count_closed_events(&mut lifecycle, b_id, generation), 1);
+        assert!(collect_broadcast_events(&mut events).iter().any(|event| {
+            matches!(
+                event,
+                P2pEvent::PeerDisconnected { peer_id, .. } if *peer_id == b_id
+            )
+        }));
+
+        tokio::time::timeout(Duration::from_secs(10), a.connect_addr(shim_addr(&b)))
+            .await
+            .expect("reconnect timeout")
+            .expect("reconnect");
+        let post_reconnect: Vec<_> = std::iter::from_fn(|| lifecycle.try_recv().ok()).collect();
+        assert!(
+            post_reconnect.iter().any(|(id, event)| {
+                *id == b_id
+                    && matches!(
+                        event,
+                        PeerLifecycleEvent::Replaced { old_generation, .. }
+                            if *old_generation == generation
+                    )
+            }),
+            "expected Replaced for old generation {generation}: {post_reconnect:?}"
+        );
+        assert!(
+            !post_reconnect.iter().any(|(id, event)| {
+                *id == b_id
+                    && matches!(
+                        event,
+                        PeerLifecycleEvent::Closing { generation: g, .. }
+                            | PeerLifecycleEvent::Closed { generation: g, .. }
+                            if *g == generation
+                    )
+            }),
+            "old generation {generation} must not emit Closing/Closed again: {post_reconnect:?}"
+        );
+
+        reader_test_hooks::disarm(a.reader_hooks_key(), stable_id);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reaper_unroutable_cleanup_emits_closed_when_aborting_reader() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let _accept_b = shim_accept(&b);
+
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), a.attempt_direct_handshake(b_addr))
+                .await
+                .expect("handshake timeout")
+                .expect("handshake");
+        let stable_id = connection.stable_id();
+        let hooks = reader_test_hooks::arm(a.reader_hooks_key(), stable_id);
+        hooks.pause_first_attempt_loop.store(true, Ordering::SeqCst);
+        a.inner
+            .add_connection_with_outcome(b_id, connection.clone())
+            .expect("register");
+        a.spawn_reader_task(b_id, connection.clone()).await;
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Client,
+            authenticated: true,
+            connected_at: Instant::now(),
+            last_activity: Instant::now(),
+        })
+        .await;
+
+        let generation = a
+            .current_connection_generation(&b_id)
+            .expect("live generation");
+        let mut lifecycle = a.subscribe_all_peer_events();
+
+        connection.close(crate::VarInt::from_u32(0), b"transport lost");
+        let removed = do_cleanup_connection(
+            &*a.connected_peers,
+            &*a.inner,
+            &*a.reader_handles,
+            &*a.direct_path_statuses,
+            &*a.stats,
+            &a.event_tx,
+            &a.peer_event_tx,
+            a.peer_event_channels.as_ref(),
+            a.peer_event_generations.as_ref(),
+            a.ack_waiters.as_ref(),
+            &b_id,
+            DisconnectReason::Timeout,
+            ConnectionCloseReason::TimedOut,
+            CleanupScope::IfUnroutable,
+        )
+        .await;
+
+        assert!(removed);
+        assert_eq!(count_closed_events(&mut lifecycle, b_id, generation), 1);
+
+        reader_test_hooks::disarm(a.reader_hooks_key(), stable_id);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[test]
+    fn generation_history_deduplicates_closed_and_allows_repromotion() {
+        let mut history = PeerGenerationHistory::default();
+        assert_eq!(history.record_live(10), None);
+        assert!(history.mark_closed(10));
+        assert!(!history.mark_closed(10));
+
+        assert_eq!(history.record_live(11), Some(10));
+        assert!(!history.mark_closed(10));
+
+        assert_eq!(history.record_live(10), Some(11));
+        assert!(history.mark_closed(10));
+        assert!(!history.mark_closed(10));
+
+        for generation in 100..200 {
+            assert!(history.mark_closed(generation));
+        }
+        assert!(history.closed.len() <= CLOSED_GENERATION_HISTORY_CAP);
     }
 
     fn collect_broadcast_events(
