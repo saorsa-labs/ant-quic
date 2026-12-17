@@ -832,11 +832,11 @@ impl PeerGenerationHistory {
     /// Record `generation` as live unless it already closed or is a stale
     /// lower generation that was not repromoted.
     fn record_live(&mut self, generation: u64) -> LiveGenerationUpdate {
-        if self.closed.contains(&generation) {
+        let is_repromoted = self.repromoted == Some(generation);
+        if !is_repromoted && self.closed.contains(&generation) {
             return LiveGenerationUpdate::Unchanged;
         }
-        let is_repromoted = self.repromoted == Some(generation);
-        match self.live {
+        let update = match self.live {
             None => {
                 self.live = Some(generation);
                 self.repromoted = None;
@@ -853,25 +853,28 @@ impl PeerGenerationHistory {
                 self.repromoted = None;
                 LiveGenerationUpdate::Replaced(current)
             }
-            Some(_) => LiveGenerationUpdate::Unchanged,
+            Some(_) => return LiveGenerationUpdate::Unchanged,
+        };
+        if is_repromoted {
+            self.closed.retain(|&g| g != generation);
         }
+        update
     }
 
-    /// Re-arm a repromoted generation without changing `live`, so
-    /// `register_connected_peer` still emits `Established`/`Replaced` while
-    /// immediate teardown can claim `Closed` once.
+    /// Record a pending repromotion without clearing `closed` or changing `live`;
+    /// `closed` is only cleared once `record_live` publishes `generation` live.
     fn record_repromoted(&mut self, generation: u64) {
-        self.closed.retain(|&g| g != generation);
         self.repromoted = Some(generation);
     }
 
     /// Claim the single `Closed` emission for `generation`.
     fn mark_closed(&mut self, generation: u64) -> bool {
-        if self.repromoted == Some(generation) {
+        let was_repromoted = self.repromoted == Some(generation);
+        if was_repromoted {
             self.repromoted = None;
         }
         if self.closed.contains(&generation) {
-            return false;
+            return was_repromoted;
         }
         self.closed.push_back(generation);
         while self.closed.len() > CLOSED_GENERATION_HISTORY_CAP {
@@ -16769,6 +16772,111 @@ mod tests {
             assert!(history.mark_closed(generation));
         }
         assert!(history.closed.len() <= CLOSED_GENERATION_HISTORY_CAP);
+    }
+
+    #[test]
+    fn unpublished_repromotion_stays_closed_when_superseded_or_overwritten() {
+        // (a) Newer generation supersedes an unpublished repromotion.
+        let mut superseded = PeerGenerationHistory::default();
+        assert_eq!(superseded.record_live(1), LiveGenerationUpdate::Established);
+        assert_eq!(superseded.record_live(2), LiveGenerationUpdate::Replaced(1));
+        assert!(superseded.mark_closed(1));
+
+        superseded.record_repromoted(1);
+        assert_eq!(superseded.live, Some(2));
+        assert_eq!(superseded.repromoted, Some(1));
+        assert!(superseded.closed.contains(&1));
+
+        assert_eq!(superseded.record_live(3), LiveGenerationUpdate::Replaced(2));
+        assert_eq!(superseded.live, Some(3));
+        assert_eq!(superseded.repromoted, None);
+        assert!(superseded.closed.contains(&1));
+        assert!(!superseded.mark_closed(1));
+        assert_eq!(superseded.record_live(1), LiveGenerationUpdate::Unchanged);
+        assert!(superseded.mark_closed(3));
+        assert!(!superseded.mark_closed(3));
+
+        // Same interleaving when no generation has been published live yet.
+        let mut fresh_superseded = PeerGenerationHistory::default();
+        assert!(fresh_superseded.mark_closed(1));
+        fresh_superseded.record_repromoted(1);
+        assert_eq!(
+            fresh_superseded.record_live(3),
+            LiveGenerationUpdate::Established
+        );
+        assert_eq!(fresh_superseded.live, Some(3));
+        assert_eq!(fresh_superseded.repromoted, None);
+        assert!(!fresh_superseded.mark_closed(1));
+
+        // (b) Another survivor is repromoted before the first is published live.
+        let mut overwritten = PeerGenerationHistory::default();
+        assert_eq!(
+            overwritten.record_live(0),
+            LiveGenerationUpdate::Established
+        );
+        assert_eq!(
+            overwritten.record_live(1),
+            LiveGenerationUpdate::Replaced(0)
+        );
+        assert!(overwritten.mark_closed(0));
+        assert_eq!(
+            overwritten.record_live(2),
+            LiveGenerationUpdate::Replaced(1)
+        );
+        assert!(overwritten.mark_closed(1));
+
+        overwritten.record_repromoted(1);
+        overwritten.record_repromoted(0);
+        assert_eq!(overwritten.live, Some(2));
+        assert_eq!(overwritten.repromoted, Some(0));
+        assert!(overwritten.closed.contains(&1));
+        assert!(overwritten.closed.contains(&0));
+        assert!(!overwritten.mark_closed(1));
+        assert_eq!(overwritten.record_live(1), LiveGenerationUpdate::Unchanged);
+        assert_eq!(overwritten.repromoted, Some(0));
+
+        assert_eq!(
+            overwritten.record_live(0),
+            LiveGenerationUpdate::Replaced(2)
+        );
+        assert_eq!(overwritten.live, Some(0));
+        assert_eq!(overwritten.repromoted, None);
+        assert!(!overwritten.closed.contains(&0));
+        assert!(overwritten.closed.contains(&1));
+        assert!(overwritten.mark_closed(0));
+        assert!(!overwritten.mark_closed(0));
+        assert!(!overwritten.mark_closed(1));
+
+        // Pre-registration death of the overwriting survivor.
+        let mut overwritten_death = PeerGenerationHistory::default();
+        assert!(overwritten_death.mark_closed(0));
+        assert!(overwritten_death.mark_closed(1));
+        overwritten_death.record_repromoted(1);
+        overwritten_death.record_repromoted(0);
+        assert!(!overwritten_death.mark_closed(1));
+        assert!(overwritten_death.mark_closed(0));
+        assert!(!overwritten_death.mark_closed(0));
+        assert_eq!(overwritten_death.repromoted, None);
+        assert!(overwritten_death.closed.contains(&0));
+        assert!(overwritten_death.closed.contains(&1));
+
+        // Publishing a previously closed repromoted generation clears `closed` on both
+        // `Established` and same-generation `Unchanged` commits.
+        let mut rearmed = PeerGenerationHistory::default();
+        assert!(rearmed.mark_closed(5));
+        rearmed.record_repromoted(5);
+        assert_eq!(rearmed.record_live(5), LiveGenerationUpdate::Established);
+        assert_eq!(rearmed.live, Some(5));
+        assert_eq!(rearmed.repromoted, None);
+        assert!(!rearmed.closed.contains(&5));
+        assert!(rearmed.mark_closed(5));
+
+        rearmed.record_repromoted(5);
+        assert_eq!(rearmed.record_live(5), LiveGenerationUpdate::Unchanged);
+        assert_eq!(rearmed.repromoted, None);
+        assert!(!rearmed.closed.contains(&5));
+        assert!(rearmed.mark_closed(5));
+        assert!(!rearmed.mark_closed(5));
     }
 
     fn collect_broadcast_events(
