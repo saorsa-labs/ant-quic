@@ -1,0 +1,92 @@
+{
+  "pqc_memory_pool_bench::concurrent_pool_access": {
+    "mean": 91764.90399609986,
+    "lower": 91458.8239985584,
+    "upper": 92088.67607331995
+  },
+  "pqc_memory_pool_bench::direct_ml_kem_public_key": {
+    "mean": 0.163566881366005,
+    "lower": 0.16329939414403613,
+    "upper": 0.16389128722710894
+  },
+  "pqc_memory_pool_bench::pool_ml_kem_public_key": {
+    "mean": 78.0135852128307,
+    "lower": 77.89627677726814,
+    "upper": 78.17077085966307
+  },
+  "pqc_memory_pool_bench::pool_ml_kem_secret_key": {
+    "mean": 94.76481781381551,
+    "lower": 94.64876594175372,
+    "upper": 94.93641257602125
+  },
+  "quic_benchmarks::bytes/clone_1kb": {
+    "mean": 16.368177536283646,
+    "lower": 16.338764917665205,
+    "upper": 16.410441121439696
+  },
+  "quic_benchmarks::bytes/create_large": {
+    "mean": 1711.400428688464,
+    "lower": 1709.9165245235588,
+    "upper": 1713.6423047930382
+  },
+  "quic_benchmarks::bytes/create_medium": {
+    "mean": 17.448306962036845,
+    "lower": 17.42578669374164,
+    "upper": 17.483507392902645
+  },
+  "quic_benchmarks::bytes/create_small": {
+    "mean": 1.4975384876090594,
+    "lower": 1.4720310933953267,
+    "upper": 1.5226359980459985
+  },
+  "quic_benchmarks::duration/as_nanos": {
+    "mean": 0.7687178074738374,
+    "lower": 0.7677912706354663,
+    "upper": 0.7698497890322842
+  },
+  "quic_benchmarks::duration/from_millis": {
+    "mean": 0.9836736202168644,
+    "lower": 0.981441107633875,
+    "upper": 0.9868357979339685
+  },
+  "quic_benchmarks::patterns/option_unwrap_or": {
+    "mean": 0.6133049101975208,
+    "lower": 0.609411549671925,
+    "upper": 0.6167284045375663
+  },
+  "quic_benchmarks::patterns/result_ok": {
+    "mean": 0.4270610828157033,
+    "lower": 0.42554028529464516,
+    "upper": 0.42871431904246926
+  },
+  "quic_benchmarks::transport_error/create_protocol_violation": {
+    "mean": 8.345013565995732,
+    "lower": 8.335950877040327,
+    "upper": 8.356851006608665
+  },
+  "quic_benchmarks::transport_error/create_with_reason": {
+    "mean": 8.514540918986022,
+    "lower": 8.502297320810756,
+    "upper": 8.532792360610774
+  },
+  "quic_benchmarks::varint/compare": {
+    "mean": 0.6549250295522597,
+    "lower": 0.6535977790056245,
+    "upper": 0.6570629641762368
+  },
+  "quic_benchmarks::varint/create_large": {
+    "mean": 0.3283687870723174,
+    "lower": 0.32688406694258465,
+    "upper": 0.33036179867400045
+  },
+  "quic_benchmarks::varint/create_medium": {
+    "mean": 0.32966667293070673,
+    "lower": 0.328258994967464,
+    "upper": 0.33144458073308863
+  },
+  "quic_benchmarks::varint/create_small": {
+    "mean": 0.32691889123746576,
+    "lower": 0.3264795925194057,
+    "upper": 0.3274626638876537
+  }
+}
