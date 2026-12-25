@@ -17,7 +17,7 @@ If you discover a security vulnerability in ant-quic, please report it responsib
 ### How to Report
 
 1. **DO NOT** create a public GitHub issue for security vulnerabilities
-2. Email security reports to: security@maidsafe.net
+2. Email security reports to: david@saorsalabs.com
 3. Use our PGP key for sensitive information (key ID: [TBD])
 
 ### What to Include
@@ -133,6 +133,6 @@ ant-quic follows security best practices from:
 
 ## Contact
 
-- Security Team: security@maidsafe.net
+- Security Team: david@saorsalabs.com
 - Project Maintainers: @dirvine
 - Security Advisory URL: https://github.com/saorsa-labs/ant-quic/security/advisories
