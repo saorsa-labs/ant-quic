@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Ratchet check for test-suite time hygiene (sleep, wall-clock now, #[ignore]).
+"""Ratchet check for test-suite time hygiene (real vs. paused sleep, wall-clock now, #[ignore]).
 
 Fails if test-code counts exceed `scripts/ci/time-hygiene-baseline.json`.
 Prints a notice when counts drop so the baseline can be lowered.
-Note: `start_paused = true` tests are still scanned; future iterations can
-exempt them or switch to clippy `disallowed-methods` per tier.
+
+Distinguishes `#[tokio::test(start_paused = true)]` virtual-time sleeps
+(`test_sleep_paused`) from real-time sleeps (`test_sleep_real`). Only
+`test_sleep_real`, `test_now`, `test_ignore`, and `test_ignore_no_reason`
+are ratcheted; `test_sleep_paused` is reported for visibility.
 """
 from __future__ import annotations
 
@@ -18,7 +21,8 @@ from collections import Counter
 from pathlib import Path
 
 RE_CFG_TEST = re.compile(r"#\[\s*cfg\s*\([^]]*\btest\b[^]]*\)\s*\]")
-RE_TEST_ATTR = re.compile(r"#\[\s*(?:tokio::|async_std::)?test\b")
+RE_TEST_ATTR = re.compile(r"#\[\s*(?:tokio::|async_std::)?test\b([^]]*)\]")
+RE_START_PAUSED = re.compile(r"\bstart_paused\s*=\s*true\b")
 RE_SLEEP = re.compile(
     r"\b(?:tokio::time::sleep|std::thread::sleep|thread::sleep|time::sleep|sleep)\s*\("
 )
@@ -26,6 +30,7 @@ RE_CLOCK = re.compile(r"\b(?:std::time::)?(?:Instant|SystemTime)::now\s*\(\s*\)"
 RE_IGNORE = re.compile(r"#\[\s*ignore(?:\s*=\s*\"([^\"]*)\")?\s*\]")
 
 DEFAULT_BASELINE = Path("scripts/ci/time-hygiene-baseline.json")
+RATCHET_KEYS = ("test_sleep_real", "test_now", "test_ignore", "test_ignore_no_reason")
 
 
 def strip_comments_and_strings(line: str) -> str:
@@ -71,25 +76,42 @@ def scan_text(text: str, file_is_test: bool) -> Counter:
     counts: Counter = Counter()
     brace_depth = 0
     test_scope_depth: list[int] = []
+    paused_scope_depth: list[int] = []
     pending_test_attr = False
+    pending_paused_attr = False
 
     for raw in text.splitlines():
         code = strip_comments_and_strings(raw)
-        if not file_is_test:
-            if RE_CFG_TEST.search(code) or RE_TEST_ATTR.search(code):
-                pending_test_attr = True
-            if pending_test_attr and "{" in code:
+
+        if RE_CFG_TEST.search(code):
+            pending_test_attr = True
+        m_test = RE_TEST_ATTR.search(code)
+        if m_test:
+            pending_test_attr = True
+            if RE_START_PAUSED.search(m_test.group(1) or ""):
+                pending_paused_attr = True
+
+        if (pending_test_attr or pending_paused_attr) and "{" in code:
+            if pending_test_attr and not file_is_test:
                 test_scope_depth.append(brace_depth)
-                pending_test_attr = False
-            elif pending_test_attr and code.strip().endswith(";"):
-                pending_test_attr = False
+            if pending_paused_attr:
+                paused_scope_depth.append(brace_depth)
+            pending_test_attr = False
+            pending_paused_attr = False
+        elif (pending_test_attr or pending_paused_attr) and code.strip().endswith(";"):
+            pending_test_attr = False
+            pending_paused_attr = False
 
         in_test = file_is_test or bool(test_scope_depth)
+        in_paused = bool(paused_scope_depth)
         prefix = "test_" if in_test else "prod_"
 
         sleeps = len(RE_SLEEP.findall(code))
         if sleeps:
-            counts[f"{prefix}sleep"] += sleeps
+            if in_test:
+                counts["test_sleep_paused" if in_paused else "test_sleep_real"] += sleeps
+            else:
+                counts["prod_sleep"] += sleeps
         clocks = len(RE_CLOCK.findall(code))
         if clocks:
             counts[f"{prefix}now"] += clocks
@@ -102,6 +124,8 @@ def scan_text(text: str, file_is_test: bool) -> Counter:
         brace_depth += code.count("{") - code.count("}")
         while test_scope_depth and brace_depth <= test_scope_depth[-1]:
             test_scope_depth.pop()
+        while paused_scope_depth and brace_depth <= paused_scope_depth[-1]:
+            paused_scope_depth.pop()
 
     return counts
 
@@ -117,19 +141,24 @@ def scan_repo(root: Path) -> dict[str, int]:
         p = root / rel
         if not p.is_file():
             continue
-        total.update(scan_text(p.read_text(encoding="utf-8", errors="replace"), is_test_path(rel)))
+        total.update(
+            scan_text(p.read_text(encoding="utf-8", errors="replace"), is_test_path(rel))
+        )
     return {
-        "test_sleep": int(total["test_sleep"]),
+        "test_sleep_real": int(total["test_sleep_real"]),
+        "test_sleep_paused": int(total["test_sleep_paused"]),
         "test_now": int(total["test_now"]),
         "test_ignore": int(total["test_ignore"]),
         "test_ignore_no_reason": int(total["test_ignore_no_reason"]),
     }
 
 
-def compare_against_baseline(current: dict[str, int], baseline: dict[str, int]) -> tuple[list[str], list[str]]:
+def compare_against_baseline(
+    current: dict[str, int], baseline: dict[str, int]
+) -> tuple[list[str], list[str]]:
     errors = []
     drops = []
-    for key in ("test_sleep", "test_now", "test_ignore", "test_ignore_no_reason"):
+    for key in RATCHET_KEYS:
         cur = current[key]
         base = baseline[key]
         if cur > base:
@@ -149,10 +178,16 @@ fn prod() {
 mod tests {
     #[tokio::test]
     #[ignore]
-    async fn slow() {
+    async fn real_sleep() {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         let _ = std::time::SystemTime::now();
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_sleep() {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+
     #[test]
     #[ignore = "reason"]
     fn ok_ignore() {}
@@ -161,24 +196,36 @@ mod tests {
     got = scan_text(sample, file_is_test=False)
     assert got["prod_now"] == 1, got
     assert got["prod_sleep"] == 0, got
-    assert got["test_sleep"] == 1, got
+    assert got["test_sleep_real"] == 1, got
+    assert got["test_sleep_paused"] == 1, got
     assert got["test_now"] == 1, got
     assert got["test_ignore"] == 2, got
     assert got["test_ignore_no_reason"] == 1, got
 
-    # Ratchet must fail on increase and report drop cleanly.
+    # Ratchet ignores test_sleep_paused increases, fails on real increases, reports drops.
     errs, drops = compare_against_baseline(
-        {"test_sleep": 2, "test_now": 0, "test_ignore": 1, "test_ignore_no_reason": 0},
-        {"test_sleep": 1, "test_now": 1, "test_ignore": 1, "test_ignore_no_reason": 0},
+        {
+            "test_sleep_real": 2,
+            "test_sleep_paused": 99,
+            "test_now": 0,
+            "test_ignore": 1,
+            "test_ignore_no_reason": 0,
+        },
+        {
+            "test_sleep_real": 1,
+            "test_sleep_paused": 1,
+            "test_now": 1,
+            "test_ignore": 1,
+            "test_ignore_no_reason": 0,
+        },
     )
-    assert len(errs) == 1 and "test_sleep" in errs[0], errs
+    assert len(errs) == 1 and "test_sleep_real" in errs[0], errs
     assert len(drops) == 1 and "test_now" in drops[0], drops
 
-    # Verify JSON round-trip in temp dir without mutating repo.
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "baseline.json"
-        p.write_text(json.dumps({"test_sleep": 1}), encoding="utf-8")
-        assert json.loads(p.read_text(encoding="utf-8"))["test_sleep"] == 1
+        p.write_text(json.dumps({"test_sleep_real": 1}), encoding="utf-8")
+        assert json.loads(p.read_text(encoding="utf-8"))["test_sleep_real"] == 1
 
     print("check-time-hygiene.py self-test: OK")
     return 0
@@ -223,7 +270,7 @@ def main() -> int:
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         print(
-            "Prefer tokio::time::pause()/advance(), injected clocks, or #[ignore = \"reason\"].",
+            "Prefer tokio::time::pause()/advance(), start_paused = true, injected clocks, or #[ignore = \"reason\"].",
             file=sys.stderr,
         )
         return 1
