@@ -17665,6 +17665,96 @@ mod tests {
         assert_eq!(endpoint.inner.transport_listener_count_for_test(), 0);
     }
 
+    /// Bind an unrelated IPv4 loopback UDP socket on `port`, as a VM or
+    /// container port forward would.
+    fn bind_unrelated_ipv4_loopback_holder(port: u16) -> std::net::UdpSocket {
+        use socket2_test::{Domain, Protocol, Socket, Type};
+        let holder = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .expect("create unrelated holder socket");
+        holder
+            .set_reuse_address(true)
+            .expect("set SO_REUSEADDR on unrelated holder");
+        holder
+            .bind(&SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)).into())
+            .expect("bind unrelated holder on 127.0.0.1");
+        holder.into()
+    }
+
+    async fn wildcard_ipv6_endpoint() -> Option<(P2pEndpoint, u16)> {
+        let config = P2pConfig::builder()
+            .bind_addr(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)))
+            .port_mapping_enabled(false)
+            .build()
+            .expect("valid config");
+        let endpoint = P2pEndpoint::new(config).await.expect("endpoint starts");
+        let local = endpoint.local_addr().expect("endpoint local addr");
+        if !local.is_ipv6() || local.port() == 0 {
+            endpoint.shutdown().await;
+            return None;
+        }
+        let port = local.port();
+        Some((endpoint, port))
+    }
+
+    /// An unrelated `127.0.0.1:port` holder must not stop shutdown from
+    /// confirming that this endpoint released its own IPv6 wildcard socket.
+    #[tokio::test]
+    async fn try_shutdown_settles_ipv6_release_despite_unrelated_ipv4_loopback_holder() {
+        let Some((endpoint, port)) = wildcard_ipv6_endpoint().await else {
+            return;
+        };
+        let holder = bind_unrelated_ipv4_loopback_holder(port);
+        endpoint
+            .try_shutdown()
+            .await
+            .expect("an unrelated IPv4 loopback holder must not block socket release");
+        assert_eq!(endpoint.inner.pending_socket_release_count_for_test(), 0);
+        drop(holder);
+    }
+
+    /// The same unrelated holder must not make shutdown report release while
+    /// a clone of this endpoint's own socket is still open.
+    #[tokio::test]
+    async fn try_shutdown_still_waits_for_live_own_socket_with_unrelated_ipv4_holder() {
+        let Some((endpoint, port)) = wildcard_ipv6_endpoint().await else {
+            return;
+        };
+        let holder = bind_unrelated_ipv4_loopback_holder(port);
+        let held_socket = endpoint
+            .inner
+            .clone_socket_for_shutdown_test()
+            .expect("clone actual endpoint socket");
+        endpoint
+            .inner
+            .set_socket_release_timeout_for_test(Duration::from_millis(50));
+
+        let error = endpoint
+            .try_shutdown()
+            .await
+            .expect_err("held original socket must prevent release completion");
+        assert!(
+            matches!(
+                &error,
+                EndpointError::NatTraversal(NatTraversalError::NetworkError(message))
+                    if message.starts_with(
+                        crate::nat_traversal_api::SHUTDOWN_SOCKET_RELEASE_TIMEOUT_PREFIX
+                    ) && message.contains("weak_socket_owner_still_live")
+            ),
+            "unexpected shutdown error: {error}"
+        );
+
+        drop(held_socket);
+        endpoint
+            .inner
+            .set_socket_release_timeout_for_test(Duration::from_secs(2));
+        endpoint
+            .try_shutdown()
+            .await
+            .expect("retry settles once this endpoint's own socket is dropped");
+        assert_eq!(endpoint.inner.pending_socket_release_count_for_test(), 0);
+        drop(holder);
+    }
+
     #[tokio::test]
     async fn try_shutdown_waits_for_explicit_original_socket_release_barrier() {
         let endpoint = fixed_port_endpoint(allocate_loopback_port()).await;

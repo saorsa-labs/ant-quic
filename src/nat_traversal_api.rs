@@ -12794,11 +12794,57 @@ impl NatTraversalEndpoint {
         }
     }
 
+    /// After the settle deadline, decide whether a remaining `AddrInUse`
+    /// comes from an unrelated socket rather than from this endpoint.
+    ///
+    /// Returns true only when every retained socket's weak owner is gone and
+    /// every address probe either binds or fails with `AddrInUse`. A live
+    /// owner, or any other probe error, keeps the timeout.
+    ///
+    /// Why wait for the deadline instead of accepting `AddrInUse` as soon as
+    /// the weak owner disappears: the weak count reaches zero before the last
+    /// `Arc`'s destructor has finished closing the socket, which is why the
+    /// probe exists. The destructor runs on the thread dropping the last owner
+    /// and closes the descriptor promptly, so by the end of the 2 s settle
+    /// window it has completed unless that thread was stopped. Accepting only
+    /// at the deadline keeps the probe as the completion proof during the
+    /// window, and only then treats a persistent `AddrInUse` as external.
+    ///
+    /// Per-OS notes: the decision uses only weak-reference state and the
+    /// probe's error kind, so it does not depend on socket options. Linux,
+    /// macOS/BSD and Windows all report an occupied UDP address as
+    /// `AddrInUse`. Windows `SO_REUSEADDR` semantics do not matter here
+    /// because the probe socket sets no reuse options.
+    #[cfg(not(wasm_browser))]
+    fn released_despite_external_address_in_use(records: &[PendingSocketRelease]) -> bool {
+        records.iter().all(|record| {
+            if record.socket.upgrade().is_some() {
+                return false;
+            }
+            match std::net::UdpSocket::bind(record.address) {
+                Ok(probe) => {
+                    drop(probe);
+                    true
+                }
+                Err(error) => error.kind() == std::io::ErrorKind::AddrInUse,
+            }
+        })
+    }
+
     /// Settle every original socket retained from the first shutdown attempt.
     /// Weak-owner disappearance is necessary but insufficient because an Arc's
     /// inner destructor may still be running. A successful OS bind probe is the
     /// completion proof for each actual address. Failed records remain pending
     /// so a later shutdown retries the originals rather than the replacement.
+    ///
+    /// The bind probe answers "is this address free?", not "is our socket
+    /// closed?". An unrelated local process can hold an overlapping address,
+    /// for example `127.0.0.1:port` while this endpoint held the IPv6-only
+    /// `[::]:port`, or while it held `0.0.0.0:port` and the other process
+    /// bound the loopback address with `SO_REUSEADDR` (macOS/BSD). The probe
+    /// then keeps failing with `AddrInUse` although every socket of this
+    /// endpoint is gone. Once the deadline passes,
+    /// [`Self::released_despite_external_address_in_use`] accepts that case.
     #[cfg(not(wasm_browser))]
     async fn settle_released_sockets(&self) -> Result<(), NatTraversalError> {
         const SOCKET_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -12848,6 +12894,15 @@ impl NatTraversalEndpoint {
                 }
 
                 if Instant::now() >= deadline {
+                    if Self::released_despite_external_address_in_use(&records) {
+                        debug!(
+                            observations = ?observations,
+                            "UDP socket release settled: every retained socket owner is gone, \
+                             and an address that is still in use is held by an unrelated socket"
+                        );
+                        self.pending_socket_releases.lock().clear();
+                        return Ok(());
+                    }
                     let mut addresses: Vec<_> = records.iter().map(|item| item.address).collect();
                     addresses.sort_unstable();
                     addresses.dedup();
