@@ -194,6 +194,7 @@ impl P2pEndpoint {
             %scope,
             "dial-back probe confirmed direct inbound reachability"
         );
+        self.inner.record_verified_direct_addr(verified.probed_addr);
         if scope == ReachabilityScope::Global {
             let flag = if verified.probed_addr.is_ipv4() {
                 &self.inbound_direct_verified_v4
@@ -231,6 +232,7 @@ impl P2pEndpoint {
     /// Forget proven reachability (network change) on the endpoint and on
     /// every open connection.
     pub(super) fn clear_inbound_direct_verified(&self) {
+        self.inner.clear_verified_direct_addrs();
         self.inbound_direct_verified_v4
             .store(false, Ordering::Release);
         self.inbound_direct_verified_v6
@@ -488,6 +490,86 @@ mod tests {
 
         a.endpoint.shutdown().await;
         b.endpoint.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dial_back_success_reprocesses_a_dropped_relay_only_observation() {
+        let a = TestNode::start().await;
+        let b = TestNode::start().await;
+        let c = TestNode::start().await;
+        let contested: SocketAddr = "198.52.7.20:41234".parse().unwrap();
+        let marker: SocketAddr = "198.52.7.21:5483".parse().unwrap();
+        let mut events = a.endpoint.subscribe();
+        let mut next_external = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let P2pEvent::ExternalAddressDiscovered {
+                        addr: TransportAddr::Udp(addr),
+                    } = events.recv().await.expect("event stream open")
+                        && !addr.ip().is_loopback()
+                    {
+                        return addr;
+                    }
+                }
+            })
+            .await
+            .expect("external address event")
+        };
+
+        let mut connections = Vec::new();
+        for peer in [&b, &c] {
+            a.connect(peer).await;
+            a.wait_connected_to(peer).await;
+            let connection = a
+                .endpoint
+                .get_quic_connection(&peer.endpoint.peer_id())
+                .unwrap()
+                .expect("live connection");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let updated = connection.observed_address_updated();
+                    if connection.observed_address().is_some() {
+                        break;
+                    }
+                    updated.await;
+                }
+            })
+            .await
+            .expect("peer reports our address");
+            connections.push(connection);
+        }
+
+        a.endpoint.inner.insert_relay_session_for_test(
+            "198.52.7.20:9000".parse().unwrap(),
+            contested,
+            connections[0].clone(),
+        );
+
+        // The watcher reports the contested address first; it is dropped, so
+        // the first event is the later marker.
+        connections[0].inject_observed_address_for_test(contested);
+        connections[1].inject_observed_address_for_test(marker);
+        assert_eq!(next_external().await, marker);
+        assert!(!a.endpoint.all_external_addrs().contains(&contested));
+
+        // Only the dial-back result arrives; nothing is reported again.
+        let recorded = a
+            .endpoint
+            .record_direct_reachability(
+                &VerifiedProbe {
+                    probed_addr: contested,
+                    received_source: b.addr,
+                },
+                &LocalHostAddrs::current(std::iter::empty()),
+            )
+            .await;
+        assert!(recorded);
+        assert_eq!(next_external().await, contested);
+        assert!(a.endpoint.all_external_addrs().contains(&contested));
+
+        for node in [a, b, c] {
+            node.endpoint.shutdown().await;
+        }
     }
 
     #[tokio::test]

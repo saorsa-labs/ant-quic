@@ -1031,6 +1031,44 @@ impl Connection {
         conn.inner.seed_local_traversal_candidates(addresses)
     }
 
+    /// Queue ADD_ADDRESS for `address` unless this connection already
+    /// advertised it. Returns whether a frame was queued.
+    pub(crate) fn advertise_nat_address_once(&self, address: SocketAddr, priority: u32) -> bool {
+        let conn = &mut *self.0.state.lock("advertise_nat_address_once");
+        if conn.check_open().is_err() {
+            return false;
+        }
+        let queued = conn
+            .inner
+            .advertise_nat_address_once(address, priority)
+            .is_some();
+        if queued {
+            conn.wake();
+        }
+        queued
+    }
+
+    /// Whether ADD_ADDRESS for `address` was sent on this connection.
+    #[cfg(test)]
+    pub(crate) fn has_advertised_for_test(&self, address: SocketAddr) -> bool {
+        self.0
+            .state
+            .lock("has_advertised_for_test")
+            .inner
+            .has_advertised_for_test(address)
+    }
+
+    /// Record `address` as the peer's OBSERVED_ADDRESS and wake the watcher.
+    #[cfg(test)]
+    pub(crate) fn inject_observed_address_for_test(&self, address: SocketAddr) {
+        {
+            let conn = &mut *self.0.state.lock("inject_observed_address_for_test");
+            let now = conn.runtime.now();
+            conn.inner.inject_observed_address_for_test(address, now);
+        }
+        self.0.shared.observed_address_updated.notify_one();
+    }
+
     /// Queue a REMOVE_ADDRESS NAT traversal frame via the underlying connection
     pub fn send_nat_address_removal(&self, sequence: u64) -> Result<(), crate::ConnectionError> {
         let conn = &mut *self.0.state.lock("send_nat_address_removal");
