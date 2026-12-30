@@ -16764,19 +16764,17 @@ mod tests {
             connected_at: Instant::now(),
             last_activity: Instant::now(),
         };
-        let stats_guard = a.stats.write().await;
+        let register_hook =
+            reader_test_hooks::arm_register_publish(a.peer_event_generations.as_ref(), b_id);
         let register_endpoint = Arc::clone(&a);
         let in_flight_register = tokio::spawn(async move {
             register_endpoint.register_connected_peer(peer_conn).await;
         });
 
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !a.connected_peers.read().await.contains_key(&b_id) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("register_connected_peer store timeout");
+        tokio::time::timeout(Duration::from_secs(5), register_hook.wait_paused())
+            .await
+            .expect("register_connected_peer pause timeout");
+        assert!(a.connected_peers.read().await.contains_key(&b_id));
 
         c1.close(crate::VarInt::from_u32(0), b"transport lost");
         assert!(!a.inner.is_peer_connected(&b_id));
@@ -16814,7 +16812,7 @@ mod tests {
         let gen2 = a.current_connection_generation(&b_id).expect("gen2");
         assert_ne!(gen2, gen1);
 
-        drop(stats_guard);
+        register_hook.release();
         tokio::time::timeout(Duration::from_secs(5), in_flight_register)
             .await
             .expect("register_connected_peer timeout")
