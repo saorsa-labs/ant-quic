@@ -4040,7 +4040,7 @@ async fn do_cleanup_connection(
         stop_peer_readers(&mut handles, peer_id)
     };
 
-    let (removed_peer, closed_generations) = {
+    let (removed, closed_generations) = {
         let mut peers = connected_peers.write().await;
         if if_unroutable && inner.is_peer_connected(peer_id) {
             let claimed: Vec<u64> = if stopped_generations.is_empty() {
@@ -4068,19 +4068,26 @@ async fn do_cleanup_connection(
             }
             return false;
         }
-        let removed_peer = peers.remove(peer_id);
+        let removed = match peers.remove(peer_id) {
+            Some(peer_conn) => {
+                let mut s = stats.write().await;
+                apply_connected_peer_removed_stats(&mut s, &peer_conn);
+                true
+            }
+            None => false,
+        };
         #[cfg(all(test, feature = "network-discovery"))]
         reader_test_hooks::cleanup_before_claim_point(peer_event_generations, *peer_id).await;
         let closed_generations = claim_live_generation_closed(
             inner,
             peer_event_generations,
             peer_id,
-            removed_peer.is_some(),
+            removed,
             if_unroutable,
             &swept_generations,
             &stopped_generations,
         );
-        (removed_peer, closed_generations)
+        (removed, closed_generations)
     };
 
     for generation in closed_generations {
@@ -4095,22 +4102,29 @@ async fn do_cleanup_connection(
         );
     }
 
-    let removed =
-        record_connected_peer_removed(stats, event_tx, peer_id, reason, removed_peer).await;
     if removed {
+        emit_peer_disconnected(event_tx, peer_id, reason);
         direct_path_statuses.write().remove(peer_id);
         info!("Cleaned up connection for peer {:?}", peer_id);
     }
     removed
 }
 
-/// Record connection-established stats and emit the user-facing `PeerConnected` event.
-///
-/// This is the single source of truth for `P2pEndpoint` connection accounting once a
-/// `PeerConnection` has been stored in `connected_peers`.
-async fn record_connection_established(
-    stats: &RwLock<EndpointStats>,
-    event_tx: &broadcast::Sender<P2pEvent>,
+/// Release the live per-method counter held by one connected peer.
+fn release_live_method_counter(s: &mut EndpointStats, method: TraversalMethod) {
+    match method {
+        TraversalMethod::Direct => {
+            s.direct_connections = s.direct_connections.saturating_sub(1);
+        }
+        TraversalMethod::Relay => {
+            s.relayed_connections = s.relayed_connections.saturating_sub(1);
+        }
+        TraversalMethod::HolePunch | TraversalMethod::PortPrediction => {}
+    }
+}
+
+fn apply_connection_established_stats(
+    s: &mut EndpointStats,
     peer_conn: &PeerConnection,
     previous: Option<&PeerConnection>,
 ) {
@@ -4118,6 +4132,144 @@ async fn record_connection_established(
         previous.is_some_and(|prev| prev.traversal_method.is_direct() && prev.side.is_server());
     let has_active_direct_incoming =
         peer_conn.traversal_method.is_direct() && peer_conn.side.is_server();
+
+    if previous.is_none() {
+        s.active_connections += 1;
+        s.successful_connections += 1;
+    }
+
+    if previous.is_none_or(|prev| prev.traversal_method != peer_conn.traversal_method) {
+        // Release the previous method's live counter, or direct + relayed
+        // would exceed the number of active peers.
+        if let Some(prev) = previous {
+            release_live_method_counter(s, prev.traversal_method);
+        }
+        match peer_conn.traversal_method {
+            TraversalMethod::Direct => {
+                // #262: plain direct dials are NOT traversal successes.
+                s.direct_connections += 1;
+            }
+            TraversalMethod::Relay => {
+                s.relayed_connections += 1;
+                s.nat_traversal_successes += 1;
+            }
+            TraversalMethod::HolePunch | TraversalMethod::PortPrediction => {
+                s.holepunched_connections += 1;
+                s.nat_traversal_successes += 1;
+            }
+        }
+    }
+
+    if !had_active_direct_incoming && has_active_direct_incoming {
+        s.active_direct_incoming_connections += 1;
+    } else if had_active_direct_incoming && !has_active_direct_incoming {
+        s.active_direct_incoming_connections =
+            s.active_direct_incoming_connections.saturating_sub(1);
+    }
+
+    if has_active_direct_incoming && let Some(remote_addr) = peer_conn.remote_addr.as_socket_addr()
+    {
+        let now = Instant::now();
+        match socket_addr_scope(remote_addr) {
+            Some(ReachabilityScope::Loopback) => {
+                s.last_direct_loopback_at = Some(now);
+            }
+            Some(ReachabilityScope::LocalNetwork) => {
+                s.last_direct_local_at = Some(now);
+            }
+            Some(ReachabilityScope::Global) => {
+                s.last_direct_global_at = Some(now);
+            }
+            None => {}
+        }
+    }
+}
+
+fn apply_connected_peer_removed_stats(s: &mut EndpointStats, peer_conn: &PeerConnection) {
+    s.active_connections = s.active_connections.saturating_sub(1);
+    release_live_method_counter(s, peer_conn.traversal_method);
+    if peer_conn.traversal_method.is_direct() && peer_conn.side.is_server() {
+        s.active_direct_incoming_connections =
+            s.active_direct_incoming_connections.saturating_sub(1);
+    }
+}
+
+fn apply_in_connection_migration_stats(
+    s: &mut EndpointStats,
+    prev_method: TraversalMethod,
+    new_method: TraversalMethod,
+    side: Side,
+    traversal_succeeded: bool,
+) {
+    if prev_method == new_method {
+        return;
+    }
+    release_live_method_counter(s, prev_method);
+    match new_method {
+        TraversalMethod::Direct => s.direct_connections += 1,
+        TraversalMethod::Relay => s.relayed_connections += 1,
+        TraversalMethod::HolePunch | TraversalMethod::PortPrediction => {
+            if traversal_succeeded {
+                s.holepunched_connections += 1;
+                s.nat_traversal_successes += 1;
+            }
+        }
+    }
+
+    // Same predicate as the establish and remove helpers.
+    let had_active_direct_incoming = prev_method.is_direct() && side.is_server();
+    let has_active_direct_incoming = new_method.is_direct() && side.is_server();
+    if !had_active_direct_incoming && has_active_direct_incoming {
+        s.active_direct_incoming_connections += 1;
+    } else if had_active_direct_incoming && !has_active_direct_incoming {
+        s.active_direct_incoming_connections =
+            s.active_direct_incoming_connections.saturating_sub(1);
+    }
+}
+
+fn emit_peer_connected(event_tx: &broadcast::Sender<P2pEvent>, peer_conn: &PeerConnection) {
+    if let Err(e) = event_tx.send(P2pEvent::PeerConnected {
+        peer_id: peer_conn.peer_id,
+        addr: peer_conn.remote_addr.clone(),
+        side: peer_conn.side,
+        traversal_method: peer_conn.traversal_method,
+    }) {
+        tracing::warn!(
+            target: "ant_quic::silent_drop",
+            kind = "event_tx_peer_connected",
+            peer_id = ?peer_conn.peer_id,
+            error = %e,
+            "silent drop"
+        );
+    }
+}
+
+fn emit_peer_disconnected(
+    event_tx: &broadcast::Sender<P2pEvent>,
+    peer_id: &PeerId,
+    reason: DisconnectReason,
+) {
+    if let Err(e) = event_tx.send(P2pEvent::PeerDisconnected {
+        peer_id: *peer_id,
+        reason,
+    }) {
+        tracing::warn!(
+            target: "ant_quic::silent_drop",
+            kind = "event_tx_peer_disconnected",
+            peer_id = ?peer_id,
+            error = %e,
+            "silent drop"
+        );
+    }
+}
+
+#[cfg(test)]
+async fn record_connection_established(
+    stats: &RwLock<EndpointStats>,
+    event_tx: &broadcast::Sender<P2pEvent>,
+    peer_conn: &PeerConnection,
+    previous: Option<&PeerConnection>,
+) {
     let should_emit = previous.is_none_or(|prev| {
         prev.remote_addr != peer_conn.remote_addr
             || prev.traversal_method != peer_conn.traversal_method
@@ -4127,88 +4279,11 @@ async fn record_connection_established(
 
     {
         let mut s = stats.write().await;
-        if previous.is_none() {
-            s.active_connections += 1;
-            s.successful_connections += 1;
-        }
-
-        if previous.is_none_or(|prev| prev.traversal_method != peer_conn.traversal_method) {
-            // Decrement the previous traversal method's live counter when an
-            // established connection transitions methods (e.g. Relay → Direct
-            // after hole-punch upgrade). Without this, both counters tick up
-            // and the steady-state mesh shows direct + relayed > active peers.
-            if let Some(prev) = previous {
-                match prev.traversal_method {
-                    TraversalMethod::Direct => {
-                        s.direct_connections = s.direct_connections.saturating_sub(1);
-                    }
-                    TraversalMethod::Relay => {
-                        s.relayed_connections = s.relayed_connections.saturating_sub(1);
-                    }
-                    TraversalMethod::HolePunch | TraversalMethod::PortPrediction => {}
-                }
-            }
-            match peer_conn.traversal_method {
-                TraversalMethod::Direct => {
-                    s.direct_connections += 1;
-                    // #262: plain direct dials are NOT traversal successes.
-                    // The aggregate counter now counts only traversal-class
-                    // establishments (hole punch / relay), so
-                    // `nat_traversal_successes <= nat_traversal_attempts`
-                    // per class on a healthy node.
-                }
-                TraversalMethod::Relay => {
-                    s.relayed_connections += 1;
-                    s.nat_traversal_successes += 1;
-                }
-                TraversalMethod::HolePunch | TraversalMethod::PortPrediction => {
-                    s.holepunched_connections += 1;
-                    s.nat_traversal_successes += 1;
-                }
-            }
-        }
-
-        if !had_active_direct_incoming && has_active_direct_incoming {
-            s.active_direct_incoming_connections += 1;
-        } else if had_active_direct_incoming && !has_active_direct_incoming {
-            s.active_direct_incoming_connections =
-                s.active_direct_incoming_connections.saturating_sub(1);
-        }
-
-        if has_active_direct_incoming {
-            if let Some(remote_addr) = peer_conn.remote_addr.as_socket_addr() {
-                let now = Instant::now();
-                match socket_addr_scope(remote_addr) {
-                    Some(ReachabilityScope::Loopback) => {
-                        s.last_direct_loopback_at = Some(now);
-                    }
-                    Some(ReachabilityScope::LocalNetwork) => {
-                        s.last_direct_local_at = Some(now);
-                    }
-                    Some(ReachabilityScope::Global) => {
-                        s.last_direct_global_at = Some(now);
-                    }
-                    None => {}
-                }
-            }
-        }
+        apply_connection_established_stats(&mut s, peer_conn, previous);
     }
 
     if should_emit {
-        if let Err(e) = event_tx.send(P2pEvent::PeerConnected {
-            peer_id: peer_conn.peer_id,
-            addr: peer_conn.remote_addr.clone(),
-            side: peer_conn.side,
-            traversal_method: peer_conn.traversal_method,
-        }) {
-            tracing::warn!(
-                target: "ant_quic::silent_drop",
-                kind = "event_tx_peer_connected",
-                peer_id = ?peer_conn.peer_id,
-                error = %e,
-                "silent drop"
-            );
-        }
+        emit_peer_connected(event_tx, peer_conn);
     }
 }
 
@@ -4219,54 +4294,19 @@ async fn remove_connected_peer(
     peer_id: &PeerId,
     reason: DisconnectReason,
 ) -> bool {
-    let removed = connected_peers.write().await.remove(peer_id);
-    record_connected_peer_removed(stats, event_tx, peer_id, reason, removed).await
-}
-
-async fn record_connected_peer_removed(
-    stats: &RwLock<EndpointStats>,
-    event_tx: &broadcast::Sender<P2pEvent>,
-    peer_id: &PeerId,
-    reason: DisconnectReason,
-    removed: Option<PeerConnection>,
-) -> bool {
-    if let Some(peer_conn) = removed {
-        {
+    let removed = {
+        let mut peers = connected_peers.write().await;
+        let removed = peers.remove(peer_id);
+        if let Some(ref peer_conn) = removed {
             let mut s = stats.write().await;
-            s.active_connections = s.active_connections.saturating_sub(1);
-            // Keep direct_connections / relayed_connections as live counts so
-            // they stay consistent with connected_peers across disconnects.
-            match peer_conn.traversal_method {
-                TraversalMethod::Direct => {
-                    s.direct_connections = s.direct_connections.saturating_sub(1);
-                }
-                TraversalMethod::Relay => {
-                    s.relayed_connections = s.relayed_connections.saturating_sub(1);
-                }
-                TraversalMethod::HolePunch | TraversalMethod::PortPrediction => {}
-            }
-            if peer_conn.traversal_method.is_direct() && peer_conn.side.is_server() {
-                s.active_direct_incoming_connections =
-                    s.active_direct_incoming_connections.saturating_sub(1);
-            }
+            apply_connected_peer_removed_stats(&mut s, peer_conn);
         }
-
-        if let Err(e) = event_tx.send(P2pEvent::PeerDisconnected {
-            peer_id: *peer_id,
-            reason,
-        }) {
-            tracing::warn!(
-                target: "ant_quic::silent_drop",
-                kind = "event_tx_peer_disconnected",
-                peer_id = ?peer_id,
-                error = %e,
-                "silent drop"
-            );
-        }
-        true
-    } else {
-        false
+        removed.is_some()
+    };
+    if removed {
+        emit_peer_disconnected(event_tx, peer_id, reason);
     }
+    removed
 }
 
 async fn store_connected_peer(
@@ -4275,11 +4315,21 @@ async fn store_connected_peer(
     event_tx: &broadcast::Sender<P2pEvent>,
     peer_conn: PeerConnection,
 ) {
-    let previous = connected_peers
-        .write()
-        .await
-        .insert(peer_conn.peer_id, peer_conn.clone());
-    record_connection_established(stats, event_tx, &peer_conn, previous.as_ref()).await;
+    let should_emit = {
+        let mut peers = connected_peers.write().await;
+        let previous = peers.insert(peer_conn.peer_id, peer_conn.clone());
+        let mut s = stats.write().await;
+        apply_connection_established_stats(&mut s, &peer_conn, previous.as_ref());
+        previous.is_none_or(|prev| {
+            prev.remote_addr != peer_conn.remote_addr
+                || prev.traversal_method != peer_conn.traversal_method
+                || prev.side != peer_conn.side
+                || prev.authenticated != peer_conn.authenticated
+        })
+    };
+    if should_emit {
+        emit_peer_connected(event_tx, &peer_conn);
+    }
 }
 
 async fn note_peer_activity(
@@ -5335,6 +5385,33 @@ impl P2pEndpoint {
         self.connect_orchestrated(None, vec![addr]).await
     }
 
+    /// Drop `connected_peers` entries at `addrs` whose connection is no longer
+    /// routable, releasing their live counters under the same write lock.
+    async fn evict_stale_peers_at(&self, addrs: &[SocketAddr]) {
+        let mut peers = self.connected_peers.write().await;
+        let stale_peer_ids: Vec<PeerId> = peers
+            .iter()
+            .filter(
+                |(_, p)| matches!(p.remote_addr, TransportAddr::Udp(addr) if addrs.contains(&addr)),
+            )
+            .filter(|(id, _)| !self.inner.is_peer_connected(id))
+            .map(|(id, _)| *id)
+            .collect();
+        if stale_peer_ids.is_empty() {
+            return;
+        }
+        let mut stats = self.stats.write().await;
+        for stale_id in stale_peer_ids {
+            if let Some(peer_conn) = peers.remove(&stale_id) {
+                apply_connected_peer_removed_stats(&mut stats, &peer_conn);
+                info!(
+                    "connect: removed stale connection entry for peer {:?} at {}",
+                    stale_id, peer_conn.remote_addr
+                );
+            }
+        }
+    }
+
     async fn prepare_direct_addr_attempt(
         &self,
         addr: SocketAddr,
@@ -5371,22 +5448,7 @@ impl P2pEndpoint {
 
         // If a dead connection was found, is_peer_connected() already cleaned it up.
         // Remove stale entry from connected_peers too.
-        {
-            let mut peers = self.connected_peers.write().await;
-            let stale_peer_ids: Vec<PeerId> = peers
-                .iter()
-                .filter(|(_, p)| p.remote_addr == TransportAddr::Udp(addr))
-                .filter(|(id, _)| !self.inner.is_peer_connected(id))
-                .map(|(id, _)| *id)
-                .collect();
-            for stale_id in &stale_peer_ids {
-                peers.remove(stale_id);
-                info!(
-                    "connect: removed stale connection entry for peer {:?} at {}",
-                    stale_id, addr
-                );
-            }
-        }
+        self.evict_stale_peers_at(&[addr]).await;
 
         Ok(None)
     }
@@ -5884,20 +5946,7 @@ impl P2pEndpoint {
         }
 
         if !is_simple_address_only {
-            let target_addrs = explicit_addrs.clone();
-            let mut peers = self.connected_peers.write().await;
-            let stale_peer_ids: Vec<PeerId> = peers
-                .iter()
-                .filter(|(_, p)| match p.remote_addr {
-                    TransportAddr::Udp(addr) => target_addrs.contains(&addr),
-                    _ => false,
-                })
-                .filter(|(id, _)| !self.inner.is_peer_connected(id))
-                .map(|(id, _)| *id)
-                .collect();
-            for stale_id in &stale_peer_ids {
-                peers.remove(stale_id);
-            }
+            self.evict_stale_peers_at(&explicit_addrs).await;
         }
 
         if let Some(peer_id) = peer_id {
@@ -9971,60 +10020,78 @@ impl P2pEndpoint {
         stable_id: usize,
         info: crate::PathMigrationInfo,
     ) {
-        let new_method = if info.via_relay {
-            TraversalMethod::Relay
-        } else {
-            TraversalMethod::HolePunch
-        };
-        let display_remote = self.inner.resolve_remote_display_addr(info.new_remote);
-        let method_changed = {
+        let direct_established =
+            !info.via_relay && !crate::socket_slot::is_synthetic_virtual_addr(info.new_remote);
+        {
+            // Lock order: connected_peers, then inner, then stats. The guard
+            // is held across the superseded check and every per-peer write: if a
+            // replacement is already in `inner` this event is dropped, and a
+            // later one overwrites these writes when it takes the lock.
             let mut peers = self.connected_peers.write().await;
-            if let Some(peer) = peers.get_mut(&peer_id) {
-                let prev = peer.traversal_method;
-                peer.remote_addr = TransportAddr::Udp(display_remote);
-                peer.traversal_method = new_method;
-                prev != new_method
-            } else {
-                false
+            if let Ok(Some(live)) = self.inner.get_connection(&peer_id)
+                && live.stable_id() != stable_id
+            {
+                return;
             }
-        };
 
-        if !info.via_relay && !crate::socket_slot::is_synthetic_virtual_addr(info.new_remote) {
-            publish_direct_path_status(
-                self.direct_path_statuses.as_ref(),
-                &self.event_tx,
-                peer_id,
-                DirectPathStatus::Established {
+            let applied_method = if let Some(peer) = peers.get_mut(&peer_id) {
+                let prev_method = peer.traversal_method;
+                let (new_method, first_traversal) = self.inner.classify_in_connection_migration(
+                    &peer_id,
+                    stable_id,
+                    prev_method,
+                    info.via_relay,
+                );
+                peer.remote_addr =
+                    TransportAddr::Udp(self.inner.resolve_remote_display_addr(info.new_remote));
+                peer.traversal_method = new_method;
+                if prev_method != new_method {
+                    let mut stats = self.stats.write().await;
+                    apply_in_connection_migration_stats(
+                        &mut stats,
+                        prev_method,
+                        new_method,
+                        peer.side,
+                        first_traversal && !info.rolled_back,
+                    );
+                }
+                new_method
+            } else if info.via_relay {
+                TraversalMethod::Relay
+            } else {
+                TraversalMethod::HolePunch
+            };
+
+            let status = if direct_established {
+                Some(DirectPathStatus::Established {
                     remote_addr: info.new_remote,
-                },
-            );
-            self.upsert_peer_hints(peer_id, vec![info.new_remote], None)
-                .await;
-        } else if info.rolled_back {
-            publish_direct_path_status(
-                self.direct_path_statuses.as_ref(),
-                &self.event_tx,
+                })
+            } else if info.rolled_back {
+                Some(DirectPathStatus::Pending)
+            } else {
+                None
+            };
+            if let Some(status) = status {
+                publish_direct_path_status(
+                    self.direct_path_statuses.as_ref(),
+                    &self.event_tx,
+                    peer_id,
+                    status,
+                );
+            }
+
+            self.inner.apply_in_connection_path_migration(
                 peer_id,
-                DirectPathStatus::Pending,
+                stable_id,
+                info.old_remote,
+                info.new_remote,
+                applied_method,
             );
         }
 
-        self.inner.apply_in_connection_path_migration(
-            peer_id,
-            stable_id,
-            info.old_remote,
-            info.new_remote,
-            new_method,
-        );
-
-        if method_changed && !info.rolled_back {
-            let mut stats = self.stats.write().await;
-            if info.via_relay {
-                stats.relayed_connections = stats.relayed_connections.saturating_add(1);
-            } else {
-                stats.holepunched_connections = stats.holepunched_connections.saturating_add(1);
-                stats.nat_traversal_successes = stats.nat_traversal_successes.saturating_add(1);
-            }
+        if direct_established {
+            self.upsert_peer_hints(peer_id, vec![info.new_remote], None)
+                .await;
         }
     }
 
@@ -13020,8 +13087,7 @@ impl P2pEndpoint {
             bytes_sent: stats.udp_tx.bytes,
             bytes_received: stats.udp_rx.bytes,
             rtt: Some(rtt),
-            packet_loss: stats.path.lost_packets as f64
-                / (stats.path.sent_packets + stats.path.lost_packets).max(1) as f64,
+            packet_loss: stats.path.packet_loss_rate(),
             last_activity,
         })
     }
@@ -13056,8 +13122,6 @@ impl P2pEndpoint {
             (None, Some(received)) => Some(received),
             (None, None) => None,
         };
-        let total_loss_denominator =
-            (stats.path.sent_packets + stats.path.lost_packets).max(1) as f64;
         let stream_open_blocked_events =
             stats.frame_tx.streams_blocked_bidi + stats.frame_tx.streams_blocked_uni;
 
@@ -13077,7 +13141,7 @@ impl P2pEndpoint {
             sent_plpmtud_probes: stats.path.sent_plpmtud_probes,
             lost_plpmtud_probes: stats.path.lost_plpmtud_probes,
             black_holes_detected: stats.path.black_holes_detected,
-            packet_loss_rate: stats.path.lost_packets as f64 / total_loss_denominator,
+            packet_loss_rate: stats.path.packet_loss_rate(),
             current_mtu: Some(stats.path.current_mtu),
             stream_open_blocked_events,
             data_blocked_events: stats.frame_tx.data_blocked,
@@ -18765,6 +18829,574 @@ mod tests {
             (s.direct_connections + s.relayed_connections) as usize,
             peers_len
         );
+    }
+
+    #[tokio::test]
+    async fn test_in_connection_migration_direct_to_relayed_and_disconnect_accounting() {
+        let endpoint = P2pEndpoint::new(
+            P2pConfig::builder()
+                .bind_addr(SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    0,
+                ))
+                .port_mapping_enabled(false)
+                .build()
+                .expect("config should build"),
+        )
+        .await
+        .expect("endpoint should bind");
+
+        let peer_id = PeerId([0x81; 32]);
+        let established_at = endpoint.stats().await.start_time;
+        let direct_addr: SocketAddr = "127.0.0.1:9801".parse().expect("valid addr");
+        let virtual_relay_addr: SocketAddr = "[fd00:7830:78::1]:9801".parse().expect("valid addr");
+
+        endpoint
+            .register_connected_peer(PeerConnection {
+                peer_id,
+                remote_addr: TransportAddr::Udp(direct_addr),
+                traversal_method: TraversalMethod::Direct,
+                side: Side::Server,
+                authenticated: true,
+                connected_at: established_at,
+                last_activity: established_at,
+            })
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 1);
+        assert_eq!(s.relayed_connections, 0);
+        assert_eq!(s.active_direct_incoming_connections, 1);
+        assert_eq!(
+            (s.direct_connections + s.relayed_connections) as usize,
+            s.active_connections
+        );
+
+        endpoint
+            .handle_in_connection_path_migration(
+                peer_id,
+                1,
+                crate::PathMigrationInfo {
+                    old_remote: direct_addr,
+                    old_local_slot: crate::SocketSlotId::PRIMARY,
+                    new_remote: virtual_relay_addr,
+                    new_local_slot: crate::SocketSlotId::VIRTUAL,
+                    via_relay: true,
+                    rolled_back: false,
+                },
+            )
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 0);
+        assert_eq!(s.relayed_connections, 1);
+        assert_eq!(s.active_direct_incoming_connections, 0);
+        assert_eq!(
+            (s.direct_connections + s.relayed_connections) as usize,
+            s.active_connections
+        );
+
+        endpoint
+            .cleanup_connection(&peer_id, DisconnectReason::ConnectionLost)
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 0);
+        assert_eq!(s.direct_connections, 0);
+        assert_eq!(s.relayed_connections, 0);
+        assert_eq!(s.active_direct_incoming_connections, 0);
+
+        endpoint.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_in_connection_migration_relayed_to_direct_rollback_and_disconnect() {
+        let endpoint = P2pEndpoint::new(
+            P2pConfig::builder()
+                .bind_addr(SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    0,
+                ))
+                .port_mapping_enabled(false)
+                .build()
+                .expect("config should build"),
+        )
+        .await
+        .expect("endpoint should bind");
+
+        let peer_id = PeerId([0x82; 32]);
+        let established_at = endpoint.stats().await.start_time;
+        let direct_addr: SocketAddr = "198.51.100.82:9802".parse().expect("valid addr");
+        let virtual_relay_addr: SocketAddr = "[fd00:7830:78::2]:9802".parse().expect("valid addr");
+
+        endpoint
+            .register_connected_peer(PeerConnection {
+                peer_id,
+                remote_addr: TransportAddr::Udp(virtual_relay_addr),
+                traversal_method: TraversalMethod::Relay,
+                side: Side::Client,
+                authenticated: true,
+                connected_at: established_at,
+                last_activity: established_at,
+            })
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 0);
+        assert_eq!(s.relayed_connections, 1);
+        assert_eq!(
+            (s.direct_connections + s.relayed_connections) as usize,
+            s.active_connections
+        );
+
+        endpoint
+            .handle_in_connection_path_migration(
+                peer_id,
+                1,
+                crate::PathMigrationInfo {
+                    old_remote: virtual_relay_addr,
+                    old_local_slot: crate::SocketSlotId::VIRTUAL,
+                    new_remote: direct_addr,
+                    new_local_slot: crate::SocketSlotId::PRIMARY,
+                    via_relay: false,
+                    rolled_back: false,
+                },
+            )
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 0);
+        assert_eq!(s.relayed_connections, 0);
+        assert_eq!(s.holepunched_connections, 1);
+        assert!((s.direct_connections + s.relayed_connections) as usize <= s.active_connections);
+
+        endpoint
+            .handle_in_connection_path_migration(
+                peer_id,
+                1,
+                crate::PathMigrationInfo {
+                    old_remote: direct_addr,
+                    old_local_slot: crate::SocketSlotId::PRIMARY,
+                    new_remote: virtual_relay_addr,
+                    new_local_slot: crate::SocketSlotId::VIRTUAL,
+                    via_relay: true,
+                    rolled_back: true,
+                },
+            )
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 0);
+        assert_eq!(s.relayed_connections, 1);
+        assert_eq!(s.holepunched_connections, 1);
+        assert_eq!(
+            (s.direct_connections + s.relayed_connections) as usize,
+            s.active_connections
+        );
+
+        endpoint
+            .register_connected_peer(PeerConnection {
+                peer_id,
+                remote_addr: TransportAddr::Udp(direct_addr),
+                traversal_method: TraversalMethod::Direct,
+                side: Side::Client,
+                authenticated: true,
+                connected_at: established_at,
+                last_activity: established_at,
+            })
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 1);
+        assert_eq!(s.relayed_connections, 0);
+        assert_eq!(
+            (s.direct_connections + s.relayed_connections) as usize,
+            s.active_connections
+        );
+
+        endpoint
+            .handle_in_connection_path_migration(
+                peer_id,
+                1,
+                crate::PathMigrationInfo {
+                    old_remote: direct_addr,
+                    old_local_slot: crate::SocketSlotId::PRIMARY,
+                    new_remote: "198.51.100.82:9803".parse().expect("valid addr"),
+                    new_local_slot: crate::SocketSlotId::PRIMARY,
+                    via_relay: false,
+                    rolled_back: false,
+                },
+            )
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.direct_connections, 1);
+        assert_eq!(s.relayed_connections, 0);
+        assert_eq!(s.holepunched_connections, 1);
+        assert_eq!(
+            (s.direct_connections + s.relayed_connections) as usize,
+            s.active_connections
+        );
+
+        endpoint
+            .cleanup_connection(&peer_id, DisconnectReason::ConnectionLost)
+            .await;
+
+        let s = endpoint.stats().await;
+        assert_eq!(s.active_connections, 0);
+        assert_eq!(s.direct_connections, 0);
+        assert_eq!(s.relayed_connections, 0);
+
+        endpoint.shutdown().await;
+    }
+
+    fn migration_info(
+        old_remote: SocketAddr,
+        new_remote: SocketAddr,
+        via_relay: bool,
+        rolled_back: bool,
+    ) -> crate::PathMigrationInfo {
+        let slot = |addr| {
+            if crate::socket_slot::is_synthetic_virtual_addr(addr) {
+                crate::SocketSlotId::VIRTUAL
+            } else {
+                crate::SocketSlotId::PRIMARY
+            }
+        };
+        crate::PathMigrationInfo {
+            old_remote,
+            old_local_slot: slot(old_remote),
+            new_remote,
+            new_local_slot: slot(new_remote),
+            via_relay,
+            rolled_back,
+        }
+    }
+
+    /// The migration helper must agree with the establish and remove helpers
+    /// for every method pair and side: after disconnect no live counter leaks,
+    /// and another live direct inbound peer stays counted.
+    #[test]
+    fn migration_stats_match_establish_and_remove_for_every_method_and_side() {
+        const METHODS: [TraversalMethod; 4] = [
+            TraversalMethod::Direct,
+            TraversalMethod::HolePunch,
+            TraversalMethod::PortPrediction,
+            TraversalMethod::Relay,
+        ];
+        for side in [Side::Client, Side::Server] {
+            for prev in METHODS {
+                for new in METHODS {
+                    let mut s = EndpointStats::default();
+                    let mut peer = PeerConnection {
+                        peer_id: PeerId([0x83; 32]),
+                        remote_addr: TransportAddr::Udp("127.0.0.1:9803".parse().expect("addr")),
+                        traversal_method: TraversalMethod::Direct,
+                        side: Side::Server,
+                        authenticated: true,
+                        connected_at: s.start_time,
+                        last_activity: s.start_time,
+                    };
+                    // A second direct inbound peer that stays connected.
+                    apply_connection_established_stats(&mut s, &peer, None);
+
+                    peer.side = side;
+                    peer.traversal_method = prev;
+                    apply_connection_established_stats(&mut s, &peer, None);
+                    apply_in_connection_migration_stats(&mut s, prev, new, side, true);
+                    let inbound = u64::from(new.is_direct() && side.is_server());
+                    assert_eq!(
+                        s.active_direct_incoming_connections,
+                        1 + inbound,
+                        "{prev:?} -> {new:?} as {side:?}"
+                    );
+
+                    peer.traversal_method = new;
+                    apply_connected_peer_removed_stats(&mut s, &peer);
+                    assert_eq!(
+                        (
+                            s.active_connections,
+                            s.direct_connections,
+                            s.relayed_connections,
+                            s.active_direct_incoming_connections,
+                        ),
+                        (1, 1, 0, 1),
+                        "{prev:?} -> {new:?} as {side:?} then disconnect"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A direct connection that fails over to its standby relay and recovers is
+    /// direct again, however often it flaps, and no hole punch is counted.
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test]
+    async fn standby_relay_flaps_restore_the_original_traversal_method() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let relay_addr: SocketAddr = "[fd00:7830:78::1]:9804".parse().expect("relay addr");
+        let conn = a.attempt_direct_handshake(b_addr).await.expect("handshake");
+        let stable_id = conn.stable_id();
+        a.inner
+            .add_connection_with_outcome(b_id, conn)
+            .expect("register connection");
+        let established_at = a.stats().await.start_time;
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Server,
+            authenticated: true,
+            connected_at: established_at,
+            last_activity: established_at,
+        })
+        .await;
+        let before = a.stats().await;
+        assert_eq!(before.direct_connections, 1);
+        assert_eq!(before.active_direct_incoming_connections, 1);
+
+        for flap in 0..3 {
+            a.handle_in_connection_path_migration(
+                b_id,
+                stable_id,
+                migration_info(b_addr, relay_addr, true, true),
+            )
+            .await;
+            let s = a.stats().await;
+            assert_eq!(s.direct_connections, 0, "flap {flap}");
+            assert_eq!(s.relayed_connections, 1, "flap {flap}");
+            assert_eq!(s.active_direct_incoming_connections, 0, "flap {flap}");
+
+            a.handle_in_connection_path_migration(
+                b_id,
+                stable_id,
+                migration_info(relay_addr, b_addr, false, false),
+            )
+            .await;
+            let s = a.stats().await;
+            assert_eq!(s.direct_connections, 1, "flap {flap}");
+            assert_eq!(s.relayed_connections, 0, "flap {flap}");
+            assert_eq!(s.active_direct_incoming_connections, 1, "flap {flap}");
+            assert_eq!(
+                (s.holepunched_connections, s.nat_traversal_successes),
+                (
+                    before.holepunched_connections,
+                    before.nat_traversal_successes
+                ),
+                "flap {flap} is not a hole punch"
+            );
+        }
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// The replacement is installed while the old connection's migration event
+    /// waits for the `connected_peers` lock. The event must then be dropped.
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test]
+    async fn stale_migration_does_not_overwrite_a_racing_replacement() {
+        let a = shim_node().await;
+        let b = shim_node().await;
+        let b_addr = shim_addr(&b);
+        let b_id = b.peer_id();
+        let relay_addr: SocketAddr = "[fd00:7830:78::1]:9805".parse().expect("relay addr");
+        let old = a
+            .attempt_direct_handshake(b_addr)
+            .await
+            .expect("old handshake");
+        let replacement = a
+            .attempt_direct_handshake(b_addr)
+            .await
+            .expect("replacement handshake");
+        let old_id = old.stable_id();
+        let replacement_id = replacement.stable_id();
+        assert_ne!(old_id, replacement_id);
+        a.inner
+            .add_connection_with_outcome(b_id, old.clone())
+            .expect("register old connection");
+        let established_at = a.stats().await.start_time;
+        a.register_connected_peer(PeerConnection {
+            peer_id: b_id,
+            remote_addr: TransportAddr::Udp(b_addr),
+            traversal_method: TraversalMethod::Direct,
+            side: Side::Server,
+            authenticated: true,
+            connected_at: established_at,
+            last_activity: established_at,
+        })
+        .await;
+        let status_before = a.direct_path_status(b_id);
+
+        let peers = a.connected_peers.write().await;
+        let mut stale_event = Box::pin(a.handle_in_connection_path_migration(
+            b_id,
+            old_id,
+            migration_info(b_addr, relay_addr, true, true),
+        ));
+        assert!(
+            futures_util::poll!(stale_event.as_mut()).is_pending(),
+            "the event waits for the connected_peers lock"
+        );
+        a.inner.remove_connection(&b_id).expect("remove old");
+        a.inner
+            .add_connection_with_outcome(b_id, replacement)
+            .expect("register replacement");
+        drop(peers);
+        stale_event.await;
+
+        let live = a
+            .inner
+            .get_connection(&b_id)
+            .expect("lookup")
+            .expect("replacement is live");
+        assert_eq!(live.stable_id(), replacement_id);
+        let peer = a
+            .connected_peers
+            .read()
+            .await
+            .get(&b_id)
+            .cloned()
+            .expect("peer entry");
+        assert_eq!(peer.remote_addr, TransportAddr::Udp(b_addr));
+        assert_eq!(peer.traversal_method, TraversalMethod::Direct);
+        let s = a.stats().await;
+        assert_eq!(s.direct_connections, 1);
+        assert_eq!(s.relayed_connections, 0);
+        assert_eq!(s.active_direct_incoming_connections, 1);
+        assert_eq!(a.direct_path_status(b_id), status_before);
+
+        drop(old);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Both dial paths evict unroutable entries at the dialled addresses and
+    /// release their live counters, leaving other peers alone.
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test]
+    async fn stale_peer_eviction_releases_live_counters_on_both_dial_paths() {
+        let a = shim_node().await;
+        let established_at = a.stats().await.start_time;
+        let addr = |port| SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        for (id, port, traversal_method) in [
+            (0x91, 9811, TraversalMethod::Direct),
+            (0x92, 9812, TraversalMethod::Relay),
+            (0x93, 9813, TraversalMethod::Direct),
+            (0x94, 9814, TraversalMethod::Direct),
+        ] {
+            store_connected_peer(
+                &a.connected_peers,
+                &a.stats,
+                &a.event_tx,
+                PeerConnection {
+                    peer_id: PeerId([id; 32]),
+                    remote_addr: TransportAddr::Udp(addr(port)),
+                    traversal_method,
+                    side: Side::Server,
+                    authenticated: true,
+                    connected_at: established_at,
+                    last_activity: established_at,
+                },
+            )
+            .await;
+        }
+        let live = |s: EndpointStats| {
+            (
+                s.active_connections,
+                s.direct_connections,
+                s.relayed_connections,
+                s.active_direct_incoming_connections,
+            )
+        };
+        assert_eq!(live(a.stats().await), (4, 3, 1, 3));
+
+        // Single-address path.
+        let reused = a
+            .prepare_direct_addr_attempt(addr(9811))
+            .await
+            .expect("prepare");
+        assert!(reused.is_none());
+        assert_eq!(live(a.stats().await), (3, 2, 1, 2));
+
+        // Multi-address path: eviction runs before the dial first waits, so one
+        // poll reaches it and no background reaper task can run in between.
+        {
+            let mut dial = Box::pin(a.connect_orchestrated(None, vec![addr(9812), addr(9813)]));
+            assert!(futures_util::poll!(dial.as_mut()).is_pending());
+        }
+        assert_eq!(live(a.stats().await), (1, 1, 0, 1));
+        assert!(
+            a.connected_peers
+                .read()
+                .await
+                .contains_key(&PeerId([0x94; 32]))
+        );
+
+        a.shutdown().await;
+    }
+
+    /// 0.37 cleanup removes the peer inline rather than through
+    /// `remove_connected_peer`. It must release the live counters under the same
+    /// map lock, before any later step can observe the entry gone.
+    #[cfg(feature = "network-discovery")]
+    #[tokio::test]
+    async fn cleanup_releases_live_counters_while_holding_the_peer_map_lock() {
+        let a = Arc::new(shim_node().await);
+        let peer_id = PeerId([0x95; 32]);
+        let established_at = a.stats().await.start_time;
+        store_connected_peer(
+            &a.connected_peers,
+            &a.stats,
+            &a.event_tx,
+            PeerConnection {
+                peer_id,
+                remote_addr: TransportAddr::Udp("127.0.0.1:9815".parse().expect("addr")),
+                traversal_method: TraversalMethod::Direct,
+                side: Side::Server,
+                authenticated: true,
+                connected_at: established_at,
+                last_activity: established_at,
+            },
+        )
+        .await;
+        let live = |s: &EndpointStats| {
+            (
+                s.active_connections,
+                s.direct_connections,
+                s.active_direct_incoming_connections,
+            )
+        };
+        assert_eq!(live(&*a.stats.read().await), (1, 1, 1));
+
+        let hook = reader_test_hooks::arm_cleanup_claim(a.peer_event_generations.as_ref(), peer_id);
+        let endpoint = Arc::clone(&a);
+        let cleanup = tokio::spawn(async move {
+            endpoint
+                .cleanup_connection(&peer_id, DisconnectReason::ConnectionLost)
+                .await;
+        });
+        hook.wait_paused().await;
+        let map_locked = a.connected_peers.try_read().is_err();
+        let while_locked = live(&*a.stats.read().await);
+        hook.release();
+        cleanup.await.expect("cleanup task");
+
+        assert!(map_locked, "cleanup is paused under the map lock");
+        assert_eq!(while_locked, (0, 0, 0));
+        assert_eq!(live(&*a.stats.read().await), (0, 0, 0), "released once");
+
+        a.shutdown().await;
     }
 
     #[tokio::test]
