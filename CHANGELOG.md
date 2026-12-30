@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Steady low-rate traffic no longer starves standby relay failover (#436).** Each send restarts the QUIC PTO timer, so 1 s pings on a dead higher-RTT direct path could postpone `0x50C7` failover indefinitely. The client now also fails over once the direct path has had unacknowledged packets for `max(pto * (2^threshold - 1), 1 s)` without a new ACK, confirmed by a recheck 100 ms later so that ACKs queued during a process stall are read first. PTO behaviour is unchanged. No wire change.
+
 ## [0.37.5] - 2026-12-30
 
 ### Fixed
