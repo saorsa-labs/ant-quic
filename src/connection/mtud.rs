@@ -5,7 +5,7 @@
 // Licensed under either of the MIT license (LICENSE-MIT) or the Apache
 // License, Version 2.0 (LICENSE-APACHE), at your option.
 
-use crate::{Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::SpaceId};
+use crate::{Duration, Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::SpaceId};
 use std::cmp;
 use tracing::trace;
 
@@ -70,6 +70,13 @@ impl MtuDiscovery {
             self.on_peer_max_udp_payload_size_received(state.peer_max_udp_payload_size);
         }
         self.black_hole_detector = BlackHoleDetector::new(min_mtu);
+    }
+
+    /// Forgets failed searches after a path change that keeps the current MTU (NAT rebinding)
+    pub(super) fn reset_ceiling_backoff(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.reset_ceiling_backoff();
+        }
     }
 
     /// Returns the current MTU
@@ -197,6 +204,10 @@ struct EnabledMtuDiscovery {
     phase: Phase,
     peer_max_udp_payload_size: u16,
     config: MtuDiscoveryConfig,
+    /// MTU at which the most recent failed search ended
+    failed_ceiling: u16,
+    /// Consecutive failed searches that ended at `failed_ceiling`
+    failed_searches: u8,
 }
 
 impl EnabledMtuDiscovery {
@@ -205,6 +216,8 @@ impl EnabledMtuDiscovery {
             phase: Phase::Initial,
             peer_max_udp_payload_size: MAX_UDP_PAYLOAD,
             config,
+            failed_ceiling: 0,
+            failed_searches: 0,
         }
     }
 
@@ -248,6 +261,7 @@ impl EnabledMtuDiscovery {
             if !last_probe_succeeded {
                 state.lost_probe_count = 0;
                 state.in_flight_probe = None;
+                state.hit_ceiling = true;
             }
 
             if let Some(probe_udp_payload_size) = state.next_mtu_to_probe(last_probe_succeeded) {
@@ -255,13 +269,39 @@ impl EnabledMtuDiscovery {
                 state.last_probed_mtu = probe_udp_payload_size;
                 return Some(probe_udp_payload_size);
             } else {
-                let next_mtud_activation = now + self.config.interval;
-                self.phase = Phase::Complete(next_mtud_activation);
+                let hit_ceiling = state.hit_ceiling;
+                let delay = self.record_search_outcome(hit_ceiling, current_mtu);
+                self.phase = Phase::Complete(now + delay);
                 return None;
             }
         }
 
         None
+    }
+
+    /// Records the outcome of a finished search and returns the time to wait before the next one
+    fn record_search_outcome(&mut self, hit_ceiling: bool, ceiling: u16) -> Duration {
+        if !hit_ceiling {
+            self.failed_searches = 0;
+        } else if ceiling == self.failed_ceiling {
+            self.failed_searches = self.failed_searches.saturating_add(1);
+        } else {
+            self.failed_ceiling = ceiling;
+            self.failed_searches = 1;
+        }
+
+        if self.failed_searches >= MAX_FAILED_SEARCHES {
+            self.config.interval.max(CEILING_BACKOFF)
+        } else {
+            self.config.interval
+        }
+    }
+
+    fn reset_ceiling_backoff(&mut self) {
+        if self.failed_searches >= MAX_FAILED_SEARCHES && matches!(self.phase, Phase::Complete(_)) {
+            self.phase = Phase::Initial;
+        }
+        self.failed_searches = 0;
     }
 
     /// Called when a packet is acknowledged in [`SpaceId::Data`]
@@ -319,6 +359,8 @@ struct SearchState {
     in_flight_probe: Option<u64>,
     /// Lost probes at the current probe size
     lost_probe_count: usize,
+    /// Whether any probe size was given up on during this search
+    hit_ceiling: bool,
 }
 
 impl SearchState {
@@ -337,6 +379,7 @@ impl SearchState {
         Self {
             in_flight_probe: None,
             lost_probe_count: 0,
+            hit_ceiling: false,
             lower_bound,
             upper_bound,
             minimum_change: config.minimum_change,
@@ -541,13 +584,15 @@ struct CurrentLossBurst {
 // Corresponds to the RFC's `MAX_PROBES` constant (see
 // https://www.rfc-editor.org/rfc/rfc8899#section-5.1.2)
 const MAX_PROBE_RETRANSMITS: usize = 3;
+/// Failed searches at the same MTU ceiling before backing off for [`CEILING_BACKOFF`]
+const MAX_FAILED_SEARCHES: u8 = 3;
+const CEILING_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 /// Maximum number of suspicious loss bursts that will not trigger black hole detection
 const BLACK_HOLE_THRESHOLD: usize = 3;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Duration;
     use crate::MAX_UDP_PAYLOAD;
     use crate::packet::SpaceId;
     use assert_matches::assert_matches;
@@ -555,6 +600,11 @@ mod tests {
     fn default_mtud() -> MtuDiscovery {
         let config = MtuDiscoveryConfig::default();
         MtuDiscovery::new(1_200, 1_200, None, config)
+    }
+
+    /// Origin for tests that advance time by hand
+    fn simulated_start() -> Instant {
+        Instant::now()
     }
 
     fn completed(mtud: &MtuDiscovery) -> bool {
@@ -680,7 +730,7 @@ mod tests {
         let mut config = MtuDiscoveryConfig::default();
         config.upper_bound(9_000);
         let mut mtud = MtuDiscovery::new(1_200, 1_200, None, config);
-        let now = Instant::now();
+        let now = simulated_start();
         drive_to_completion(&mut mtud, now, 1_500);
 
         // Polling right after completion does not cause new packets to be sent
@@ -703,6 +753,97 @@ mod tests {
                 panic!("Unexpected MTUD phase!")
             }
         }
+    }
+
+    const INTERVAL: Duration = Duration::from_secs(600);
+
+    /// Fails searches at a 1230-byte ceiling until the backoff engages, returning the time of the
+    /// last failed search
+    fn drive_to_ceiling_backoff(mtud: &mut MtuDiscovery, start: Instant) -> Instant {
+        let mut now = start;
+        for search in 0..MAX_FAILED_SEARCHES {
+            if search > 0 {
+                now += INTERVAL;
+            }
+            assert!(!drive_to_completion(mtud, now, 1_230).is_empty());
+            assert_eq!(mtud.current_mtu, 1_230);
+        }
+        now
+    }
+
+    #[test]
+    fn ceiling_backoff_suppresses_probes_for_six_hours() {
+        let mut mtud = default_mtud();
+        let last_failure = drive_to_ceiling_backoff(&mut mtud, simulated_start());
+
+        assert_eq!(mtud.poll_transmit(last_failure + INTERVAL, 200), None);
+        assert_eq!(
+            mtud.poll_transmit(last_failure + CEILING_BACKOFF - Duration::from_secs(1), 201),
+            None
+        );
+        assert!(
+            mtud.poll_transmit(last_failure + CEILING_BACKOFF, 202)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ceiling_backoff_reduces_probes_by_ninety_percent() {
+        fn probes_in_a_day(backoff: bool) -> usize {
+            let mut mtud = default_mtud();
+            let start = simulated_start();
+            (0..24 * 60)
+                .map(|minute| {
+                    if !backoff {
+                        mtud.state.as_mut().unwrap().failed_searches = 0;
+                    }
+                    let now = start + Duration::from_secs(minute * 60);
+                    drive_to_completion(&mut mtud, now, 1_230).len()
+                })
+                .sum()
+        }
+
+        let without_backoff = probes_in_a_day(false);
+        let with_backoff = probes_in_a_day(true);
+        assert!(with_backoff > 0);
+        assert!(
+            with_backoff * 10 <= without_backoff,
+            "{with_backoff} probes with backoff, {without_backoff} without"
+        );
+    }
+
+    #[test]
+    fn ceiling_backoff_restarts_count_at_a_new_ceiling() {
+        let mut mtud = default_mtud();
+        let mut now = simulated_start();
+        for link_limit in [1_230, 1_230, 1_400, 1_400] {
+            assert!(!drive_to_completion(&mut mtud, now, link_limit).is_empty());
+            now += INTERVAL;
+        }
+        assert!(mtud.poll_transmit(now, 200).is_some());
+    }
+
+    #[test]
+    fn path_reset_clears_ceiling_backoff() {
+        let mut mtud = default_mtud();
+        let now = drive_to_ceiling_backoff(&mut mtud, simulated_start());
+        assert_eq!(mtud.poll_transmit(now, 200), None);
+
+        mtud.reset(1_200, 1_200);
+
+        drive_to_ceiling_backoff(&mut mtud, now);
+    }
+
+    #[test]
+    fn rebinding_clears_ceiling_backoff_and_keeps_mtu() {
+        let mut mtud = default_mtud();
+        let now = drive_to_ceiling_backoff(&mut mtud, simulated_start());
+        assert_eq!(mtud.poll_transmit(now, 200), None);
+
+        mtud.reset_ceiling_backoff();
+
+        assert_eq!(mtud.current_mtu, 1_230);
+        drive_to_ceiling_backoff(&mut mtud, now);
     }
 
     #[test]

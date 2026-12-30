@@ -110,6 +110,8 @@ pub use provider::{
 
 // Re-export UDP transport provider
 pub use udp::UdpTransport;
+#[cfg(feature = "network-discovery")]
+pub(crate) use udp::tune_socket_buffers;
 
 // Re-export BLE transport provider when feature is enabled
 #[cfg(feature = "ble")]

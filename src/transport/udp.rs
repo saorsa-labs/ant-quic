@@ -248,14 +248,7 @@ impl UdpTransport {
 
         socket.set_nonblocking(true)?;
 
-        // Apply platform-appropriate buffer sizes
-        let buffer_size = crate::config::buffer_defaults::PLATFORM_DEFAULT;
-        if let Err(e) = socket.set_send_buffer_size(buffer_size) {
-            tracing::debug!(%e, "unable to set send buffer size to {}", buffer_size);
-        }
-        if let Err(e) = socket.set_recv_buffer_size(buffer_size) {
-            tracing::debug!(%e, "unable to set recv buffer size to {}", buffer_size);
-        }
+        tune_socket_buffers(&socket);
 
         socket.bind(&addr.into())?;
         Ok(socket.into())
@@ -467,6 +460,49 @@ impl TransportProvider for UdpTransport {
     }
 }
 
+/// Buffer sizes to request, largest first. macOS rejects requests above
+/// `kern.ipc.maxsockbuf` with `ENOBUFS` instead of clamping them.
+#[cfg(all(feature = "network-discovery", target_os = "macos"))]
+const SOCKET_BUFFER_SIZES: &[usize] = &[
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    crate::config::buffer_defaults::PLATFORM_DEFAULT,
+];
+
+#[cfg(all(feature = "network-discovery", not(target_os = "macos")))]
+const SOCKET_BUFFER_SIZES: &[usize] = &[crate::config::buffer_defaults::PLATFORM_DEFAULT];
+
+/// Request the largest send and receive buffers the OS accepts.
+///
+/// Best effort: if every size is rejected the OS default stays in place.
+#[cfg(feature = "network-discovery")]
+pub(crate) fn tune_socket_buffers(socket: &socket2::Socket) {
+    if let Err(e) = set_largest_buffer(SOCKET_BUFFER_SIZES, |n| socket.set_send_buffer_size(n)) {
+        tracing::debug!(%e, "unable to set send buffer size");
+    }
+    if let Err(e) = set_largest_buffer(SOCKET_BUFFER_SIZES, |n| socket.set_recv_buffer_size(n)) {
+        tracing::debug!(%e, "unable to set recv buffer size");
+    }
+}
+
+/// Try `sizes` in order until `set` accepts one, returning the accepted size or
+/// the last error.
+#[cfg(feature = "network-discovery")]
+fn set_largest_buffer(
+    sizes: &[usize],
+    mut set: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut result = Err(io::ErrorKind::InvalidInput.into());
+    for &size in sizes {
+        result = set(size).map(|()| size);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
 #[cfg(any(target_os = "macos", test))]
 const DUAL_STACK_PORT_PROBE_ATTEMPTS: usize = 16;
 
@@ -505,6 +541,55 @@ fn bind_on_ipv4_free_port<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "network-discovery")]
+    #[test]
+    fn socket_buffer_request_steps_down_until_accepted() {
+        const MB: usize = 1024 * 1024;
+        let sizes = [8 * MB, 4 * MB, 2 * MB, MB / 2];
+
+        for (limit, accepted, attempts) in [
+            (8 * MB, Some(8 * MB), 1),
+            (5 * MB, Some(4 * MB), 2),
+            (MB, Some(MB / 2), 4),
+            (0, None, 4),
+        ] {
+            let mut tried = Vec::new();
+            let result = set_largest_buffer(&sizes, |size| {
+                tried.push(size);
+                if size <= limit {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("no buffer space available"))
+                }
+            });
+            assert_eq!(result.ok(), accepted);
+            assert_eq!(tried, sizes[..attempts]);
+        }
+    }
+
+    #[cfg(all(feature = "network-discovery", target_os = "macos"))]
+    #[tokio::test]
+    async fn macos_bound_sockets_get_enlarged_buffers() {
+        // A host with a lowered `kern.ipc.maxsockbuf` legitimately gets less.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let expected = set_largest_buffer(SOCKET_BUFFER_SIZES, |size| {
+            socket2::SockRef::from(&probe).set_recv_buffer_size(size)
+        })
+        .unwrap();
+
+        let (_transport, single) = UdpTransport::bind_for_quinn("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (v4, v6) =
+            crate::high_level::runtime::dual_stack::create_dual_stack_sockets(0).unwrap();
+
+        for socket in [Some(single), v4, v6].into_iter().flatten() {
+            let socket = socket2::SockRef::from(&socket);
+            assert!(socket.recv_buffer_size().unwrap() >= expected);
+            assert!(socket.send_buffer_size().unwrap() >= expected);
+        }
+    }
 
     #[tokio::test]
     async fn test_udp_transport_bind() {

@@ -164,6 +164,8 @@ impl PathData {
         let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
         let preserve_virtual_hint = local_slot == prev.local_slot && local_slot.is_virtual();
+        let mut mtud = prev.mtud.clone();
+        mtud.reset_ceiling_backoff();
         Self {
             remote,
             local_slot,
@@ -186,7 +188,7 @@ impl PathData {
             validated: false,
             total_sent: 0,
             total_recvd: 0,
-            mtud: prev.mtud.clone(),
+            mtud,
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
             first_packet: None,
