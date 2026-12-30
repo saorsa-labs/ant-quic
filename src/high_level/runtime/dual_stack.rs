@@ -645,9 +645,7 @@ fn create_v6_socket(port: u16) -> io::Result<std::net::UdpSocket> {
     socket.set_only_v6(true)?;
     socket.set_nonblocking(true)?;
 
-    let buffer_size = crate::config::buffer_defaults::PLATFORM_DEFAULT;
-    let _ = socket.set_send_buffer_size(buffer_size);
-    let _ = socket.set_recv_buffer_size(buffer_size);
+    crate::transport::tune_socket_buffers(&socket);
 
     let addr = SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0);
     socket.bind(&socket2::SockAddr::from(addr))?;
@@ -661,9 +659,7 @@ fn create_v4_socket(port: u16) -> io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
 
-    let buffer_size = crate::config::buffer_defaults::PLATFORM_DEFAULT;
-    let _ = socket.set_send_buffer_size(buffer_size);
-    let _ = socket.set_recv_buffer_size(buffer_size);
+    crate::transport::tune_socket_buffers(&socket);
 
     let addr = SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
     socket.bind(&socket2::SockAddr::from(addr))?;
