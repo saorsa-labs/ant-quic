@@ -5441,7 +5441,12 @@ impl Connection {
                     self.handle_remove_address(&remove_address)?;
                 }
                 Frame::ObservedAddress(observed_address) => {
-                    self.handle_observed_address_frame(&observed_address, now)?;
+                    self.handle_observed_address_frame_on_path(
+                        &observed_address,
+                        now,
+                        remote,
+                        local_slot,
+                    )?;
                 }
                 Frame::TryConnectTo(try_connect_to) => {
                     self.handle_try_connect_to(&try_connect_to, now)?;
@@ -6971,11 +6976,25 @@ impl Connection {
         Ok(())
     }
 
-    /// Handle ObservedAddress frame from peer
+    /// Handle ObservedAddress frame from peer on the connection's active path.
+    #[cfg(test)]
     fn handle_observed_address_frame(
         &mut self,
         observed_address: &crate::frame::ObservedAddress,
         now: Instant,
+    ) -> Result<(), TransportError> {
+        let remote = self.path.remote;
+        let local_slot = self.path.local_slot;
+        self.handle_observed_address_frame_on_path(observed_address, now, remote, local_slot)
+    }
+
+    /// Handle ObservedAddress frame received on `(remote, local_slot)`.
+    fn handle_observed_address_frame_on_path(
+        &mut self,
+        observed_address: &crate::frame::ObservedAddress,
+        now: Instant,
+        remote: SocketAddr,
+        local_slot: SocketSlotId,
     ) -> Result<(), TransportError> {
         tracing::info!(
             address = %observed_address.address,
@@ -7002,6 +7021,26 @@ impl Connection {
             debug!(
                 "handle_observed_address_frame: ignoring synthetic virtual address {}",
                 observed_address.address
+            );
+            return Ok(());
+        }
+
+        // Never record OBSERVED_ADDRESS frames received over a relayed/virtual
+        // path: the remote peer observes the relay's egress socket, not this
+        // node's own direct external address. Returning Ok(()) preserves wire
+        // compatibility with peers that cannot tell our path is relayed.
+        if local_slot.is_virtual()
+            || is_synthetic_virtual_addr(remote)
+            || self.path.local_slot.is_virtual()
+            || is_synthetic_virtual_addr(self.path.remote)
+        {
+            debug!(
+                observed = %observed_address.address,
+                %remote,
+                ?local_slot,
+                active_remote = %self.path.remote,
+                active_local_slot = ?self.path.local_slot,
+                "handle_observed_address_frame: ignoring OBSERVED_ADDRESS over virtual/relayed path"
             );
             return Ok(());
         }

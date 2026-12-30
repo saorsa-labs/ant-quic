@@ -194,6 +194,7 @@ impl P2pEndpoint {
             %scope,
             "dial-back probe confirmed direct inbound reachability"
         );
+        self.inner.record_verified_direct_addr(verified.probed_addr);
         if scope == ReachabilityScope::Global {
             let flag = if verified.probed_addr.is_ipv4() {
                 &self.inbound_direct_verified_v4
@@ -231,6 +232,7 @@ impl P2pEndpoint {
     /// Forget proven reachability (network change) on the endpoint and on
     /// every open connection.
     pub(super) fn clear_inbound_direct_verified(&self) {
+        self.inner.clear_verified_direct_addrs();
         self.inbound_direct_verified_v4
             .store(false, Ordering::Release);
         self.inbound_direct_verified_v6
