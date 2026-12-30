@@ -347,6 +347,13 @@ pub struct Connection {
 /// standby relay path (ADR-021 Phase 4B).
 const MAX_MISSED_STANDBY_KEEPALIVES: u8 = 2;
 
+/// Shortest ACK silence that lets `Timer::StandbyFailover` abandon a direct path.
+///
+/// On low-RTT paths the PTO sequence lasts only a few hundred milliseconds. A busy
+/// path can stall that long and recover, so sustained traffic gets at least this long.
+/// Also the minimum retry delay, and how late the timer may run before ACKs are rechecked.
+const MIN_STANDBY_FAILOVER_STALL: Duration = Duration::from_secs(1);
+
 /// Validated virtual MASQUE relay path retained in standby after a successful
 /// relay-to-direct migration (ADR-021 Phase 4B).
 struct StandbyRelayPath {
@@ -3194,6 +3201,7 @@ impl Connection {
                         self.evict_standby_relay_path(true);
                     }
                 }
+                Timer::StandbyFailover => self.on_standby_failover_timeout(now),
             }
         }
     }
@@ -3504,6 +3512,9 @@ impl Connection {
         }
 
         if space == SpaceId::Data {
+            // The path is making progress: `set_loss_detection_timer` below starts a new
+            // failover window if packets are still outstanding.
+            self.path.standby_failover_at = None;
             if let Some(ref mut mig) = self.in_connection_migration {
                 if !mig.promoted_acked && ack.largest >= mig.promoted_from_pn {
                     mig.promoted_acked = true;
@@ -3704,22 +3715,90 @@ impl Connection {
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
         if space == SpaceId::Data && self.pto_count >= self.config.standby_failover_pto_threshold {
-            let ended_grace =
-                self.standby_relay_path.is_none() && self.end_drain_grace_into_standby(now);
-            if self.activate_standby_relay_failover(now) {
-                debug!(
-                    remote = %self.path.remote,
-                    local_slot = ?self.path.local_slot,
-                    "failed over to validated standby relay path after consecutive PTOs"
-                );
-            } else if ended_grace && let Some(remote) = self.standby_relay_remote() {
-                self.events.push_back(Event::VirtualRouteStandby {
-                    remote,
-                    standby: true,
-                });
-            }
+            self.try_standby_relay_failover(now);
         }
         self.set_loss_detection_timer(now);
+    }
+
+    fn try_standby_relay_failover(&mut self, now: Instant) -> bool {
+        let ended_grace =
+            self.standby_relay_path.is_none() && self.end_drain_grace_into_standby(now);
+        if self.activate_standby_relay_failover(now) {
+            debug!(
+                remote = %self.path.remote,
+                local_slot = ?self.path.local_slot,
+                "failed over to validated standby relay path after direct path stopped acking"
+            );
+            return true;
+        }
+        if ended_grace && let Some(remote) = self.standby_relay_remote() {
+            self.events.push_back(Event::VirtualRouteStandby {
+                remote,
+                standby: true,
+            });
+        }
+        false
+    }
+
+    /// Time a direct path may go without an ACK before standby failover.
+    ///
+    /// Equals the time `standby_failover_pto_threshold` consecutive PTOs take when nothing else
+    /// is sent (`pto * (2^threshold - 1)`), subject to `MIN_STANDBY_FAILOVER_STALL`.
+    fn standby_failover_window(&self) -> Duration {
+        let threshold = self
+            .config
+            .standby_failover_pto_threshold
+            .min(MAX_BACKOFF_EXPONENT);
+        self.pto(SpaceId::Data)
+            .saturating_mul(2u32.pow(threshold) - 1)
+            .max(MIN_STANDBY_FAILOVER_STALL)
+    }
+
+    /// Keep `Timer::StandbyFailover` armed while a direct path has unacked ack-eliciting packets.
+    ///
+    /// Unlike the PTO, an armed deadline is not pushed back by further sends (#436).
+    fn update_standby_failover_timer(&mut self, now: Instant) {
+        // Only the client initiates failover; the server follows it onto the relay.
+        let applicable = self.side.is_client()
+            && matches!(self.state, State::Established)
+            && self.path.in_flight.ack_eliciting > 0
+            && !self.path.local_slot.is_virtual()
+            && !is_synthetic_virtual_addr(self.path.remote)
+            && self.supports_path_standby_relay_v1();
+        if !applicable {
+            self.path.standby_failover_at = None;
+            self.timers.stop(Timer::StandbyFailover);
+            return;
+        }
+        let deadline = self
+            .path
+            .standby_failover_at
+            .unwrap_or_else(|| now + self.standby_failover_window());
+        self.path.standby_failover_at = Some(deadline);
+        self.timers.set(Timer::StandbyFailover, deadline);
+    }
+
+    fn on_standby_failover_timeout(&mut self, now: Instant) {
+        // The active path may have changed since the timer was armed.
+        let Some(deadline) = self.path.standby_failover_at.filter(|&at| at <= now) else {
+            self.update_standby_failover_timer(now);
+            return;
+        };
+        // If this timer ran very late, the process was stalled and ACKs may be waiting in the
+        // socket. Read them before judging the path.
+        let woke_late = now.saturating_duration_since(deadline) >= MIN_STANDBY_FAILOVER_STALL;
+        if !woke_late && self.try_standby_relay_failover(now) {
+            // Resend outstanding data on the relay at once, as a PTO-driven failover does.
+            let space = &mut self.spaces[SpaceId::Data];
+            space.loss_probes = space.loss_probes.saturating_add(2);
+            self.set_loss_detection_timer(now);
+            return;
+        }
+        // The standby may only be ineligible briefly (e.g. a keepalive is in flight), so retry
+        // sooner than a full window.
+        let retry = self.pto(SpaceId::Data).max(MIN_STANDBY_FAILOVER_STALL);
+        self.path.standby_failover_at = Some(now + retry);
+        self.update_standby_failover_timer(now);
     }
 
     fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
@@ -3921,6 +4000,8 @@ impl Connection {
             // reordered packet being handled by state-insensitive code.
             return;
         }
+
+        self.update_standby_failover_timer(now);
 
         if let Some((loss_time, _)) = self.loss_time_and_space() {
             // Time threshold loss detection.

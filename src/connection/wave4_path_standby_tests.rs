@@ -933,12 +933,16 @@ struct GraceBlackhole {
     server_standby_before: usize,
 }
 
+fn test_epoch() -> crate::Instant {
+    crate::Instant::now()
+}
+
 fn blackhole_during_drain_grace(
     direct_pings: usize,
     server_probes: bool,
     rotation: GraceCidRotation,
 ) -> GraceBlackhole {
-    let now = crate::Instant::now();
+    let now = test_epoch();
     let (mut client, mut server, t) = build_standby_pair(
         now,
         Some(Duration::from_secs(120)),
@@ -1158,4 +1162,208 @@ fn wave4_path_standby_retire_prior_to_during_drain_grace_without_spares_drains_c
             .drained_virtual_routes
             .contains(&VIRTUAL_SERVER_ADDR)
     );
+}
+
+/// A pair settled on the direct path (post drain grace, RTT sampled) with the
+/// relay retained in standby on both sides.
+fn settled_standby_pair(direct_one_way: Duration) -> (LatencyNet, Peer, Peer, crate::Instant) {
+    let (mut client, mut server, mut t) = build_standby_pair(
+        test_epoch(),
+        Some(Duration::from_secs(120)),
+        Some(Duration::from_secs(120)),
+        3,
+        Duration::from_secs(25),
+    );
+    let mut net = LatencyNet {
+        direct_one_way,
+        virtual_one_way: Duration::from_millis(20),
+        drop_direct: false,
+        queue: Vec::new(),
+    };
+    let queued = client
+        .conn_mut()
+        .probe_direct_candidates(t, &[(DIRECT_SERVER_ADDR, SocketSlotId::PRIMARY)]);
+    assert_eq!(queued, 1);
+    // Validate the direct path from both ends so the server does not depend on
+    // passive migration, which small packets can leave amplification-blocked (#426).
+    let queued = server
+        .conn_mut()
+        .probe_direct_candidates(t, &[(DIRECT_CLIENT_ADDR, SocketSlotId::PRIMARY)]);
+    assert_eq!(queued, 1);
+    for _ in 0..12 {
+        t = run_swim(
+            &mut net,
+            t,
+            Duration::from_secs(1),
+            &mut client,
+            &mut server,
+        );
+    }
+    assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+    assert_eq!(server.conn().remote_address(), DIRECT_CLIENT_ADDR);
+    assert_eq!(
+        client.conn().standby_relay_remote(),
+        Some(VIRTUAL_SERVER_ADDR)
+    );
+    (net, client, server, t)
+}
+
+/// Both sides send one small ack-eliciting ping (as a 1 s SWIM probe does),
+/// then the network runs for `period` or until the client leaves the direct path.
+fn run_swim(
+    net: &mut LatencyNet,
+    mut t: crate::Instant,
+    period: Duration,
+    client: &mut Peer,
+    server: &mut Peer,
+) -> crate::Instant {
+    let end = t + period;
+    let started_direct = client.conn().remote_address() == DIRECT_SERVER_ADDR;
+    send_uni(client, b"SWIM");
+    send_uni(server, b"SWIM");
+    while t < end {
+        t = net.step(t, end, client, server);
+        while recv_uni(client).is_some() {}
+        if started_direct && client.conn().remote_address() != DIRECT_SERVER_ADDR {
+            break;
+        }
+    }
+    t
+}
+
+/// #436: 1 s pings outpace the backed-off PTO once `4 * pto > 1 s`, so the loss
+/// detection timer never expires. Failover must not depend on it.
+#[test]
+fn wave4_path_standby_swim_pings_do_not_starve_failover() {
+    let mut results = Vec::new();
+    for (one_way_ms, limit_ms) in [(15u64, 1_000u64), (150, 3_000), (250, 5_000)] {
+        let (mut net, mut client, mut server, mut t) =
+            settled_standby_pair(Duration::from_millis(one_way_ms));
+        while recv_uni(&mut server).is_some() {}
+        net.drop_direct = true;
+        let start = t;
+        while client.conn().remote_address() == DIRECT_SERVER_ADDR
+            && t < start + Duration::from_secs(25)
+        {
+            t = run_swim(
+                &mut net,
+                t,
+                Duration::from_secs(1),
+                &mut client,
+                &mut server,
+            );
+        }
+        let failover = (client.conn().remote_address() == VIRTUAL_SERVER_ADDR).then_some(t - start);
+        eprintln!(
+            "standby failover with 1 s pings, direct RTT {} ms: {failover:?}",
+            one_way_ms * 2
+        );
+        if failover.is_some() {
+            run_swim(
+                &mut net,
+                t,
+                Duration::from_secs(1),
+                &mut client,
+                &mut server,
+            );
+            assert_eq!(server.conn().remote_address(), VIRTUAL_CLIENT_ADDR);
+            assert_eq!(recv_uni(&mut server).as_deref(), Some(&b"SWIM"[..]));
+        }
+        results.push((one_way_ms, limit_ms, failover));
+    }
+    for (one_way_ms, limit_ms, failover) in &results {
+        assert!(
+            failover.is_some_and(|d| d < Duration::from_millis(*limit_ms)),
+            "one-way {one_way_ms} ms must fail over within {limit_ms} ms: {results:?}"
+        );
+    }
+}
+
+/// Brief outages shorter than the failover window, and sustained traffic whose
+/// ACKs keep arriving, must leave the direct path alone.
+#[test]
+fn wave4_path_standby_progressing_path_does_not_fail_over() {
+    let (mut net, mut client, mut server, mut t) = settled_standby_pair(Duration::from_millis(150));
+    let migrations = client.migrations.len();
+    for second in 0..60 {
+        net.drop_direct = second % 6 == 5;
+        t = run_swim(
+            &mut net,
+            t,
+            Duration::from_secs(1),
+            &mut client,
+            &mut server,
+        );
+        assert_eq!(
+            client.conn().remote_address(),
+            DIRECT_SERVER_ADDR,
+            "false failover in second {second}"
+        );
+    }
+    assert_eq!(client.migrations.len(), migrations);
+}
+
+#[test]
+fn wave4_path_standby_failover_deadline_ignores_sends_and_restarts_on_ack() {
+    let (mut net, mut client, mut server, mut t) = settled_standby_pair(Duration::from_millis(150));
+    let deadline = |c: &Peer| c.conn().timers.get(super::Timer::StandbyFailover);
+    let pto_timer = |c: &Peer| c.conn().timers.get(super::Timer::LossDetection);
+
+    // Let everything settle: an idle path has no deadline.
+    let quiet = t + Duration::from_secs(1);
+    while t < quiet {
+        t = net.step(t, quiet, &mut client, &mut server);
+    }
+    assert_eq!(deadline(&client), None);
+
+    send_uni(&mut client, b"one");
+    net.pump(t, &mut client, &mut server);
+    let armed = deadline(&client).expect("armed by first unacked send");
+    let first_pto = pto_timer(&client).expect("PTO armed");
+
+    let t2 = t + Duration::from_millis(100);
+    send_uni(&mut client, b"two");
+    net.pump(t2, &mut client, &mut server);
+    assert_eq!(deadline(&client), Some(armed), "sends must not move it");
+    assert!(
+        pto_timer(&client).expect("PTO armed") > first_pto,
+        "PTO keeps its RFC 9002 restart-on-send behaviour"
+    );
+
+    // Deliver and ACK everything: no longer waiting, so disarmed again.
+    let quiet = t2 + Duration::from_secs(1);
+    let mut t = t2;
+    while t < quiet {
+        t = net.step(t, quiet, &mut client, &mut server);
+    }
+    assert_eq!(deadline(&client), None);
+    assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+}
+
+#[test]
+fn wave4_path_standby_late_wakeup_rechecks_before_failover() {
+    let (mut net, mut client, mut server, t) = settled_standby_pair(Duration::from_millis(150));
+    net.drop_direct = true;
+    send_uni(&mut client, b"lost");
+    net.pump(t, &mut client, &mut server);
+    let deadline = client
+        .conn()
+        .timers
+        .get(super::Timer::StandbyFailover)
+        .expect("armed");
+
+    // The process was suspended well past the deadline.
+    let woke = deadline + Duration::from_secs(3);
+    client.conn_mut().handle_timeout(woke);
+    assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+
+    // Still no ACK at the recheck: the path really is dead.
+    let recheck = client
+        .conn()
+        .timers
+        .get(super::Timer::StandbyFailover)
+        .expect("rechecked");
+    assert!(recheck > woke);
+    client.conn_mut().handle_timeout(recheck);
+    assert_eq!(client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
 }

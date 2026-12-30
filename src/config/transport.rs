@@ -74,6 +74,7 @@ pub struct TransportConfig {
     pub(crate) standby_relay_ttl: Option<Duration>,
     /// Consecutive PTO expirations on an active direct path before failing over
     /// to an available standby relay path without a new handshake. Clamped to `>= 1`.
+    /// Also sets how long a path under steady traffic may go without an ACK.
     pub(crate) standby_failover_pto_threshold: u32,
     /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay path.
     pub(crate) standby_keepalive_interval: Duration,
@@ -449,6 +450,10 @@ impl TransportConfig {
 
     /// Consecutive PTO expirations on an active direct path before failing over
     /// to an active standby relay path (default `3`, minimum `1`).
+    ///
+    /// Sends restart the PTO timer, so failover also happens once the path has had
+    /// unacknowledged packets for as long as that many PTOs would take
+    /// (`pto * (2^threshold - 1)`, at least 1 s) without receiving an ACK.
     pub fn standby_failover_pto_threshold(&mut self, threshold: u32) -> &mut Self {
         self.standby_failover_pto_threshold = threshold.max(1);
         self

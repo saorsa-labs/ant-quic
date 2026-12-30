@@ -77,6 +77,10 @@ pub(super) struct PathData {
     /// upper bound those packets would be wrongly debited from an older surviving path, underflowing
     /// its in-flight counters (issue #230).
     last_packet: Option<u64>,
+    /// When to fail over to a standby relay path if no ACK arrives first
+    ///
+    /// Set when an ack-eliciting packet starts waiting on this path. Later sends do not move it.
+    pub(super) standby_failover_at: Option<Instant>,
 
     /// Snapshot of the qlog recovery metrics
     #[cfg(feature = "__qlog")]
@@ -148,6 +152,7 @@ impl PathData {
             in_flight: InFlight::new(),
             first_packet: None,
             last_packet: None,
+            standby_failover_at: None,
             #[cfg(feature = "__qlog")]
             congestion_metrics: CongestionMetrics::default(),
             address_info: PathAddressInfo::new(),
@@ -193,6 +198,7 @@ impl PathData {
             in_flight: InFlight::new(),
             first_packet: None,
             last_packet: None,
+            standby_failover_at: None,
             #[cfg(feature = "__qlog")]
             congestion_metrics: prev.congestion_metrics.clone(),
             address_info: PathAddressInfo::new(), // Reset for new path
@@ -375,6 +381,7 @@ impl PathData {
         self.in_flight = InFlight::new();
         self.first_packet = None;
         self.last_packet = None;
+        self.standby_failover_at = None;
     }
 
     #[cfg(feature = "__qlog")]

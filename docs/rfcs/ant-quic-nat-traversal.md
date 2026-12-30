@@ -460,6 +460,9 @@ When both peers negotiate `PathStandbyRelayV1 (0x50C7)` alongside
    emitting a duplicate `RETIRE_CONNECTION_ID`.
 4. **Zero-handshake failover & server 0-RTT promotion:** When consecutive Data-space
    PTOs on an active direct path reach `standby_failover_pto_threshold` (default `3`),
+   or ack-eliciting packets on that path have gone
+   `max(pto * (2^threshold - 1), 1 s)` without any new acknowledgement (a deadline
+   that further sends do not extend, unlike the PTO timer),
    the client fails over in place to the standby relay path ONLY when:
    (a) the standby CID is still leased and valid, (b) `now < expires_at`,
    (c) no keepalive challenge is unanswered (`pending_challenge.is_none()` and

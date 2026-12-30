@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **PLPMTUD backs off on constrained paths.** After three consecutive failed searches at the same MTU, the next search waits at least 6 hours instead of repeating every `MtuDiscoveryConfig::interval` (10 minutes by default). Any path change, including a NAT rebinding, clears the backoff. No wire change.
 - **Larger UDP socket buffers on macOS.** Endpoint sockets now request 8 MB send and receive buffers, stepping down through 4 MB and 2 MB to the previous 512 KB when the kernel rejects a size (`kern.ipc.maxsockbuf`). Other platforms are unchanged.
+- **Steady low-rate traffic no longer starves standby relay failover (#436).** Each send restarts the QUIC PTO timer, so 1 s pings on a dead higher-RTT direct path could postpone `0x50C7` failover indefinitely. The client now also fails over once the direct path has had unacknowledged packets for `max(pto * (2^threshold - 1), 1 s)` without a new ACK. PTO behaviour is unchanged. No wire change.
 
 ## [0.38.0] - 2026-12-10
 
