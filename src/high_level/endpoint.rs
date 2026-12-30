@@ -170,14 +170,7 @@ impl Endpoint {
 
         // Apply platform-appropriate buffer sizes to avoid WSAEMSGSIZE errors on Windows
         // and ensure reliable QUIC connections, especially with PQC
-        use crate::config::buffer_defaults;
-        let buffer_size = buffer_defaults::PLATFORM_DEFAULT;
-        if let Err(e) = socket.set_send_buffer_size(buffer_size) {
-            tracing::debug!(%e, "unable to set send buffer size to {}", buffer_size);
-        }
-        if let Err(e) = socket.set_recv_buffer_size(buffer_size) {
-            tracing::debug!(%e, "unable to set recv buffer size to {}", buffer_size);
-        }
+        crate::transport::tune_socket_buffers(&socket);
 
         socket.bind(&addr.into())?;
         let runtime =
@@ -241,14 +234,7 @@ impl Endpoint {
 
         // Apply platform-appropriate buffer sizes to avoid WSAEMSGSIZE errors on Windows
         // and ensure reliable QUIC connections, especially with PQC
-        use crate::config::buffer_defaults;
-        let buffer_size = buffer_defaults::PLATFORM_DEFAULT;
-        if let Err(e) = socket.set_send_buffer_size(buffer_size) {
-            tracing::debug!(%e, "unable to set send buffer size to {}", buffer_size);
-        }
-        if let Err(e) = socket.set_recv_buffer_size(buffer_size) {
-            tracing::debug!(%e, "unable to set recv buffer size to {}", buffer_size);
-        }
+        crate::transport::tune_socket_buffers(&socket);
 
         socket.bind(&addr.into())?;
         let runtime =
@@ -1048,14 +1034,7 @@ fn bind_replacement_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> 
     }
     socket.set_nonblocking(true)?;
 
-    use crate::config::buffer_defaults;
-    let buffer_size = buffer_defaults::PLATFORM_DEFAULT;
-    if let Err(e) = socket.set_send_buffer_size(buffer_size) {
-        debug!(%e, "unable to set send buffer size on replacement socket");
-    }
-    if let Err(e) = socket.set_recv_buffer_size(buffer_size) {
-        debug!(%e, "unable to set recv buffer size on replacement socket");
-    }
+    crate::transport::tune_socket_buffers(&socket);
 
     socket.bind(&addr.into())?;
     Ok(socket.into())

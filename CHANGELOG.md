@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **PLPMTUD backs off on constrained paths.** After three consecutive failed searches at the same MTU, the next search waits at least 6 hours instead of repeating every `MtuDiscoveryConfig::interval` (10 minutes by default). Any path change, including a NAT rebinding, clears the backoff. No wire change.
+- **Larger UDP socket buffers on macOS.** Endpoint sockets now request 8 MB send and receive buffers, stepping down through 4 MB and 2 MB to the previous 512 KB when the kernel rejects a size (`kern.ipc.maxsockbuf`). Other platforms are unchanged.
+
 ## [0.37.4] - 2026-12-17
 
 ### Fixed

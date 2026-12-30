@@ -887,7 +887,8 @@ impl Default for AckFrequencyConfig {
 /// MTU discovery runs on a schedule (e.g. every 600 seconds) specified through
 /// [`MtuDiscoveryConfig::interval`]. The first run happens right after the handshake, and
 /// subsequent discoveries are scheduled to run when the interval has elapsed, starting from the
-/// last time when MTU discovery completed.
+/// last time when MTU discovery completed. After three consecutive searches fail at the same MTU,
+/// the next one is delayed to at least 6 hours, unless the path changes.
 ///
 /// Since the search space for MTUs is quite big (the smallest possible MTU is 1200, and the highest
 /// is 65527), Quinn performs a binary search to keep the number of probes as low as possible. The
