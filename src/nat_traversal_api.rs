@@ -527,6 +527,9 @@ pub(crate) struct TrackedConnection {
     /// a later promotion re-registers the survivor with its real method
     /// instead of inflating `direct_connections` (#277 round 2).
     traversal_method: TraversalMethod,
+    /// XX-316: the non-relay method this connection had when an in-connection
+    /// migration moved it onto a relay path. Restored when it leaves the relay.
+    pre_relay_method: Option<TraversalMethod>,
     /// #313 R1: how the connection entered lifecycle custody.
     origin: ConnectionOrigin,
     /// #313 R2 (ADR-017 E4): the retirement obligation of the current
@@ -705,6 +708,7 @@ pub(crate) fn tracked_connection_with_sort_keys_for_test(
         state: ConnectionLifecycleState::Live,
         traversal_method,
         origin: ConnectionOrigin::Registered,
+        pre_relay_method: None,
         obligation_epoch: None,
         live_period: Some((next_lifecycle_epoch(), Instant::now())),
         confirmed: None,
@@ -8704,6 +8708,42 @@ impl NatTraversalEndpoint {
             .map(|mux| mux.subscribe_standby_evictions())
     }
 
+    /// XX-316: classify `stable_id` after an in-connection path migration.
+    ///
+    /// Returns the new method, and whether it is a first traversal success.
+    /// A connection that leaves a relay path it migrated onto gets its earlier
+    /// method back: a failover to the standby relay and back is not a new hole
+    /// punch.
+    pub(crate) fn classify_in_connection_migration(
+        &self,
+        peer_id: &PeerId,
+        stable_id: usize,
+        current: TraversalMethod,
+        via_relay: bool,
+    ) -> (TraversalMethod, bool) {
+        let on_relay = matches!(current, TraversalMethod::Relay);
+        if via_relay == on_relay {
+            return (current, false);
+        }
+
+        let mut lifecycle = self.connection_lifecycle.write();
+        let entry = lifecycle.get_mut(peer_id).and_then(|entries| {
+            entries
+                .iter_mut()
+                .find(|entry| entry.stable_id() == stable_id)
+        });
+        if via_relay {
+            if let Some(entry) = entry {
+                entry.pre_relay_method = Some(current);
+            }
+            return (TraversalMethod::Relay, false);
+        }
+        match entry.and_then(|entry| entry.pre_relay_method.take()) {
+            Some(method) => (method, false),
+            None => (TraversalMethod::HolePunch, true),
+        }
+    }
+
     /// Rewrite live connection metadata in place after an in-connection path
     /// migration (`InConnectionMigrationV1`) without changing `generation`,
     /// emitting `PeerLifecycleEvent::Replaced`, or triggering ADR-017 retirement
@@ -9642,6 +9682,7 @@ impl NatTraversalEndpoint {
             state: ConnectionLifecycleState::Live,
             traversal_method: TraversalMethod::Direct,
             origin,
+            pre_relay_method: None,
             obligation_epoch: None,
             live_period: Some((next_lifecycle_epoch(), Instant::now())),
             confirmed: None,
@@ -9956,6 +9997,7 @@ impl NatTraversalEndpoint {
             },
             traversal_method: TraversalMethod::Direct,
             origin: ConnectionOrigin::Raw,
+            pre_relay_method: None,
             obligation_epoch: Some(next_lifecycle_epoch()),
             live_period: None,
             confirmed: None,
@@ -20066,6 +20108,7 @@ mod tests {
                 state,
                 traversal_method: TraversalMethod::Direct,
                 origin: ConnectionOrigin::Registered,
+                pre_relay_method: None,
                 obligation_epoch: None,
                 live_period: None,
                 confirmed: None,
@@ -20213,6 +20256,7 @@ mod tests {
                 state: ConnectionLifecycleState::Live,
                 traversal_method: TraversalMethod::Direct,
                 origin: ConnectionOrigin::Registered,
+                pre_relay_method: None,
                 obligation_epoch: None,
                 live_period: None,
                 confirmed: None,
@@ -20385,6 +20429,7 @@ mod tests {
                         state: ConnectionLifecycleState::Live,
                         traversal_method: TraversalMethod::Direct,
                         origin: ConnectionOrigin::Registered,
+                        pre_relay_method: None,
                         obligation_epoch: None,
                         live_period: None,
                         confirmed: None,
@@ -20399,6 +20444,7 @@ mod tests {
                         state: ConnectionLifecycleState::Live,
                         traversal_method: TraversalMethod::Direct,
                         origin: ConnectionOrigin::Registered,
+                        pre_relay_method: None,
                         obligation_epoch: None,
                         live_period: None,
                         confirmed: None,
@@ -20685,6 +20731,7 @@ mod tests {
                     },
                     traversal_method: TraversalMethod::Direct,
                     origin: ConnectionOrigin::Registered,
+                    pre_relay_method: None,
                     obligation_epoch: None,
                     live_period: None,
                     confirmed: None,
@@ -20699,6 +20746,7 @@ mod tests {
                     state: ConnectionLifecycleState::Live,
                     traversal_method: TraversalMethod::Direct,
                     origin: ConnectionOrigin::Registered,
+                    pre_relay_method: None,
                     obligation_epoch: None,
                     live_period: None,
                     confirmed: None,
@@ -20806,6 +20854,7 @@ mod tests {
                     },
                     traversal_method: TraversalMethod::Direct,
                     origin: ConnectionOrigin::Registered,
+                    pre_relay_method: None,
                     obligation_epoch: None,
                     live_period: None,
                     confirmed: None,
@@ -20820,6 +20869,7 @@ mod tests {
                     state: ConnectionLifecycleState::Live,
                     traversal_method: TraversalMethod::Direct,
                     origin: ConnectionOrigin::Registered,
+                    pre_relay_method: None,
                     obligation_epoch: None,
                     live_period: None,
                     confirmed: None,
@@ -20841,6 +20891,7 @@ mod tests {
                 state: ConnectionLifecycleState::Live,
                 traversal_method: TraversalMethod::Direct,
                 origin: ConnectionOrigin::Registered,
+                pre_relay_method: None,
                 obligation_epoch: None,
                 live_period: None,
                 confirmed: None,
