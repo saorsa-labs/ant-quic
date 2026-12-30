@@ -7681,6 +7681,7 @@ impl Connection {
             };
 
             nat_state.stats.local_candidates_sent += 1;
+            nat_state.note_advertised(normalized);
             frames.push((sequence, normalized));
             if frames.len() >= SEED_LOCAL_CANDIDATES_CAP {
                 break;
@@ -7764,6 +7765,7 @@ impl Connection {
 
         // Update statistics
         nat_state.stats.local_candidates_sent += 1;
+        nat_state.note_advertised(normalized_addr);
 
         // Queue the frame for transmission (must be done after releasing nat_state borrow)
         self.queue_add_address(sequence, normalized_addr, VarInt::from_u32(priority));
@@ -7773,6 +7775,46 @@ impl Connection {
             normalized_addr, address, priority, sequence
         );
         Ok(sequence.into_inner())
+    }
+
+    /// Send ADD_ADDRESS for `address` unless this connection already did.
+    ///
+    /// Returns the sequence number when a frame was queued. Safe to call
+    /// repeatedly: the record lives and dies with the connection.
+    pub(crate) fn advertise_nat_address_once(
+        &mut self,
+        address: SocketAddr,
+        priority: u32,
+    ) -> Option<u64> {
+        let normalized = crate::shared::normalize_socket_addr(address);
+        if self.nat_traversal.as_mut()?.already_advertised(normalized) {
+            return None;
+        }
+        self.send_nat_address_advertisement(normalized, priority)
+            .ok()
+    }
+
+    /// Whether ADD_ADDRESS for `address` was sent on this connection.
+    #[cfg(test)]
+    pub(crate) fn has_advertised_for_test(&self, address: SocketAddr) -> bool {
+        self.nat_traversal
+            .as_ref()
+            .is_some_and(|state| state.advertised_addresses.contains(&address))
+    }
+
+    /// Feed an OBSERVED_ADDRESS through the real intake on the active path.
+    #[cfg(test)]
+    pub(crate) fn inject_observed_address_for_test(&mut self, address: SocketAddr, now: Instant) {
+        let next = self
+            .address_discovery_state
+            .as_ref()
+            .and_then(|state| state.last_received_sequence.get(&0))
+            .map_or(1, |seq| seq.into_inner() + 1);
+        let frame = crate::frame::ObservedAddress {
+            sequence_number: VarInt::from_u64(next).unwrap(),
+            address,
+        };
+        self.handle_observed_address_frame(&frame, now).unwrap();
     }
 
     /// Send a PUNCH_ME_NOW frame to coordinate hole punching with a peer
@@ -7886,6 +7928,8 @@ impl Connection {
         })?;
 
         // Remove from local candidates
+        // The advertised record stays, so re-evaluating confirmed addresses
+        // does not undo an explicit withdrawal.
         nat_state.local_candidates.remove(&sequence_varint);
 
         // Queue the frame for transmission

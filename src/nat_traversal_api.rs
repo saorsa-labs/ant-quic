@@ -138,28 +138,27 @@ fn seed_traversal_candidates_shared(
 
 const MIN_OBSERVED_ADDRESS_REPORTERS: usize = 2;
 
+/// Most confirmed observed addresses advertised in one evaluation. Below the
+/// per-connection advertised record, so re-evaluation never re-sends.
+const MAX_BROADCAST_OBSERVED_ADDRESSES: usize = 16;
+
+/// Size at which processed `(peer, address)` reports are pruned to live ones.
+const OBSERVED_REPORT_DEDUP_CAP: usize = 1024;
+
+/// Bound on dial-back verified addresses kept as relay-filter exemptions.
+const MAX_VERIFIED_DIRECT_ADDRS: usize = 16;
+
+/// Backstop re-evaluation of live observations. Reports and dial-back results
+/// are handled at once; this covers eligibility changes with no event of their
+/// own (slot migration, survivor promotion, relay session loss).
+const OBSERVED_ADDRESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Returns `true` when `peer_id` matches the synthetic placeholder layout
 /// produced by address-derived fallback IDs (`generate_peer_id_from_address`
 /// has 24 trailing zero bytes; `peer_id_from_socket_addr` has 22 trailing zero
 /// bytes). Genuine ML-DSA-65 SHA-256 peer IDs will not match (~2^-176).
-pub(crate) fn is_synthetic_peer_id(peer_id: &PeerId) -> bool {
+fn is_synthetic_peer_id(peer_id: &PeerId) -> bool {
     peer_id.0[10..].iter().all(|byte| *byte == 0)
-}
-
-/// Whether `addr` matches a known relay server or relay allocation address.
-///
-/// For non-loopback relays, MASQUE allocates session sockets on ephemeral ports
-/// of the relay's IP, so any port on that IP matches. For loopback relays
-/// (used in localhost tests), require an exact `SocketAddr` match so sibling
-/// localhost endpoints on different ports are not excluded.
-pub(crate) fn matches_relay_address(addr: SocketAddr, relay_addr: SocketAddr) -> bool {
-    let addr = normalize_socket_addr(addr);
-    let relay = normalize_socket_addr(relay_addr);
-    if relay.ip().is_loopback() {
-        addr == relay
-    } else {
-        addr.ip() == relay.ip()
-    }
 }
 
 /// Whether `(peer_id, connection)` is an authenticated, live, non-closing
@@ -174,38 +173,60 @@ fn is_eligible_observed_address_reporter(peer_id: &PeerId, connection: &InnerCon
 
 fn collect_live_observed_address_reports(
     connections: &dashmap::DashMap<PeerId, InnerConnection>,
-) -> Vec<(PeerId, SocketAddr)> {
+) -> Vec<ObservedAddressReport> {
     connections
         .iter()
         .filter(|entry| is_eligible_observed_address_reporter(entry.key(), entry.value()))
         .flat_map(|entry| {
-            let peer_id = *entry.key();
+            let reporter_peer_id = *entry.key();
+            let reported_by = normalize_socket_addr(entry.value().remote_address());
             entry
                 .value()
                 .all_observed_addresses()
                 .into_iter()
-                .map(move |addr| (peer_id, addr))
+                .map(move |address| ObservedAddressReport {
+                    reporter_peer_id,
+                    reported_by,
+                    address: normalize_socket_addr(address),
+                })
         })
         .collect()
 }
 
-fn count_confirmed_observed_address_reporters(
-    address: SocketAddr,
-    observed_reports: impl IntoIterator<Item = (PeerId, SocketAddr)>,
-) -> usize {
-    let target = normalize_socket_addr(address);
-    let mut reporters = HashSet::new();
-    for (peer_id, reported) in observed_reports {
-        if is_synthetic_peer_id(&peer_id) {
-            continue;
-        }
-        if normalize_socket_addr(reported) == target {
-            reporters.insert(peer_id);
+/// Observed addresses reported by at least [`MIN_OBSERVED_ADDRESS_REPORTERS`]
+/// distinct authenticated peers and not in `relay_only`, most reporters first.
+fn confirmed_observed_addresses(
+    reports: impl IntoIterator<Item = (PeerId, SocketAddr)>,
+    relay_only: &HashSet<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let mut reporters: HashMap<SocketAddr, HashSet<PeerId>> = HashMap::new();
+    for (peer_id, addr) in reports {
+        let addr = normalize_socket_addr(addr);
+        if !is_synthetic_peer_id(&peer_id) && !relay_only.contains(&addr) {
+            reporters.entry(addr).or_default().insert(peer_id);
         }
     }
-    reporters.len()
+    let mut confirmed: Vec<(SocketAddr, usize)> = reporters
+        .into_iter()
+        .map(|(addr, peers)| (addr, peers.len()))
+        .filter(|(_, peers)| *peers >= MIN_OBSERVED_ADDRESS_REPORTERS)
+        .collect();
+    confirmed.sort_by(|(addr_a, peers_a), (addr_b, peers_b)| {
+        peers_b.cmp(peers_a).then(addr_a.cmp(addr_b))
+    });
+    confirmed.into_iter().map(|(addr, _)| addr).collect()
 }
 
+/// Dial-back verified addresses, oldest first, at most
+/// [`MAX_VERIFIED_DIRECT_ADDRS`].
+type VerifiedDirectAddrs = Arc<ParkingRwLock<std::collections::VecDeque<SocketAddr>>>;
+
+/// Decides which observed addresses belong to a relay rather than to us.
+///
+/// `OBSERVED_ADDRESS` frames received over a relayed path are already dropped
+/// at intake, so this only has to catch an exact relay address that still
+/// reached a physical-path connection. It never matches by IP alone: a node
+/// can share its public IP with a relay behind the same NAT.
 #[derive(Clone)]
 struct RelayAddressFilter {
     relay_public_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
@@ -213,7 +234,7 @@ struct RelayAddressFilter {
     configured_relays: Arc<[SocketAddr]>,
     relay_router_mapped: RouterMappedAddrs,
     bound_addrs: Arc<[SocketAddr]>,
-    verified_direct_addrs: Arc<ParkingRwLock<HashSet<SocketAddr>>>,
+    verified_direct_addrs: VerifiedDirectAddrs,
 }
 
 impl RelayAddressFilter {
@@ -225,38 +246,40 @@ impl RelayAddressFilter {
             configured_relays: Arc::from([]),
             relay_router_mapped: Arc::new(ParkingRwLock::new((None, None))),
             bound_addrs: Arc::from([]),
-            verified_direct_addrs: Arc::new(ParkingRwLock::new(HashSet::new())),
+            verified_direct_addrs: Arc::default(),
         }
     }
 
-    fn known_relay_addresses(&self) -> Vec<SocketAddr> {
-        let mut relays = Vec::new();
-        if let Ok(guard) = self.relay_public_addr.lock()
-            && let Some(addr) = *guard
-        {
-            let norm = normalize_socket_addr(addr);
-            if !relays.contains(&norm) {
-                relays.push(norm);
+    /// Exact relay server and allocation addresses of configured relays and
+    /// active sessions. The flag is `false` for an allocation the relay claims
+    /// on an IP other than its own: that is only the relay's word, so
+    /// physical-path peers can overrule it.
+    fn known_relay_addresses(&self) -> Vec<(SocketAddr, bool)> {
+        let mut relays: Vec<(SocketAddr, bool)> = self
+            .configured_relays
+            .iter()
+            .map(|relay| (normalize_socket_addr(*relay), true))
+            .collect();
+        let mut proactive = self
+            .relay_public_addr
+            .lock()
+            .ok()
+            .and_then(|addr| *addr)
+            .map(normalize_socket_addr);
+        for session in self.relay_sessions.iter() {
+            let allocated = session.public_address.map(normalize_socket_addr);
+            // The session, dead or alive, decides about its own allocation.
+            if allocated.is_some() && allocated == proactive {
+                proactive = None;
             }
+            if !session.is_active() {
+                continue;
+            }
+            let server = normalize_socket_addr(*session.key());
+            relays.push((server, true));
+            relays.extend(allocated.map(|addr| (addr, addr.ip() == server.ip())));
         }
-        for entry in self.relay_sessions.iter() {
-            let relay_addr = normalize_socket_addr(*entry.key());
-            if !relays.contains(&relay_addr) {
-                relays.push(relay_addr);
-            }
-            if let Some(pub_addr) = entry.value().public_address {
-                let norm = normalize_socket_addr(pub_addr);
-                if !relays.contains(&norm) {
-                    relays.push(norm);
-                }
-            }
-        }
-        for &relay_addr in self.configured_relays.iter() {
-            let norm = normalize_socket_addr(relay_addr);
-            if !relays.contains(&norm) {
-                relays.push(norm);
-            }
-        }
+        relays.extend(proactive.map(|addr| (addr, true)));
         relays
     }
 
@@ -290,20 +313,24 @@ impl RelayAddressFilter {
         false
     }
 
-    fn is_excluded_relay_only_address(&self, addr: SocketAddr) -> bool {
-        let addr = normalize_socket_addr(addr);
+    /// Relay addresses that must not be treated as our own, given the live
+    /// physical-path `reports`. Build once per use, outside any `connections`
+    /// guard.
+    fn relay_only_addresses(&self, reports: &[ObservedAddressReport]) -> HashSet<SocketAddr> {
         let relays = self.known_relay_addresses();
-        if !relays
-            .iter()
-            .any(|relay| matches_relay_address(addr, *relay))
-        {
-            return false;
+        if relays.is_empty() {
+            return HashSet::new();
         }
-        !self.is_independently_verified_direct(addr)
-    }
-
-    fn verified_direct_snapshot(&self) -> HashSet<SocketAddr> {
-        self.verified_direct_addrs.read().clone()
+        let confirmed = confirmed_observed_addresses(
+            reports.iter().map(|r| (r.reporter_peer_id, r.address)),
+            &HashSet::new(),
+        );
+        relays
+            .into_iter()
+            .filter(|(addr, on_relay_ip)| *on_relay_ip || !confirmed.contains(addr))
+            .map(|(addr, _)| addr)
+            .filter(|addr| !self.is_independently_verified_direct(*addr))
+            .collect()
     }
 }
 
@@ -311,55 +338,14 @@ fn order_replay_addresses(
     router_mapped: impl IntoIterator<Item = SocketAddr>,
     observed_reports: impl IntoIterator<Item = (PeerId, SocketAddr)>,
     local_bound: impl IntoIterator<Item = SocketAddr>,
-    relay_addrs: &[SocketAddr],
-    verified_direct: &HashSet<SocketAddr>,
+    relay_only: &HashSet<SocketAddr>,
 ) -> Vec<SocketAddr> {
-    let mut reporters: Vec<(SocketAddr, HashSet<PeerId>)> = Vec::new();
-    for (peer_id, addr) in observed_reports {
-        if is_synthetic_peer_id(&peer_id) {
-            continue;
-        }
-        let addr = normalize_socket_addr(addr);
-        match reporters.iter_mut().find(|(known, _)| *known == addr) {
-            Some((_, peers)) => {
-                peers.insert(peer_id);
-            }
-            None => reporters.push((addr, HashSet::from([peer_id]))),
-        }
-    }
-    reporters.retain(|(_, peers)| peers.len() >= MIN_OBSERVED_ADDRESS_REPORTERS);
-    reporters.sort_by(|(addr_a, peers_a), (addr_b, peers_b)| {
-        peers_b.len().cmp(&peers_a.len()).then(addr_a.cmp(addr_b))
-    });
-
-    let router_mapped_vec: Vec<SocketAddr> = router_mapped
-        .into_iter()
-        .map(normalize_socket_addr)
-        .collect();
-    let local_bound_vec: Vec<SocketAddr> =
-        local_bound.into_iter().map(normalize_socket_addr).collect();
-
-    let confirmed: Vec<SocketAddr> = reporters
-        .into_iter()
-        .map(|(addr, _)| addr)
-        .filter(|addr| {
-            let matches_relay = relay_addrs
-                .iter()
-                .any(|relay| matches_relay_address(*addr, *relay));
-            if !matches_relay {
-                return true;
-            }
-            verified_direct.contains(addr)
-                || router_mapped_vec.contains(addr)
-                || local_bound_vec.contains(addr)
-        })
-        .collect();
-
     let mut addrs = Vec::new();
-    for addr in router_mapped_vec
+    for addr in router_mapped
         .into_iter()
-        .chain(confirmed)
-        .chain(local_bound_vec)
+        .chain(confirmed_observed_addresses(observed_reports, relay_only))
+        .chain(local_bound)
+        .map(normalize_socket_addr)
     {
         if !addrs.contains(&addr) {
             addrs.push(addr);
@@ -382,13 +368,11 @@ struct LocalAddressReplayContext {
 
 impl LocalAddressReplayContext {
     fn collect_known_local_addresses(&self) -> Vec<SocketAddr> {
-        let relay_addrs = self.relay_filter.known_relay_addresses();
-        let verified_direct = self.relay_filter.verified_direct_snapshot();
-
         let (mapped_v4, mapped_v6) = *self.relay_router_mapped.read();
         let router_mapped = [mapped_v4, mapped_v6].into_iter().flatten();
 
         let observed_reports = collect_live_observed_address_reports(&self.connections);
+        let relay_only = self.relay_filter.relay_only_addresses(&observed_reports);
 
         let mut local_bound = Vec::new();
         #[cfg(test)]
@@ -406,10 +390,11 @@ impl LocalAddressReplayContext {
 
         order_replay_addresses(
             router_mapped,
-            observed_reports,
+            observed_reports
+                .into_iter()
+                .map(|report| (report.reporter_peer_id, report.address)),
             local_bound,
-            &relay_addrs,
-            &verified_direct,
+            &relay_only,
         )
     }
 
@@ -448,6 +433,53 @@ fn broadcast_address_to_peers(
             }
         }
     }
+}
+
+/// Advertise every confirmed observed address to each live connection that has
+/// not been told yet (#432). Returns the number of frames queued.
+///
+/// The sent record belongs to the connection, so this is idempotent and a
+/// reconnected peer is told again.
+fn broadcast_confirmed_observed_addresses(
+    connections: &dashmap::DashMap<PeerId, InnerConnection>,
+    reports: &[ObservedAddressReport],
+    relay_only: &HashSet<SocketAddr>,
+) -> usize {
+    let mut confirmed = confirmed_observed_addresses(
+        reports.iter().map(|r| (r.reporter_peer_id, r.address)),
+        relay_only,
+    );
+    confirmed.truncate(MAX_BROADCAST_OBSERVED_ADDRESSES);
+    let mut queued = 0;
+    for address in confirmed {
+        for entry in connections.iter() {
+            if entry.value().advertise_nat_address_once(address, 100) {
+                queued += 1;
+                info!(peer = ?entry.key(), %address, "Sent ADD_ADDRESS for confirmed observed address");
+            }
+        }
+    }
+    queued
+}
+
+/// Whether a `(peer, address)` report is new. Keeps the record bounded by
+/// [`OBSERVED_REPORT_DEDUP_CAP`] or twice the live reports, whichever is more.
+fn note_observed_address_report(
+    seen: &mut HashSet<(PeerId, SocketAddr)>,
+    report: (PeerId, SocketAddr),
+    live: &[ObservedAddressReport],
+) -> bool {
+    if seen.contains(&report) {
+        return false;
+    }
+    if seen.len() >= OBSERVED_REPORT_DEDUP_CAP.max(2 * live.len()) {
+        let live: HashSet<_> = live
+            .iter()
+            .map(|r| (r.reporter_peer_id, r.address))
+            .collect();
+        seen.retain(|known| live.contains(known));
+    }
+    seen.insert(report)
 }
 
 fn encode_relay_response_frame(response: &ConnectUdpResponse) -> Vec<u8> {
@@ -2177,7 +2209,9 @@ pub struct NatTraversalEndpoint {
     relay_public_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
     /// Exact socket addresses independently verified as directly reachable on
     /// our physical UDP socket (e.g., via peer dial-back probes).
-    verified_direct_addrs: Arc<ParkingRwLock<HashSet<SocketAddr>>>,
+    verified_direct_addrs: VerifiedDirectAddrs,
+    /// Asks the discovery task to re-evaluate live observations.
+    observed_address_recheck: Arc<tokio::sync::Notify>,
     /// Peers already advertised the relay address to
     relay_advertised_peers: Arc<std::sync::Mutex<std::collections::HashSet<SocketAddr>>>,
     #[cfg(test)]
@@ -3726,7 +3760,8 @@ impl NatTraversalEndpoint {
             peer_address_update_rx: TokioMutex::new(peer_addr_rx),
             relay_setup_attempted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             relay_public_addr: Arc::new(std::sync::Mutex::new(None)),
-            verified_direct_addrs: Arc::new(ParkingRwLock::new(HashSet::new())),
+            verified_direct_addrs: Arc::default(),
+            observed_address_recheck: Arc::new(tokio::sync::Notify::new()),
             relay_advertised_peers: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -3971,6 +4006,7 @@ impl NatTraversalEndpoint {
         let local_peer_id_for_poll = endpoint.local_peer_id;
         let relay_setup_attempted_clone = endpoint.relay_setup_attempted.clone();
         let relay_filter_for_poll = endpoint.relay_address_filter();
+        let observed_address_recheck_for_poll = endpoint.observed_address_recheck.clone();
         tokio::spawn(async move {
             Self::poll_discovery(
                 discovery_manager_clone,
@@ -3987,6 +4023,7 @@ impl NatTraversalEndpoint {
                 local_peer_id_for_poll,
                 relay_setup_attempted_clone,
                 relay_filter_for_poll,
+                observed_address_recheck_for_poll,
             )
             .await;
         });
@@ -4352,7 +4389,8 @@ impl NatTraversalEndpoint {
             peer_address_update_rx: TokioMutex::new(peer_addr_rx),
             relay_setup_attempted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             relay_public_addr: Arc::new(std::sync::Mutex::new(None)),
-            verified_direct_addrs: Arc::new(ParkingRwLock::new(HashSet::new())),
+            verified_direct_addrs: Arc::default(),
+            observed_address_recheck: Arc::new(tokio::sync::Notify::new()),
             relay_advertised_peers: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -4597,6 +4635,7 @@ impl NatTraversalEndpoint {
         let local_peer_id_for_poll = endpoint.local_peer_id;
         let relay_setup_attempted_clone = endpoint.relay_setup_attempted.clone();
         let relay_filter_for_poll = endpoint.relay_address_filter();
+        let observed_address_recheck_for_poll = endpoint.observed_address_recheck.clone();
         tokio::spawn(async move {
             Self::poll_discovery(
                 discovery_manager_clone,
@@ -4613,6 +4652,7 @@ impl NatTraversalEndpoint {
                 local_peer_id_for_poll,
                 relay_setup_attempted_clone,
                 relay_filter_for_poll,
+                observed_address_recheck_for_poll,
             )
             .await;
         });
@@ -4682,6 +4722,7 @@ impl NatTraversalEndpoint {
                 ipv6: false,
             };
         }
+        let relay_only = self.relay_only_addresses();
         let observations: Vec<_> = self
             .connections
             .iter()
@@ -4690,7 +4731,7 @@ impl NatTraversalEndpoint {
                 let conn = entry.value();
                 conn.observed_address()
                     .map(normalize_socket_addr)
-                    .filter(|observed| !self.is_excluded_relay_only_address(*observed))
+                    .filter(|observed| !relay_only.contains(observed))
                     .map(|observed| (conn.remote_address(), observed, conn.local_slot()))
             })
             .collect();
@@ -4712,6 +4753,7 @@ impl NatTraversalEndpoint {
         local_addrs: &[SocketAddr],
         ipv4: bool,
     ) -> ObservedFamilyEvidence {
+        let relay_only = self.relay_only_addresses();
         let observed: Vec<SocketAddr> = self
             .connections
             .iter()
@@ -4719,7 +4761,7 @@ impl NatTraversalEndpoint {
             .filter(|entry| is_global_socket_addr(entry.value().remote_address()))
             .filter_map(|entry| entry.value().observed_address())
             .map(normalize_socket_addr)
-            .filter(|addr| !self.is_excluded_relay_only_address(*addr))
+            .filter(|addr| !relay_only.contains(addr))
             .collect();
         observed_family_evidence(&observed, local_addrs, ipv4)
     }
@@ -4831,13 +4873,14 @@ impl NatTraversalEndpoint {
     }
 
     fn best_observed_external_address_for_family(&self, want_ipv4: bool) -> Option<SocketAddr> {
+        let relay_only = self.relay_only_addresses();
         #[cfg(test)]
         if let Ok(addrs) = self.test_observed_external_addrs.lock()
             && let Some(addr) = Self::select_best_relay_public_address_for_family(
                 addrs
                     .iter()
                     .copied()
-                    .filter(|addr| !self.is_excluded_relay_only_address(*addr)),
+                    .filter(|addr| !relay_only.contains(&normalize_socket_addr(*addr))),
                 want_ipv4,
             )
         {
@@ -4859,7 +4902,7 @@ impl NatTraversalEndpoint {
                 known_peer_addrs.contains(&normalize_socket_addr(entry.value().remote_address()))
             })
             .flat_map(|entry| entry.value().all_observed_addresses())
-            .filter(|addr| !self.is_excluded_relay_only_address(*addr))
+            .filter(|addr| !relay_only.contains(&normalize_socket_addr(*addr)))
             .collect();
 
         let all_candidates: Vec<_> = self
@@ -4867,7 +4910,7 @@ impl NatTraversalEndpoint {
             .iter()
             .filter(|entry| is_eligible_observed_address_reporter(entry.key(), entry.value()))
             .flat_map(|entry| entry.value().all_observed_addresses())
-            .filter(|addr| !self.is_excluded_relay_only_address(*addr))
+            .filter(|addr| !relay_only.contains(&normalize_socket_addr(*addr)))
             .collect();
         Self::select_best_relay_public_address_with_known_preference(
             known_peer_candidates,
@@ -4877,11 +4920,19 @@ impl NatTraversalEndpoint {
     }
 
     /// Record an address independently verified as directly reachable on our
-    /// physical UDP socket (e.g., via peer dial-back probe).
+    /// physical UDP socket (e.g., via peer dial-back probe), and re-evaluate
+    /// live observations of it that were dropped as relay-only.
     pub(crate) fn record_verified_direct_addr(&self, addr: SocketAddr) {
-        self.verified_direct_addrs
-            .write()
-            .insert(normalize_socket_addr(addr));
+        let addr = normalize_socket_addr(addr);
+        {
+            let mut verified = self.verified_direct_addrs.write();
+            verified.retain(|known| *known != addr);
+            while verified.len() >= MAX_VERIFIED_DIRECT_ADDRS {
+                verified.pop_front();
+            }
+            verified.push_back(addr);
+        }
+        self.observed_address_recheck.notify_one();
     }
 
     /// Forget dial-back verified direct addresses (e.g., on network change).
@@ -4900,11 +4951,11 @@ impl NatTraversalEndpoint {
         }
     }
 
-    /// Whether `addr` belongs to a known relay server/allocation and has not
-    /// been independently verified as a direct address of this node.
-    pub(crate) fn is_excluded_relay_only_address(&self, addr: SocketAddr) -> bool {
+    /// Exact relay addresses that must not be treated as our own. Never call
+    /// while holding a `connections` guard.
+    pub(crate) fn relay_only_addresses(&self) -> HashSet<SocketAddr> {
         self.relay_address_filter()
-            .is_excluded_relay_only_address(addr)
+            .relay_only_addresses(&collect_live_observed_address_reports(&self.connections))
     }
 
     /// Every address the endpoint's UDP sockets were bound to at construction.
@@ -4931,6 +4982,7 @@ impl NatTraversalEndpoint {
                 .filter(|addr| addr.is_ipv4() == ipv4 && !addr.ip().is_unspecified())
         };
         *self.relay_router_mapped.write() = (usable(mapped_v4, true), usable(mapped_v6, false));
+        self.observed_address_recheck.notify_one();
         self.reconcile_relay_server_public_addresses();
     }
 
@@ -5019,6 +5071,26 @@ impl NatTraversalEndpoint {
             .read()
             .as_ref()
             .and_then(|server| server.secondary_address())
+    }
+
+    /// Track a relay session over `connection` without a CONNECT-UDP exchange.
+    #[cfg(test)]
+    pub(crate) fn insert_relay_session_for_test(
+        &self,
+        relay_addr: SocketAddr,
+        public_address: SocketAddr,
+        connection: InnerConnection,
+    ) {
+        self.relay_sessions.insert(
+            relay_addr,
+            RelaySession {
+                connection,
+                public_address: Some(public_address),
+                relay_socket: None,
+                established_at: self.relay_refusals.now(),
+                relay_addr,
+            },
+        );
     }
 
     #[cfg(test)]
@@ -8283,9 +8355,14 @@ impl NatTraversalEndpoint {
         local_peer_id: PeerId,
         relay_setup_attempted: Arc<std::sync::atomic::AtomicBool>,
         relay_filter: RelayAddressFilter,
+        observed_address_recheck: Arc<tokio::sync::Notify>,
     ) {
         let mut observed_address_reports = HashSet::new();
-        let mut broadcasted_observed_addresses = HashSet::new();
+        let mut recheck_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + OBSERVED_ADDRESS_RECHECK_INTERVAL,
+            OBSERVED_ADDRESS_RECHECK_INTERVAL,
+        );
+        recheck_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -8295,40 +8372,47 @@ impl NatTraversalEndpoint {
             let now = std::time::Instant::now();
             let next_deadline = discovery_manager.lock().next_global_poll_deadline(now);
 
-            tokio::select! {
+            let reports = tokio::select! {
                 _ = shutdown_notify.notified() => break,
                 maybe_report = observed_address_rx.recv() => {
                     let Some(report) = maybe_report else {
                         break;
                     };
-                    let relay_server_now = relay_server.read().clone();
-                    let router_mapped_now = *router_mapped.read();
-                    Self::process_observed_address_report(
-                        discovery_manager.as_ref(),
-                        &discovery_state_notify,
-                        &mut observed_address_reports,
-                        &mut broadcasted_observed_addresses,
-                        &event_tx,
-                        connections.as_ref(),
-                        relay_server_now.as_ref(),
-                        router_mapped_now,
-                        event_callback.as_ref(),
-                        &traversal_event_notify,
-                        local_peer_id,
-                        &relay_setup_attempted,
-                        &relay_filter,
-                        report,
-                    )
-                    .await;
+                    vec![report]
                 }
-                _ = discovery_state_notify.notified() => {}
+                _ = observed_address_recheck.notified() => {
+                    collect_live_observed_address_reports(&connections)
+                }
+                _ = recheck_interval.tick() => {
+                    collect_live_observed_address_reports(&connections)
+                }
+                _ = discovery_state_notify.notified() => Vec::new(),
                 _ = async {
                     if let Some(deadline) = next_deadline {
                         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                } => {}
+                } => Vec::new(),
+            };
+            if !reports.is_empty() {
+                let relay_server_now = relay_server.read().clone();
+                let router_mapped_now = *router_mapped.read();
+                Self::process_observed_address_reports(
+                    discovery_manager.as_ref(),
+                    &discovery_state_notify,
+                    &mut observed_address_reports,
+                    &event_tx,
+                    connections.as_ref(),
+                    relay_server_now.as_ref(),
+                    router_mapped_now,
+                    event_callback.as_ref(),
+                    &traversal_event_notify,
+                    local_peer_id,
+                    &relay_setup_attempted,
+                    &relay_filter,
+                    &reports,
+                );
             }
 
             let events = discovery_manager.lock().poll(std::time::Instant::now());
@@ -8341,11 +8425,10 @@ impl NatTraversalEndpoint {
                         debug!("{}", event);
                         let relay_server_now = relay_server.read().clone();
                         let router_mapped_now = *router_mapped.read();
-                        Self::process_observed_address_report(
+                        Self::process_observed_address_reports(
                             discovery_manager.as_ref(),
                             &discovery_state_notify,
                             &mut observed_address_reports,
-                            &mut broadcasted_observed_addresses,
                             &event_tx,
                             connections.as_ref(),
                             relay_server_now.as_ref(),
@@ -8355,15 +8438,14 @@ impl NatTraversalEndpoint {
                             local_peer_id,
                             &relay_setup_attempted,
                             &relay_filter,
-                            ObservedAddressReport {
+                            &[ObservedAddressReport {
                                 reporter_peer_id: Self::generate_peer_id_from_address(
                                     *bootstrap_node,
                                 ),
                                 reported_by: *bootstrap_node,
                                 address: candidate.address,
-                            },
-                        )
-                        .await;
+                            }],
+                        );
                     }
                     DiscoveryEvent::DiscoveryCompleted { .. } => info!("{}", event),
                     DiscoveryEvent::DiscoveryFailed { .. } => warn!("{}", event),
@@ -8448,27 +8530,25 @@ impl NatTraversalEndpoint {
             return;
         };
 
-        let mut candidates = Vec::new();
-        for entry in connections.iter() {
-            if !is_eligible_observed_address_reporter(entry.key(), entry.value()) {
-                continue;
-            }
-            for addr in entry.value().all_observed_addresses() {
-                let norm = normalize_socket_addr(addr);
-                if !relay_filter.is_excluded_relay_only_address(norm) {
-                    candidates.push(norm);
-                }
-            }
-        }
+        let reports = collect_live_observed_address_reports(connections);
+        let relay_only = relay_filter.relay_only_addresses(&reports);
+        let candidates: Vec<SocketAddr> = reports
+            .into_iter()
+            .map(|report| report.address)
+            .filter(|addr| !relay_only.contains(addr))
+            .collect();
         let (ipv4, ipv6) = Self::select_relay_server_public_addresses(candidates.as_slice());
         server.reconcile_public_addresses(mapped_v4.or(ipv4), mapped_v6.or(ipv6));
     }
 
-    async fn process_observed_address_report(
+    /// Process observed-address `reports`: new ones from a watcher, or every
+    /// live observation on a re-evaluation. Already processed reports only
+    /// re-check the broadcast, because confirmation depends on current
+    /// connection state rather than on when a report first arrived.
+    fn process_observed_address_reports(
         discovery_manager: &ParkingMutex<CandidateDiscoveryManager>,
         discovery_state_notify: &Arc<tokio::sync::Notify>,
         observed_address_reports: &mut HashSet<(PeerId, SocketAddr)>,
-        broadcasted_observed_addresses: &mut HashSet<SocketAddr>,
         event_tx: &PollEventQueue,
         connections: &dashmap::DashMap<PeerId, InnerConnection>,
         relay_server: Option<&Arc<MasqueRelayServer>>,
@@ -8478,63 +8558,60 @@ impl NatTraversalEndpoint {
         local_peer_id: PeerId,
         relay_setup_attempted: &Arc<std::sync::atomic::AtomicBool>,
         relay_filter: &RelayAddressFilter,
-        report: ObservedAddressReport,
+        reports: &[ObservedAddressReport],
     ) {
-        let address = normalize_socket_addr(report.address);
-        let reported_by = normalize_socket_addr(report.reported_by);
+        let live = collect_live_observed_address_reports(connections);
+        let relay_only = relay_filter.relay_only_addresses(&live);
 
-        if relay_filter.is_excluded_relay_only_address(address) {
-            debug!(
-                address = %address,
-                reported_by = %reported_by,
-                reporter = ?report.reporter_peer_id,
-                "Ignoring relay-only observed address report"
+        let mut any_new = false;
+        for report in reports {
+            let address = normalize_socket_addr(report.address);
+            let reported_by = normalize_socket_addr(report.reported_by);
+            let reporter = report.reporter_peer_id;
+            if relay_only.contains(&address) {
+                // Not recorded as processed: it is picked up again once the
+                // address is verified direct or the relay session ends.
+                debug!(%address, %reported_by, ?reporter, "Ignoring relay-only observed address report");
+                continue;
+            }
+            if !note_observed_address_report(observed_address_reports, (reporter, address), &live) {
+                continue;
+            }
+            any_new = true;
+
+            Self::emit_runtime_event_parts(
+                event_tx,
+                event_callback,
+                traversal_event_notify,
+                NatTraversalEvent::ExternalAddressDiscovered {
+                    reported_by,
+                    address,
+                },
             );
-            return;
-        }
 
-        let should_emit = observed_address_reports.insert((report.reporter_peer_id, address));
-        if !should_emit {
-            return;
-        }
-
-        Self::emit_runtime_event_parts(
-            event_tx,
-            event_callback,
-            traversal_event_notify,
-            NatTraversalEvent::ExternalAddressDiscovered {
-                reported_by,
-                address,
-            },
-        );
-
-        let accepted = {
-            let mut discovery = discovery_manager.lock();
-            discovery
+            let accepted = discovery_manager
+                .lock()
                 .accept_quic_discovered_address(local_peer_id, address)
-                .unwrap_or(false)
-        };
-        if accepted {
-            discovery_state_notify.notify_waiters();
-        }
-
-        // #432: broadcast newly observed addresses via ADD_ADDRESS only once
-        // confirmed by at least two distinct authenticated peers on live,
-        // non-closing physical-slot connections (matching #431 go-live replay).
-        if !relay_setup_attempted.load(std::sync::atomic::Ordering::Relaxed)
-            && !broadcasted_observed_addresses.contains(&address)
-        {
-            let live_reports = collect_live_observed_address_reports(connections);
-            let reporters = count_confirmed_observed_address_reporters(address, live_reports);
-            if reporters >= MIN_OBSERVED_ADDRESS_REPORTERS {
-                broadcasted_observed_addresses.insert(address);
-                broadcast_address_to_peers(connections, address, 100);
+                .unwrap_or(false);
+            if accepted {
+                discovery_state_notify.notify_waiters();
             }
         }
+
+        // #432: advertise observed addresses via ADD_ADDRESS only once confirmed
+        // by two distinct authenticated peers on live, non-closing physical-slot
+        // connections (matching #431 go-live replay).
+        if !relay_setup_attempted.load(std::sync::atomic::Ordering::Relaxed) {
+            broadcast_confirmed_observed_addresses(connections, &live, &relay_only);
+        }
+        if !any_new {
+            return;
+        }
+
         // #262: an external address is also a LOCAL candidate for every live
         // connection's traversal table — pairs cannot form without the
         // local half, independent of whether we advertise it right now.
-        seed_traversal_candidates_shared(connections, &discovery_manager, &local_peer_id);
+        seed_traversal_candidates_shared(connections, discovery_manager, &local_peer_id);
 
         Self::reconcile_relay_server_public_addresses_from_connections(
             connections,
@@ -12090,6 +12167,8 @@ impl NatTraversalEndpoint {
             .map(normalize_socket_addr)
             .collect();
 
+        let relay_only = self.relay_only_addresses();
+
         // Check known peer connections first (DashMap lock-free iteration)
         for entry in self.connections.iter() {
             let connection = entry.value();
@@ -12099,7 +12178,7 @@ impl NatTraversalEndpoint {
             if known_peer_addrs.contains(&normalize_socket_addr(connection.remote_address())) {
                 if let Some(addr) = connection.observed_address() {
                     let norm = normalize_socket_addr(addr);
-                    if self.is_excluded_relay_only_address(norm) {
+                    if relay_only.contains(&norm) {
                         continue;
                     }
                     debug!(
@@ -12119,7 +12198,7 @@ impl NatTraversalEndpoint {
             }
             if let Some(addr) = connection.observed_address() {
                 let norm = normalize_socket_addr(addr);
-                if self.is_excluded_relay_only_address(norm) {
+                if relay_only.contains(&norm) {
                     continue;
                 }
                 debug!(
@@ -12143,6 +12222,7 @@ impl NatTraversalEndpoint {
     pub fn get_all_observed_external_addresses(
         &self,
     ) -> Result<Vec<SocketAddr>, NatTraversalError> {
+        let relay_only = self.relay_only_addresses();
         let mut addrs = Vec::new();
         for entry in self.connections.iter() {
             let connection = entry.value();
@@ -12151,7 +12231,7 @@ impl NatTraversalEndpoint {
             }
             for addr in connection.all_observed_addresses() {
                 let norm = crate::shared::normalize_socket_addr(addr);
-                if self.is_excluded_relay_only_address(norm) {
+                if relay_only.contains(&norm) {
                     continue;
                 }
                 if !addrs.contains(&norm) {
@@ -16208,7 +16288,6 @@ mod tests {
                 (peer_c, "203.0.113.8:6001".parse().expect("confirmed v4")),
             ],
             [local, confirmed],
-            &[],
             &HashSet::new(),
         );
 
@@ -16233,7 +16312,6 @@ mod tests {
             [],
             [(peer_b, observed), (peer_b, observed), (peer_b, observed)],
             [local],
-            &[],
             &HashSet::new(),
         );
 
@@ -16241,14 +16319,13 @@ mod tests {
     }
 
     #[test]
-    fn replay_excludes_relay_ip_from_confirmed_observed_addresses() {
+    fn replay_excludes_relay_only_address_from_confirmed_observed_addresses() {
         let observed: SocketAddr = "203.0.113.7:6000".parse().expect("observed");
         let ordered = order_replay_addresses(
             [],
             [(PeerId([0xB; 32]), observed), (PeerId([0xC; 32]), observed)],
             [],
-            &[observed],
-            &HashSet::new(),
+            &HashSet::from([observed]),
         );
         assert!(ordered.is_empty(), "{ordered:?}");
     }
@@ -16283,11 +16360,7 @@ mod tests {
             (zero_id, observed),
             (real_peer_1, observed),
         ];
-        assert_eq!(
-            count_confirmed_observed_address_reporters(observed, mixed_reports),
-            1
-        );
-        let replayed = order_replay_addresses([], mixed_reports, [], &[], &HashSet::new());
+        let replayed = order_replay_addresses([], mixed_reports, [], &HashSet::new());
         assert!(
             replayed.is_empty(),
             "synthetic peer IDs must not push observed address over 2-peer threshold: {replayed:?}"
@@ -16299,82 +16372,72 @@ mod tests {
             (real_peer_1, observed),
             (real_peer_2, observed),
         ];
-        assert_eq!(
-            count_confirmed_observed_address_reporters(observed, confirmed_reports),
-            2
-        );
-        let replayed = order_replay_addresses([], confirmed_reports, [], &[], &HashSet::new());
+        let replayed = order_replay_addresses([], confirmed_reports, [], &HashSet::new());
         assert_eq!(replayed, vec![observed]);
     }
 
-    #[test]
-    fn relay_filter_separates_relay_sessions_and_allows_independently_verified_direct() {
-        let do_relay_alloc: SocketAddr = "142.93.10.20:41234".parse().unwrap();
-        let do_relay_other_port: SocketAddr = "142.93.10.20:55555".parse().unwrap();
-        let do_relay_mapped_v6: SocketAddr = "[::ffff:142.93.10.20]:41234".parse().unwrap();
-        let configured_relay: SocketAddr = "167.99.5.8:5483".parse().unwrap();
-        let configured_relay_session: SocketAddr = "167.99.5.8:39000".parse().unwrap();
-        let own_wan: SocketAddr = "81.2.69.10:5483".parse().unwrap();
-        let loopback_relay: SocketAddr = "127.0.0.1:45000".parse().unwrap();
-        let loopback_sibling: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+    fn observed_report(peer: u8, address: SocketAddr) -> ObservedAddressReport {
+        ObservedAddressReport {
+            reporter_peer_id: PeerId([peer; 32]),
+            reported_by: SocketAddr::from(([198, 51, 100, peer], 5483)),
+            address,
+        }
+    }
 
+    #[test]
+    fn relay_filter_matches_exact_addresses_and_exempts_verified_direct() {
+        let relay_alloc: SocketAddr = "142.93.10.20:41234".parse().unwrap();
+        let own_wan_on_relay_ip: SocketAddr = "142.93.10.20:55555".parse().unwrap();
+        let configured_relay: SocketAddr = "[::ffff:167.99.5.8]:5483".parse().unwrap();
+        let configured_norm: SocketAddr = "167.99.5.8:5483".parse().unwrap();
         let filter = RelayAddressFilter {
-            relay_public_addr: Arc::new(std::sync::Mutex::new(Some(do_relay_alloc))),
-            relay_sessions: Arc::new(dashmap::DashMap::new()),
-            configured_relays: Arc::from([configured_relay, loopback_relay]),
-            relay_router_mapped: Arc::new(ParkingRwLock::new((None, None))),
-            bound_addrs: Arc::from([]),
-            verified_direct_addrs: Arc::new(ParkingRwLock::new(HashSet::new())),
+            relay_public_addr: Arc::new(std::sync::Mutex::new(Some(relay_alloc))),
+            configured_relays: Arc::from([configured_relay]),
+            ..RelayAddressFilter::empty()
         };
 
-        assert!(filter.is_excluded_relay_only_address(do_relay_alloc));
-        assert!(filter.is_excluded_relay_only_address(do_relay_other_port));
-        assert!(filter.is_excluded_relay_only_address(do_relay_mapped_v6));
-        assert!(filter.is_excluded_relay_only_address(configured_relay_session));
-        assert!(filter.is_excluded_relay_only_address(loopback_relay));
-        assert!(!filter.is_excluded_relay_only_address(own_wan));
-        assert!(
-            !filter.is_excluded_relay_only_address(loopback_sibling),
-            "loopback relay exclusion must match exact SocketAddr so sibling localhost ports stay usable"
+        // Two peers behind the relay's IP: only exact relay addresses go.
+        let reports = [
+            observed_report(1, relay_alloc),
+            observed_report(2, relay_alloc),
+            observed_report(1, own_wan_on_relay_ip),
+            observed_report(2, own_wan_on_relay_ip),
+        ];
+        let pairs = || reports.iter().map(|r| (r.reporter_peer_id, r.address));
+        let relay_only = filter.relay_only_addresses(&reports);
+        assert_eq!(relay_only, HashSet::from([relay_alloc, configured_norm]));
+        assert_eq!(
+            order_replay_addresses([], pairs(), [], &relay_only),
+            vec![own_wan_on_relay_ip]
         );
 
-        // Replay excludes unverified DO relay IP even if two peers report it.
-        let relays = filter.known_relay_addresses();
-        let verified = filter.verified_direct_snapshot();
-        let before_verified = order_replay_addresses(
-            [],
-            [
-                (PeerId([0xB; 32]), do_relay_alloc),
-                (PeerId([0xC; 32]), do_relay_alloc),
-                (PeerId([0xB; 32]), own_wan),
-                (PeerId([0xC; 32]), own_wan),
-            ],
-            [],
-            &relays,
-            &verified,
+        filter.verified_direct_addrs.write().push_back(relay_alloc);
+        let relay_only = filter.relay_only_addresses(&reports);
+        assert_eq!(relay_only, HashSet::from([configured_norm]));
+        assert_eq!(
+            order_replay_addresses([], pairs(), [], &relay_only),
+            vec![relay_alloc, own_wan_on_relay_ip]
         );
-        assert_eq!(before_verified, vec![own_wan]);
+    }
 
-        // Once independently verified as direct (e.g. dial-back probe on physical
-        // socket), that exact SocketAddr is allowed while other ports on the relay
-        // IP remain excluded.
-        filter.verified_direct_addrs.write().insert(do_relay_alloc);
-        assert!(!filter.is_excluded_relay_only_address(do_relay_alloc));
-        assert!(!filter.is_excluded_relay_only_address(do_relay_mapped_v6));
-        assert!(filter.is_excluded_relay_only_address(do_relay_other_port));
-
-        let verified_after = filter.verified_direct_snapshot();
-        let after_verified = order_replay_addresses(
-            [],
-            [
-                (PeerId([0xB; 32]), do_relay_alloc),
-                (PeerId([0xC; 32]), do_relay_alloc),
-            ],
-            [],
-            &relays,
-            &verified_after,
-        );
-        assert_eq!(after_verified, vec![do_relay_alloc]);
+    #[test]
+    fn observed_report_dedup_is_bounded_and_keeps_live_reports() {
+        let addr = |port: usize| SocketAddr::from(([198, 52, 7, 20], port as u16));
+        let live = [observed_report(1, addr(1))];
+        let mut seen = HashSet::new();
+        for port in 1..=5 * OBSERVED_REPORT_DEDUP_CAP {
+            assert!(note_observed_address_report(
+                &mut seen,
+                (PeerId([1; 32]), addr(port)),
+                &live
+            ));
+            assert!(seen.len() <= OBSERVED_REPORT_DEDUP_CAP);
+        }
+        assert!(!note_observed_address_report(
+            &mut seen,
+            (PeerId([1; 32]), addr(1)),
+            &live
+        ));
     }
 
     /// ADR-019 Validation 1: `normalize_config` keeps
@@ -19065,7 +19128,6 @@ mod tests {
         let traversal_event_notify = Arc::new(tokio::sync::Notify::new());
         let relay_setup_attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut observed_address_reports = HashSet::new();
-        let mut broadcasted_observed_addresses = HashSet::new();
         let relay_filter = RelayAddressFilter::empty();
         let event_tx = PollEventQueue::new();
         let connections = dashmap::DashMap::new();
@@ -19077,11 +19139,10 @@ mod tests {
 
         let discovery_notified = discovery_state_notify.notified();
         let traversal_notified = traversal_event_notify.notified();
-        NatTraversalEndpoint::process_observed_address_report(
+        NatTraversalEndpoint::process_observed_address_reports(
             &discovery_manager,
             &discovery_state_notify,
             &mut observed_address_reports,
-            &mut broadcasted_observed_addresses,
             &event_tx,
             &connections,
             None,
@@ -19091,9 +19152,8 @@ mod tests {
             local_peer_id,
             &relay_setup_attempted,
             &relay_filter,
-            report,
-        )
-        .await;
+            &[report],
+        );
 
         tokio::time::timeout(Duration::from_millis(50), discovery_notified)
             .await
@@ -19119,11 +19179,10 @@ mod tests {
             1
         );
 
-        NatTraversalEndpoint::process_observed_address_report(
+        NatTraversalEndpoint::process_observed_address_reports(
             &discovery_manager,
             &discovery_state_notify,
             &mut observed_address_reports,
-            &mut broadcasted_observed_addresses,
             &event_tx,
             &connections,
             None,
@@ -19133,119 +19192,11 @@ mod tests {
             local_peer_id,
             &relay_setup_attempted,
             &relay_filter,
-            report,
-        )
-        .await;
+            &[report],
+        );
         assert!(
             event_tx.pop().is_none(),
             "duplicate reports must be suppressed"
-        );
-    }
-
-    #[tokio::test]
-    async fn process_observed_address_report_rejects_relay_only_addr_until_verified_direct() {
-        let local_peer_id = PeerId([0x51; 32]);
-        let mut manager = CandidateDiscoveryManager::new(DiscoveryConfig::test_default());
-        manager
-            .start_discovery(local_peer_id, Vec::new())
-            .expect("discovery should start");
-        let discovery_manager = ParkingMutex::new(manager);
-        let discovery_state_notify = Arc::new(tokio::sync::Notify::new());
-        let traversal_event_notify = Arc::new(tokio::sync::Notify::new());
-        let relay_setup_attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut observed_address_reports = HashSet::new();
-        let mut broadcasted_observed_addresses = HashSet::new();
-        let event_tx = PollEventQueue::new();
-        let connections = dashmap::DashMap::new();
-
-        let do_relay_alloc: SocketAddr = "142.93.10.20:41234".parse().unwrap();
-        let do_relay_other_port: SocketAddr = "142.93.10.20:55555".parse().unwrap();
-        let relay_filter = RelayAddressFilter {
-            relay_public_addr: Arc::new(std::sync::Mutex::new(Some(do_relay_alloc))),
-            relay_sessions: Arc::new(dashmap::DashMap::new()),
-            configured_relays: Arc::from([]),
-            relay_router_mapped: Arc::new(ParkingRwLock::new((None, None))),
-            bound_addrs: Arc::from([]),
-            verified_direct_addrs: Arc::new(ParkingRwLock::new(HashSet::new())),
-        };
-
-        for addr in [do_relay_alloc, do_relay_other_port] {
-            NatTraversalEndpoint::process_observed_address_report(
-                &discovery_manager,
-                &discovery_state_notify,
-                &mut observed_address_reports,
-                &mut broadcasted_observed_addresses,
-                &event_tx,
-                &connections,
-                None,
-                (None, None),
-                None,
-                &traversal_event_notify,
-                local_peer_id,
-                &relay_setup_attempted,
-                &relay_filter,
-                ObservedAddressReport {
-                    reporter_peer_id: PeerId([0x52; 32]),
-                    reported_by: "198.51.100.10:5483".parse().unwrap(),
-                    address: addr,
-                },
-            )
-            .await;
-        }
-        assert!(
-            event_tx.pop().is_none(),
-            "relay-only addresses must not emit ExternalAddressDiscovered"
-        );
-        assert_eq!(observed_address_reports.len(), 0);
-        assert_eq!(
-            discovery_manager
-                .lock()
-                .get_discovery_status(local_peer_id)
-                .expect("discovery status")
-                .statistics
-                .server_reflexive_candidates_found,
-            0
-        );
-
-        // Once independently verified as direct (dial-back), the exact address is accepted.
-        relay_filter
-            .verified_direct_addrs
-            .write()
-            .insert(do_relay_alloc);
-        NatTraversalEndpoint::process_observed_address_report(
-            &discovery_manager,
-            &discovery_state_notify,
-            &mut observed_address_reports,
-            &mut broadcasted_observed_addresses,
-            &event_tx,
-            &connections,
-            None,
-            (None, None),
-            None,
-            &traversal_event_notify,
-            local_peer_id,
-            &relay_setup_attempted,
-            &relay_filter,
-            ObservedAddressReport {
-                reporter_peer_id: PeerId([0x52; 32]),
-                reported_by: "198.51.100.10:5483".parse().unwrap(),
-                address: do_relay_alloc,
-            },
-        )
-        .await;
-        assert!(matches!(
-            event_tx.pop().map(|e| e.event),
-            Some(NatTraversalEvent::ExternalAddressDiscovered { address, .. })
-                if address == do_relay_alloc
-        ));
-        assert_eq!(
-            discovery_manager
-                .lock()
-                .get_discovery_status(local_peer_id)
-                .expect("discovery status")
-                .statistics
-                .server_reflexive_candidates_found,
-            1
         );
     }
 
@@ -19272,203 +19223,253 @@ mod tests {
         .expect("peer should report OBSERVED_ADDRESS")
     }
 
-    #[tokio::test]
-    async fn live_broadcast_requires_two_live_authenticated_physical_peers_and_ignores_closing_and_synthetic()
-     {
-        let mk_endpoint = || async {
-            NatTraversalEndpoint::new(
-                NatTraversalConfig {
-                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
-                    ..Default::default()
-                },
-                None,
-                None,
-            )
-            .await
-            .expect("endpoint should bind")
-        };
-
-        let ep_a = mk_endpoint().await;
-        let ep_b = mk_endpoint().await;
-        let ep_c = mk_endpoint().await;
-        let ep_closing = mk_endpoint().await;
-
-        let addr_b = endpoint_local_addr(&ep_b);
-        let addr_c = endpoint_local_addr(&ep_c);
-        let addr_closing = endpoint_local_addr(&ep_closing);
-
-        let conn_b = timeout(
-            Duration::from_secs(10),
-            ep_a.connect_to_peer(ep_b.local_peer_id(), "peer", addr_b),
-        )
-        .await
-        .expect("connect_b bounded")
-        .expect("connect_b succeeds");
-        let conn_c = timeout(
-            Duration::from_secs(10),
-            ep_a.connect_to_peer(ep_c.local_peer_id(), "peer", addr_c),
-        )
-        .await
-        .expect("connect_c bounded")
-        .expect("connect_c succeeds");
-        let conn_closing = timeout(
-            Duration::from_secs(10),
-            ep_a.connect_to_peer(ep_closing.local_peer_id(), "peer", addr_closing),
-        )
-        .await
-        .expect("connect_closing bounded")
-        .expect("connect_closing succeeds");
-
-        let observed_b = wait_for_observed_addr_event_driven(&conn_b).await;
-        let observed_c = wait_for_observed_addr_event_driven(&conn_c).await;
-        let observed_closing = wait_for_observed_addr_event_driven(&conn_closing).await;
-        assert_eq!(observed_b, observed_c);
-        assert_eq!(observed_b, observed_closing);
-
-        // Close conn_closing so close_reason().is_some() is true.
-        conn_closing.close(crate::VarInt::from_u32(0), b"closing");
-        assert!(conn_closing.close_reason().is_some());
-
-        // Build controlled connections table: 1 live authenticated peer (ep_b),
-        // 1 closing peer (ep_closing), and 1 synthetic placeholder peer ID.
-        let controlled = dashmap::DashMap::new();
-        controlled.insert(ep_b.local_peer_id(), conn_b.clone());
-        controlled.insert(ep_closing.local_peer_id(), conn_closing.clone());
-        controlled.insert(
-            NatTraversalEndpoint::generate_peer_id_from_address(addr_c),
-            conn_c.clone(),
-        );
-
-        let local_peer_id = ep_a.local_peer_id();
-        let mut manager = CandidateDiscoveryManager::new(DiscoveryConfig::test_default());
-        manager
-            .start_discovery(local_peer_id, Vec::new())
-            .expect("discovery should start");
-        let discovery_manager = ParkingMutex::new(manager);
-        let discovery_state_notify = Arc::new(tokio::sync::Notify::new());
-        let traversal_event_notify = Arc::new(tokio::sync::Notify::new());
-        let relay_setup_attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut observed_address_reports = HashSet::new();
-        let mut broadcasted_observed_addresses = HashSet::new();
-        let relay_filter = RelayAddressFilter::empty();
-        let event_tx = PollEventQueue::new();
-
-        // Only 1 eligible reporter (ep_b); closing + synthetic must not count.
-        let live_reports = collect_live_observed_address_reports(&controlled);
-        assert_eq!(
-            count_confirmed_observed_address_reporters(observed_b, live_reports),
-            1
-        );
-
-        let add_tx_before = conn_b.stats().frame_tx.add_address;
-        NatTraversalEndpoint::process_observed_address_report(
-            &discovery_manager,
-            &discovery_state_notify,
-            &mut observed_address_reports,
-            &mut broadcasted_observed_addresses,
-            &event_tx,
-            &controlled,
-            None,
-            (None, None),
-            None,
-            &traversal_event_notify,
-            local_peer_id,
-            &relay_setup_attempted,
-            &relay_filter,
-            ObservedAddressReport {
-                reporter_peer_id: ep_b.local_peer_id(),
-                reported_by: addr_b,
-                address: observed_b,
+    /// A loopback endpoint whose `ExternalAddressDiscovered` addresses are
+    /// forwarded to the returned receiver.
+    async fn observing_endpoint() -> (NatTraversalEndpoint, mpsc::UnboundedReceiver<SocketAddr>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let endpoint = NatTraversalEndpoint::new(
+            NatTraversalConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                ..Default::default()
             },
-        )
-        .await;
-        assert!(
-            broadcasted_observed_addresses.is_empty(),
-            "single live authenticated peer must not trigger live ADD_ADDRESS broadcast"
-        );
-        assert_eq!(
-            conn_b.stats().frame_tx.add_address,
-            add_tx_before,
-            "no ADD_ADDRESS frame should be sent before two-peer confirmation"
-        );
-
-        // Now add ep_c under its real authenticated PeerId: 2 live physical peers confirm.
-        controlled.insert(ep_c.local_peer_id(), conn_c.clone());
-        let live_reports_after = collect_live_observed_address_reports(&controlled);
-        assert_eq!(
-            count_confirmed_observed_address_reporters(observed_b, live_reports_after),
-            2
-        );
-
-        NatTraversalEndpoint::process_observed_address_report(
-            &discovery_manager,
-            &discovery_state_notify,
-            &mut observed_address_reports,
-            &mut broadcasted_observed_addresses,
-            &event_tx,
-            &controlled,
+            Some(Box::new(move |event| {
+                if let NatTraversalEvent::ExternalAddressDiscovered { address, .. } = event {
+                    let _ = tx.send(address);
+                }
+            })),
             None,
-            (None, None),
-            None,
-            &traversal_event_notify,
-            local_peer_id,
-            &relay_setup_attempted,
-            &relay_filter,
-            ObservedAddressReport {
-                reporter_peer_id: ep_c.local_peer_id(),
-                reported_by: addr_c,
-                address: observed_c,
-            },
         )
-        .await;
-        assert!(
-            broadcasted_observed_addresses.contains(&observed_b),
-            "second live authenticated physical peer must trigger live ADD_ADDRESS broadcast"
-        );
+        .await
+        .expect("endpoint should bind");
+        (endpoint, rx)
+    }
 
-        // Verify broadcast_address_to_peers delivers a routable ADD_ADDRESS over
-        // the live QUIC connection to ep_b while skipping closing connections.
-        let routable_confirmed: SocketAddr = "198.52.7.20:5483".parse().unwrap();
-        let add_tx_before_routable = conn_b.stats().frame_tx.add_address;
-        broadcast_address_to_peers(&controlled, routable_confirmed, 100);
-        let (_, advertised) = timeout(Duration::from_secs(5), async {
+    /// Dial `peer`, register it, and wait for its real loopback observation so
+    /// a later injected one is always the newest.
+    async fn connect_observed(
+        endpoint: &NatTraversalEndpoint,
+        peer: &NatTraversalEndpoint,
+    ) -> InnerConnection {
+        let connection = timeout(
+            Duration::from_secs(10),
+            endpoint.connect_to_peer(peer.local_peer_id(), "peer", endpoint_local_addr(peer)),
+        )
+        .await
+        .expect("connect bounded")
+        .expect("connect succeeds");
+        endpoint
+            .add_connection(peer.local_peer_id(), connection.clone())
+            .expect("register connection");
+        wait_for_observed_addr_event_driven(&connection).await;
+        connection
+    }
+
+    async fn wait_discovered(rx: &mut mpsc::UnboundedReceiver<SocketAddr>, address: SocketAddr) {
+        timeout(Duration::from_secs(5), async {
+            while rx.recv().await.expect("event channel open") != address {}
+        })
+        .await
+        .expect("address should be processed");
+    }
+
+    /// Wait until `peer` receives an ADD_ADDRESS for `address`.
+    async fn wait_add_address(peer: &NatTraversalEndpoint, address: SocketAddr) {
+        timeout(Duration::from_secs(5), async {
             loop {
-                let update = ep_b
+                let (_, advertised) = peer
                     .recv_peer_address_update()
                     .await
                     .expect("peer address update channel open");
-                if normalize_socket_addr(update.1) == routable_confirmed {
-                    return update;
+                if normalize_socket_addr(advertised) == address {
+                    return;
                 }
             }
         })
         .await
-        .expect("ep_b should receive broadcasted routable ADD_ADDRESS");
-        assert_eq!(normalize_socket_addr(advertised), routable_confirmed);
-        assert!(conn_b.stats().frame_tx.add_address > add_tx_before_routable);
+        .expect("peer should receive ADD_ADDRESS");
+    }
 
-        // Also confirm #431 go-live replay ignores closing + synthetic connections.
-        let replay_ctx = LocalAddressReplayContext {
-            connections: Arc::new(controlled),
-            discovery_manager: Arc::new(discovery_manager),
-            local_peer_id: Arc::new(ParkingRwLock::new(local_peer_id)),
-            discovery_peer_id: local_peer_id,
-            relay_router_mapped: Arc::new(ParkingRwLock::new((None, None))),
-            relay_filter,
-            test_local_bound_addrs: Arc::new(std::sync::Mutex::new(Vec::new())),
-        };
-        assert_eq!(replay_ctx.collect_known_local_addresses(), vec![observed_b]);
-        // Closing ep_c drops confirmed count back to 1 -> go-live replay drops observed_b.
-        conn_c.close(crate::VarInt::from_u32(0), b"closing");
+    #[tokio::test]
+    async fn confirmed_address_is_broadcast_after_a_reporter_reconnects() {
+        let wan: SocketAddr = "198.52.7.20:5483".parse().unwrap();
+        let (ep_a, mut discovered) = observing_endpoint().await;
+        let (ep_b, _) = observing_endpoint().await;
+        let (ep_c, _) = observing_endpoint().await;
+
+        // B reports, then its connection closes before C reports.
+        let conn_b = connect_observed(&ep_a, &ep_b).await;
+        conn_b.inject_observed_address_for_test(wan);
+        wait_discovered(&mut discovered, wan).await;
+        conn_b.close(crate::VarInt::from_u32(0), b"blip");
+        let conn_c = connect_observed(&ep_a, &ep_c).await;
+        conn_c.inject_observed_address_for_test(wan);
+        wait_discovered(&mut discovered, wan).await;
         assert!(
-            replay_ctx.collect_known_local_addresses().is_empty(),
-            "closing connection must not count toward #431 go-live replay confirmation"
+            !conn_c.has_advertised_for_test(wan),
+            "a closing reporter must not count towards confirmation"
         );
 
-        let _ = ep_a.shutdown().await;
-        let _ = ep_b.shutdown().await;
-        let _ = ep_c.shutdown().await;
-        let _ = ep_closing.shutdown().await;
+        // B returns under the same PeerId and repeats its report.
+        let conn_b = connect_observed(&ep_a, &ep_b).await;
+        assert!(!conn_b.has_advertised_for_test(wan));
+        conn_b.inject_observed_address_for_test(wan);
+        wait_add_address(&ep_b, wan).await;
+        wait_add_address(&ep_c, wan).await;
+
+        // Both reconnect after the broadcast: each new connection is told.
+        for conn in [conn_b, conn_c] {
+            conn.close(crate::VarInt::from_u32(0), b"blip");
+        }
+        let conn_b = connect_observed(&ep_a, &ep_b).await;
+        let conn_c = connect_observed(&ep_a, &ep_c).await;
+        conn_b.inject_observed_address_for_test(wan);
+        conn_c.inject_observed_address_for_test(wan);
+        wait_add_address(&ep_b, wan).await;
+        wait_add_address(&ep_c, wan).await;
+
+        for ep in [ep_a, ep_b, ep_c] {
+            let _ = ep.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_recheck_covers_restored_reporters_and_ignores_ineligible_ones() {
+        let wan: SocketAddr = "198.52.7.20:5483".parse().unwrap();
+        let (ep_a, _discovered) = observing_endpoint().await;
+        let (ep_b, _) = observing_endpoint().await;
+        let (ep_c, _) = observing_endpoint().await;
+        let (ep_closing, _) = observing_endpoint().await;
+        // Keep A's own task from advertising: this test drives the check.
+        ep_a.relay_setup_attempted.store(true, Ordering::Relaxed);
+
+        let conn_b = connect_observed(&ep_a, &ep_b).await;
+        let conn_c = connect_observed(&ep_a, &ep_c).await;
+        let conn_closing = connect_observed(&ep_a, &ep_closing).await;
+        for conn in [&conn_b, &conn_c, &conn_closing] {
+            conn.inject_observed_address_for_test(wan);
+        }
+        conn_closing.close(crate::VarInt::from_u32(0), b"closing");
+
+        // C is only reachable under an address-derived placeholder ID.
+        let connections = Arc::new(dashmap::DashMap::new());
+        let placeholder =
+            NatTraversalEndpoint::generate_peer_id_from_address(endpoint_local_addr(&ep_c));
+        connections.insert(ep_b.local_peer_id(), conn_b.clone());
+        connections.insert(ep_closing.local_peer_id(), conn_closing);
+        connections.insert(placeholder, conn_c.clone());
+        let recheck = || {
+            broadcast_confirmed_observed_addresses(
+                &connections,
+                &collect_live_observed_address_reports(&connections),
+                &HashSet::new(),
+            )
+        };
+        let replay_ctx = LocalAddressReplayContext {
+            connections: Arc::clone(&connections),
+            test_local_bound_addrs: Arc::default(),
+            discovery_manager: Arc::new(ParkingMutex::new(CandidateDiscoveryManager::new(
+                DiscoveryConfig::test_default(),
+            ))),
+            ..ep_a.local_address_replay_context()
+        };
+        assert_eq!(recheck(), 0, "one eligible reporter is not confirmation");
+        assert!(replay_ctx.collect_known_local_addresses().is_empty());
+
+        // C becomes eligible without sending any new report.
+        connections.remove(&placeholder);
+        connections.insert(ep_c.local_peer_id(), conn_c.clone());
+        assert_eq!(recheck(), 2, "both live peers are told once");
+        assert_eq!(recheck(), 0, "re-evaluation never re-sends");
+        let withdrawn = conn_b
+            .send_nat_address_advertisement(wan, 100)
+            .expect("explicit advertisement");
+        conn_b
+            .send_nat_address_removal(withdrawn)
+            .expect("withdraw");
+        assert_eq!(recheck(), 0, "re-evaluation respects a withdrawal");
+        assert_eq!(replay_ctx.collect_known_local_addresses(), vec![wan]);
+        wait_add_address(&ep_b, wan).await;
+        wait_add_address(&ep_c, wan).await;
+
+        conn_c.close(crate::VarInt::from_u32(0), b"closing");
+        assert!(replay_ctx.collect_known_local_addresses().is_empty());
+
+        for ep in [ep_a, ep_b, ep_c, ep_closing] {
+            let _ = ep.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn own_wan_address_survives_a_relay_on_the_same_public_ip() {
+        let relay_server: SocketAddr = "198.52.7.20:9000".parse().unwrap();
+        let relay_alloc: SocketAddr = "198.52.7.20:41234".parse().unwrap();
+        let own_wan: SocketAddr = "198.52.7.20:5483".parse().unwrap();
+        let (ep_a, _discovered) = observing_endpoint().await;
+        let (ep_b, _) = observing_endpoint().await;
+        let (ep_c, _) = observing_endpoint().await;
+        let (ep_relay, _) = observing_endpoint().await;
+        let conn_b = connect_observed(&ep_a, &ep_b).await;
+        let conn_c = connect_observed(&ep_a, &ep_c).await;
+        // Not registered as a peer, so it never reports an address itself.
+        let relay_conn = ep_a
+            .get_endpoint()
+            .expect("QUIC endpoint")
+            .connect(endpoint_local_addr(&ep_relay), "peer")
+            .expect("dial relay")
+            .await
+            .expect("relay handshake");
+        let add_session = |server: SocketAddr, public_address: SocketAddr| {
+            ep_a.insert_relay_session_for_test(server, public_address, relay_conn.clone());
+        };
+        let external = || ep_a.get_all_observed_external_addresses().unwrap();
+
+        // Same public IP, different port: our own address stays visible.
+        add_session(relay_server, relay_alloc);
+        conn_b.inject_observed_address_for_test(own_wan);
+        conn_c.inject_observed_address_for_test(own_wan);
+        assert_eq!(external(), vec![own_wan]);
+        assert_eq!(ep_a.get_observed_external_address().unwrap(), Some(own_wan));
+
+        // The exact allocation is still never ours, even with two reporters.
+        conn_b.inject_observed_address_for_test(relay_alloc);
+        conn_c.inject_observed_address_for_test(relay_alloc);
+        assert!(external().is_empty());
+
+        // A relay elsewhere that claims our exact address is overruled by two
+        // physical-path peers, not by one.
+        ep_a.relay_sessions.clear();
+        add_session("203.0.114.9:9000".parse().unwrap(), own_wan);
+        conn_b.inject_observed_address_for_test(own_wan);
+        assert_eq!(external(), vec![relay_alloc]);
+        conn_c.inject_observed_address_for_test(own_wan);
+        assert_eq!(external(), vec![own_wan]);
+
+        // A dead session excludes nothing, although it is still in the map.
+        ep_a.relay_sessions.clear();
+        add_session(relay_server, own_wan);
+        assert!(external().is_empty());
+        relay_conn.close(crate::VarInt::from_u32(0), b"gone");
+        assert_eq!(ep_a.relay_sessions.len(), 1);
+        assert_eq!(external(), vec![own_wan]);
+
+        for ep in [ep_a, ep_b, ep_c, ep_relay] {
+            let _ = ep.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_direct_addresses_are_bounded() {
+        let (endpoint, _) = observing_endpoint().await;
+        let addr = |port: usize| SocketAddr::from(([198, 52, 7, 20], port as u16));
+        for port in 1..=10 * MAX_VERIFIED_DIRECT_ADDRS {
+            endpoint.record_verified_direct_addr(addr(port));
+        }
+        {
+            let verified = endpoint.verified_direct_addrs.read();
+            assert_eq!(verified.len(), MAX_VERIFIED_DIRECT_ADDRS);
+            assert_eq!(verified.back(), Some(&addr(10 * MAX_VERIFIED_DIRECT_ADDRS)));
+        }
+        let _ = endpoint.shutdown().await;
     }
 
     #[tokio::test]
@@ -23122,8 +23123,13 @@ mod tests {
         use super::*;
 
         /// A peer id this endpoint arbitrates (it is smaller than any
-        /// generated local id).
-        const ARBITRATED_PEER: PeerId = PeerId([0u8; 32]);
+        /// generated local id). Not all zero: that is the layout of an
+        /// address-derived placeholder, which never vouches for our address.
+        const ARBITRATED_PEER: PeerId = {
+            let mut id = [0u8; 32];
+            id[31] = 1;
+            PeerId(id)
+        };
 
         async fn raw_dial(
             endpoint: &NatTraversalEndpoint,
