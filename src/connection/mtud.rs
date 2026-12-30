@@ -72,7 +72,8 @@ impl MtuDiscovery {
         self.black_hole_detector = BlackHoleDetector::new(min_mtu);
     }
 
-    /// Forgets failed searches after a path change that keeps the current MTU (NAT rebinding)
+    /// Forgets failed searches after a path change that keeps the current MTU (NAT or local
+    /// rebinding)
     pub(super) fn reset_ceiling_backoff(&mut self) {
         if let Some(state) = &mut self.state {
             state.reset_ceiling_backoff();
@@ -591,7 +592,7 @@ const CEILING_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 const BLACK_HOLE_THRESHOLD: usize = 3;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::MAX_UDP_PAYLOAD;
     use crate::packet::SpaceId;
@@ -603,7 +604,7 @@ mod tests {
     }
 
     /// Origin for tests that advance time by hand
-    fn simulated_start() -> Instant {
+    pub(in crate::connection) fn simulated_start() -> Instant {
         Instant::now()
     }
 
@@ -755,11 +756,14 @@ mod tests {
         }
     }
 
-    const INTERVAL: Duration = Duration::from_secs(600);
+    pub(in crate::connection) const INTERVAL: Duration = Duration::from_secs(600);
 
     /// Fails searches at a 1230-byte ceiling until the backoff engages, returning the time of the
     /// last failed search
-    fn drive_to_ceiling_backoff(mtud: &mut MtuDiscovery, start: Instant) -> Instant {
+    pub(in crate::connection) fn drive_to_ceiling_backoff(
+        mtud: &mut MtuDiscovery,
+        start: Instant,
+    ) -> Instant {
         let mut now = start;
         for search in 0..MAX_FAILED_SEARCHES {
             if search > 0 {

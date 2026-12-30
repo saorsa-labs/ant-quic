@@ -34,7 +34,10 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 
-use super::ConnectionSide;
+use super::{
+    ConnectionSide,
+    mtud::tests::{INTERVAL, drive_to_ceiling_backoff, simulated_start},
+};
 use crate::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, ConnectionId, EndpointConfig,
     Event, ServerConfig, TransportConfig, TransportErrorCode, VarInt,
@@ -771,4 +774,24 @@ fn retry_boundary_emits_connection_close() {
         frames.iter().all(|frame| !matches!(frame, Frame::Ack(_))),
         "ACK must yield the 25-byte close budget, got {frames:?}"
     );
+}
+
+/// Rebinding the local endpoint must clear the PLPMTUD ceiling backoff, so a connection that
+/// leaves a constrained network searches for a larger MTU immediately.
+#[test]
+fn local_address_changed_clears_ceiling_backoff_and_keeps_mtu() {
+    let start = simulated_start();
+    let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+    let (_, mut conn) = endpoint
+        .connect(start, client_config(), SERVER_ADDR, "localhost")
+        .expect("initiate client connection");
+    let now = drive_to_ceiling_backoff(&mut conn.path.mtud, start);
+    let mtu = conn.current_mtu();
+    assert_eq!(conn.path.mtud.poll_transmit(now + INTERVAL, 200), None);
+
+    conn.local_address_changed();
+
+    assert_eq!(conn.current_mtu(), mtu);
+    // Panics unless the search restarts now with a fresh failure count
+    drive_to_ceiling_backoff(&mut conn.path.mtud, now);
 }

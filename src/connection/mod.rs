@@ -5751,6 +5751,7 @@ impl Connection {
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
+        self.path.mtud.reset_ceiling_backoff();
         self.update_rem_cid();
         self.ping();
     }
