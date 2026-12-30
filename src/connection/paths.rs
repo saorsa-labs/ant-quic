@@ -164,6 +164,8 @@ impl PathData {
         let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
         let preserve_virtual_hint = local_slot == prev.local_slot && local_slot.is_virtual();
+        let mut mtud = prev.mtud.clone();
+        mtud.reset_ceiling_backoff();
         Self {
             remote,
             local_slot,
@@ -186,7 +188,7 @@ impl PathData {
             validated: false,
             total_sent: 0,
             total_recvd: 0,
-            mtud: prev.mtud.clone(),
+            mtud,
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
             first_packet: None,
@@ -794,7 +796,10 @@ impl PathAddressInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::super::spaces::ThinRetransmits;
+    use super::super::{
+        mtud::tests::{INTERVAL, drive_to_ceiling_backoff, simulated_start},
+        spaces::ThinRetransmits,
+    };
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -1124,6 +1129,24 @@ mod tests {
         let later = now + Duration::from_millis(400); // 0.4 seconds = 2 tokens at rate 5
         path.update_observation_tokens(later);
         assert_eq!(path.observation_rate_limiter.tokens, 2.0);
+    }
+
+    #[test]
+    fn path_data_from_previous_clears_ceiling_backoff_and_keeps_mtu() {
+        let remote1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
+        let remote2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 8081);
+        let config = TransportConfig::default();
+        let start = simulated_start();
+
+        let mut path1 = PathData::new(remote1, SocketSlotId::PRIMARY, true, None, start, &config);
+        let now = drive_to_ceiling_backoff(&mut path1.mtud, start);
+        assert_eq!(path1.mtud.poll_transmit(now + INTERVAL, 200), None);
+
+        let mut path2 = PathData::from_previous(remote2, SocketSlotId::PRIMARY, &path1, now);
+
+        assert_eq!(path2.current_mtu(), path1.current_mtu());
+        // Panics unless the search restarts now with a fresh failure count
+        drive_to_ceiling_backoff(&mut path2.mtud, now);
     }
 
     #[test]

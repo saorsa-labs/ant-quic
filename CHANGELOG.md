@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.5] - 2026-12-30
+
+### Fixed
+
+- **PLPMTUD backs off on constrained paths (#463).** After three consecutive failed searches at the same MTU, the next search waits at least 6 hours instead of repeating every `MtuDiscoveryConfig::interval` (10 minutes by default). Any path change, including a NAT rebinding, clears the backoff. No wire change.
+- **Larger UDP socket buffers on macOS (#463).** Endpoint sockets now request 8 MB send and receive buffers, stepping down through 4 MB and 2 MB to the previous 512 KB when the kernel rejects a size (`kern.ipc.maxsockbuf`). Other platforms are unchanged.
+- **Transport-class counters no longer drift (#464).** In-connection path migrations, relay failover and rollback, and stale-peer eviction now release the live `direct_connections`, `relayed_connections` and `active_direct_incoming_connections` counters. A connection that fails over to its standby relay and back gets its original traversal method again and is not counted as a new hole punch, and a late migration event from a replaced connection no longer overwrites its replacement.
+- **`packet_loss_rate` uses packets sent as its denominator (#464).** `sent_packets` already includes lost packets, so the old `lost / (sent + lost)` counted them twice and under-reported loss. The rate is now `lost / sent`, clamped to `[0, 1]`.
+- Security: bump fips204 to 0.5.2 in Cargo.lock for RUSTSEC-2026-0707.
+
 ## [0.37.4] - 2026-12-17
 
 ### Fixed
