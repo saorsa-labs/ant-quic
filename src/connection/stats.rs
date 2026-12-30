@@ -178,6 +178,20 @@ pub struct PathStats {
     pub current_mtu: u16,
 }
 
+impl PathStats {
+    pub(crate) fn packet_loss_rate(&self) -> f64 {
+        compute_packet_loss_rate(self.lost_packets, self.sent_packets)
+    }
+}
+
+pub(crate) fn compute_packet_loss_rate(lost_packets: u64, sent_packets: u64) -> f64 {
+    if sent_packets == 0 {
+        0.0
+    } else {
+        (lost_packets as f64 / sent_packets as f64).clamp(0.0, 1.0)
+    }
+}
+
 /// Connection statistics
 #[derive(Debug, Default, Copy, Clone)]
 #[non_exhaustive]
@@ -373,6 +387,24 @@ mod tests {
         let a = PathStats::default();
         let b = a;
         assert_eq!(a.rtt, b.rtt);
+    }
+
+    #[test]
+    fn packet_loss_rate_uses_sent_as_denominator_and_clamps() {
+        let stats = PathStats {
+            sent_packets: 104_998,
+            lost_packets: 5_596,
+            ..PathStats::default()
+        };
+        let rate = stats.packet_loss_rate();
+        assert!((rate - (5_596.0 / 104_998.0)).abs() < 1e-12);
+        assert!((rate - 0.053_296_253_262).abs() < 1e-9);
+
+        assert_eq!(compute_packet_loss_rate(0, 0), 0.0);
+        assert_eq!(compute_packet_loss_rate(42, 0), 0.0);
+        assert_eq!(compute_packet_loss_rate(0, 1_000), 0.0);
+        assert_eq!(compute_packet_loss_rate(1_000, 1_000), 1.0);
+        assert_eq!(compute_packet_loss_rate(1_500, 1_000), 1.0);
     }
 
     // ConnectionStats tests

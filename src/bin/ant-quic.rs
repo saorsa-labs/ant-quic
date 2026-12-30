@@ -428,8 +428,6 @@ struct RuntimeStats {
     data_chunks_sent: AtomicU64,
     data_chunks_verified: AtomicU64,
     data_verification_failures: AtomicU64,
-    direct_connections: AtomicU64,
-    relayed_connections: AtomicU64,
 }
 
 /// Information about a connected peer for metrics reporting
@@ -1242,16 +1240,6 @@ async fn handle_event_with_state(
                 connection_type: connection_type.to_string(),
             };
             peer_states.write().await.insert(*peer_id, state);
-            match traversal_method {
-                ant_quic::TraversalMethod::Direct => {
-                    stats.direct_connections.fetch_add(1, Ordering::SeqCst);
-                }
-                ant_quic::TraversalMethod::Relay => {
-                    stats.relayed_connections.fetch_add(1, Ordering::SeqCst);
-                }
-                ant_quic::TraversalMethod::HolePunch
-                | ant_quic::TraversalMethod::PortPrediction => {}
-            }
 
             if json {
                 println!(
@@ -1888,8 +1876,8 @@ async fn build_metrics_report(
         current_throughput_mbps: throughput_mbps,
         nat_traversal_successes: stats.nat_traversals_completed.load(Ordering::SeqCst),
         nat_traversal_failures: stats.nat_traversals_failed.load(Ordering::SeqCst),
-        direct_connections: stats.direct_connections.load(Ordering::SeqCst),
-        relayed_connections: stats.relayed_connections.load(Ordering::SeqCst),
+        direct_connections: endpoint_stats.direct_connections,
+        relayed_connections: endpoint_stats.relayed_connections,
         data_chunks_sent: stats.data_chunks_sent.load(Ordering::SeqCst),
         data_chunks_verified: stats.data_chunks_verified.load(Ordering::SeqCst),
         data_verification_failures: stats.data_verification_failures.load(Ordering::SeqCst),

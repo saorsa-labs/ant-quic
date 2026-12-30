@@ -5572,8 +5572,7 @@ impl NatTraversalEndpoint {
                                     let stats = conn.stats();
                                     session.session_state.metrics.rtt = Some(stats.path.rtt);
                                     session.session_state.metrics.loss_rate =
-                                        stats.path.lost_packets as f64
-                                            / stats.path.sent_packets.max(1) as f64;
+                                        stats.path.packet_loss_rate();
                                 }
                             }
                         }
