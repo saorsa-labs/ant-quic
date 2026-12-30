@@ -98,7 +98,7 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::RttEstimator;
-use paths::{PathData, PathResponses};
+use paths::{PathData, PathResponses, StandbyFailoverDeadline};
 
 mod send_buffer;
 
@@ -351,8 +351,14 @@ const MAX_MISSED_STANDBY_KEEPALIVES: u8 = 2;
 ///
 /// On low-RTT paths the PTO sequence lasts only a few hundred milliseconds. A busy
 /// path can stall that long and recover, so sustained traffic gets at least this long.
-/// Also the minimum retry delay, and how late the timer may run before ACKs are rechecked.
+/// Also the minimum retry delay.
 const MIN_STANDBY_FAILOVER_STALL: Duration = Duration::from_secs(1);
+
+/// Wait between `Timer::StandbyFailover` expiring and failing over.
+///
+/// Gives the endpoint driver time to read ACKs that queued in the socket while the process was
+/// stalled. Short compared with the failover window, so a dead path is still abandoned promptly.
+const STANDBY_FAILOVER_CONFIRM_DELAY: Duration = Duration::from_millis(100);
 
 /// Validated virtual MASQUE relay path retained in standby after a successful
 /// relay-to-direct migration (ADR-021 Phase 4B).
@@ -3514,7 +3520,7 @@ impl Connection {
         if space == SpaceId::Data {
             // The path is making progress: `set_loss_detection_timer` below starts a new
             // failover window if packets are still outstanding.
-            self.path.standby_failover_at = None;
+            self.path.standby_failover = None;
             if let Some(ref mut mig) = self.in_connection_migration {
                 if !mig.promoted_acked && ack.largest >= mig.promoted_from_pn {
                     mig.promoted_acked = true;
@@ -3754,40 +3760,58 @@ impl Connection {
             .max(MIN_STANDBY_FAILOVER_STALL)
     }
 
-    /// Keep `Timer::StandbyFailover` armed while a direct path has unacked ack-eliciting packets.
-    ///
-    /// Unlike the PTO, an armed deadline is not pushed back by further sends (#436).
-    fn update_standby_failover_timer(&mut self, now: Instant) {
+    /// Whether the active path is a direct path awaiting ACKs that could fail over to a relay.
+    fn standby_failover_applicable(&self) -> bool {
         // Only the client initiates failover; the server follows it onto the relay.
-        let applicable = self.side.is_client()
+        self.side.is_client()
             && matches!(self.state, State::Established)
             && self.path.in_flight.ack_eliciting > 0
             && !self.path.local_slot.is_virtual()
             && !is_synthetic_virtual_addr(self.path.remote)
-            && self.supports_path_standby_relay_v1();
-        if !applicable {
-            self.path.standby_failover_at = None;
+            && self.supports_path_standby_relay_v1()
+            // During drain grace the relay is still held as the previous path.
+            && (self.standby_relay_path.is_some() || self.in_connection_migration.is_some())
+    }
+
+    /// Keep `Timer::StandbyFailover` armed while a direct path has unacked ack-eliciting packets.
+    ///
+    /// Unlike the PTO, an armed deadline is not pushed back by further sends (#436).
+    fn update_standby_failover_timer(&mut self, now: Instant) {
+        if !self.standby_failover_applicable() {
+            self.path.standby_failover = None;
             self.timers.stop(Timer::StandbyFailover);
             return;
         }
         let deadline = self
             .path
-            .standby_failover_at
-            .unwrap_or_else(|| now + self.standby_failover_window());
-        self.path.standby_failover_at = Some(deadline);
-        self.timers.set(Timer::StandbyFailover, deadline);
+            .standby_failover
+            .unwrap_or_else(|| StandbyFailoverDeadline {
+                at: now + self.standby_failover_window(),
+                confirming: false,
+            });
+        self.path.standby_failover = Some(deadline);
+        self.timers.set(Timer::StandbyFailover, deadline.at);
     }
 
     fn on_standby_failover_timeout(&mut self, now: Instant) {
-        // The active path may have changed since the timer was armed.
-        let Some(deadline) = self.path.standby_failover_at.filter(|&at| at <= now) else {
-            self.update_standby_failover_timer(now);
+        // The connection or active path may have changed since the timer was armed. This disarms
+        // the timer if failover no longer applies.
+        self.update_standby_failover_timer(now);
+        let Some(deadline) = self.path.standby_failover.filter(|d| d.at <= now) else {
             return;
         };
-        // If this timer ran very late, the process was stalled and ACKs may be waiting in the
-        // socket. Read them before judging the path.
-        let woke_late = now.saturating_duration_since(deadline) >= MIN_STANDBY_FAILOVER_STALL;
-        if !woke_late && self.try_standby_relay_failover(now) {
+        if !deadline.confirming {
+            // Timers can run before the socket is read, so after a process stall of any length
+            // the ACK may already be queued. Only a second expiry, after a chance to read it, is
+            // trusted.
+            self.path.standby_failover = Some(StandbyFailoverDeadline {
+                at: now + STANDBY_FAILOVER_CONFIRM_DELAY,
+                confirming: true,
+            });
+            self.update_standby_failover_timer(now);
+            return;
+        }
+        if self.try_standby_relay_failover(now) {
             // Resend outstanding data on the relay at once, as a PTO-driven failover does.
             let space = &mut self.spaces[SpaceId::Data];
             space.loss_probes = space.loss_probes.saturating_add(2);
@@ -3795,9 +3819,13 @@ impl Connection {
             return;
         }
         // The standby may only be ineligible briefly (e.g. a keepalive is in flight), so retry
-        // sooner than a full window.
+        // sooner than a full window. The retry is confirmed again, as the process may stall in
+        // the meantime.
         let retry = self.pto(SpaceId::Data).max(MIN_STANDBY_FAILOVER_STALL);
-        self.path.standby_failover_at = Some(now + retry);
+        self.path.standby_failover = Some(StandbyFailoverDeadline {
+            at: now + retry,
+            confirming: false,
+        });
         self.update_standby_failover_timer(now);
     }
 
@@ -5833,6 +5861,9 @@ impl Connection {
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
         self.path.mtud.reset_ceiling_backoff();
+        // Packets lost with the old socket say nothing about the new one. The ping below, or the
+        // still-armed timer, starts a full window.
+        self.path.standby_failover = None;
         self.update_rem_cid();
         self.ping();
     }
@@ -6455,6 +6486,7 @@ impl Connection {
         for &timer in &Timer::VALUES {
             self.timers.stop(timer);
         }
+        self.path.standby_failover = None;
         self.evict_standby_relay_path(false);
     }
 

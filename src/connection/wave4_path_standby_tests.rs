@@ -1236,7 +1236,7 @@ fn run_swim(
 #[test]
 fn wave4_path_standby_swim_pings_do_not_starve_failover() {
     let mut results = Vec::new();
-    for (one_way_ms, limit_ms) in [(15u64, 1_000u64), (150, 3_000), (250, 5_000)] {
+    for (one_way_ms, limit_ms) in [(15u64, 1_000u64), (150, 3_250), (250, 5_000)] {
         let (mut net, mut client, mut server, mut t) =
             settled_standby_pair(Duration::from_millis(one_way_ms));
         while recv_uni(&mut server).is_some() {}
@@ -1330,6 +1330,18 @@ fn wave4_path_standby_failover_deadline_ignores_sends_and_restarts_on_ack() {
         "PTO keeps its RFC 9002 restart-on-send behaviour"
     );
 
+    // The ACK for "one" arrives while "two" is still outstanding: a new window starts.
+    let partial = t + Duration::from_millis(380);
+    let mut t2 = t2;
+    while t2 < partial {
+        t2 = net.step(t2, partial, &mut client, &mut server);
+    }
+    assert!(client.conn().path.in_flight.ack_eliciting > 0);
+    assert!(
+        deadline(&client).expect("still armed") > armed,
+        "ACK must restart the window"
+    );
+
     // Deliver and ACK everything: no longer waiting, so disarmed again.
     let quiet = t2 + Duration::from_secs(1);
     let mut t = t2;
@@ -1366,4 +1378,209 @@ fn wave4_path_standby_late_wakeup_rechecks_before_failover() {
     assert!(recheck > woke);
     client.conn_mut().handle_timeout(recheck);
     assert_eq!(client.conn().remote_address(), VIRTUAL_SERVER_ADDR);
+}
+
+/// Run only the server until `until`, as if the client process were stalled. Datagrams for
+/// the client stay queued in `net`.
+fn stall_client(
+    net: &mut LatencyNet,
+    mut t: crate::Instant,
+    until: crate::Instant,
+    server: &mut Peer,
+) {
+    loop {
+        for (tx, data) in server.collect_transmits(t) {
+            net.enqueue(t, false, tx.local_slot.is_virtual(), data);
+        }
+        let next = net
+            .queue
+            .iter()
+            .filter(|d| d.to_server)
+            .map(|d| d.deliver_at)
+            .chain(server.conn_mut().poll_timeout())
+            .min()
+            .filter(|&at| at <= until);
+        let Some(next) = next else {
+            return;
+        };
+        t = next.max(t);
+        let (due, pending): (Vec<_>, Vec<_>) = net
+            .queue
+            .drain(..)
+            .partition(|d| d.to_server && d.deliver_at <= t);
+        net.queue = pending;
+        for d in due {
+            assert!(!d.via_virtual, "client is on the direct path");
+            server.deliver(t, DIRECT_CLIENT_ADDR, SocketSlotId::PRIMARY, d.data);
+        }
+        server.conn_mut().handle_timeout(t);
+        server.drain_events();
+    }
+}
+
+/// The client stalls with a packet in flight and wakes after the failover deadline with the
+/// ACK already queued, but its timers run before the socket is read.
+#[test]
+fn wave4_path_standby_stalled_process_reads_queued_ack_before_failover() {
+    let mut false_failovers = Vec::new();
+    let mut cases = 0;
+    for one_way_ms in [15u64, 150] {
+        for late_ms in [0u64, 50, 500, 999, 3_000] {
+            cases += 1;
+            let (mut net, mut client, mut server, t) =
+                settled_standby_pair(Duration::from_millis(one_way_ms));
+            let migrations = client.migrations.len();
+            send_uni(&mut client, b"healthy");
+            net.pump(t, &mut client, &mut server);
+            let deadline = client
+                .conn()
+                .timers
+                .get(super::Timer::StandbyFailover)
+                .expect("armed");
+            let woke = deadline + Duration::from_millis(late_ms);
+            stall_client(&mut net, t, woke, &mut server);
+            assert!(
+                net.queue
+                    .iter()
+                    .any(|d| !d.to_server && d.deliver_at <= woke),
+                "ACK must be queued before the client wakes"
+            );
+
+            client.conn_mut().handle_timeout(woke);
+            client.drain_events();
+            let at_wakeup = client.conn().remote_address();
+
+            // The socket is read next, then traffic carries on as normal.
+            let mut t = woke;
+            for _ in 0..5 {
+                t = run_swim(
+                    &mut net,
+                    t,
+                    Duration::from_secs(1),
+                    &mut client,
+                    &mut server,
+                );
+            }
+            if at_wakeup != DIRECT_SERVER_ADDR || client.migrations.len() != migrations {
+                false_failovers.push((one_way_ms * 2, late_ms));
+            }
+        }
+    }
+    eprintln!(
+        "false failovers with the ACK queued: {}/{cases} (RTT ms, late ms): {false_failovers:?}",
+        false_failovers.len()
+    );
+    assert!(false_failovers.is_empty(), "{false_failovers:?}");
+}
+
+/// Packets lost with the old socket must not condemn the path after a local rebind.
+#[test]
+fn wave4_path_standby_local_rebind_restarts_failover_window() {
+    let (mut net, mut client, mut server, mut t) = settled_standby_pair(Duration::from_millis(150));
+    let migrations = client.migrations.len();
+    let deadline = |c: &Peer| c.conn().timers.get(super::Timer::StandbyFailover);
+
+    net.drop_direct = true;
+    send_uni(&mut client, b"lost");
+    net.pump(t, &mut client, &mut server);
+    let armed = deadline(&client).expect("armed");
+    let rebind_at = armed - Duration::from_millis(20);
+    // Steady pings keep the PTO count below the threshold, isolating the deadline.
+    while t < rebind_at {
+        let period = Duration::from_secs(1).min(rebind_at - t);
+        t = run_swim(&mut net, t, period, &mut client, &mut server);
+    }
+    assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+
+    net.drop_direct = false;
+    client.conn_mut().local_address_changed();
+    net.pump(t, &mut client, &mut server);
+    let restarted = deadline(&client).expect("re-armed by the rebind ping");
+    eprintln!(
+        "time left on the failover deadline after rebind: {:?}",
+        restarted - t
+    );
+    assert!(restarted >= t + Duration::from_secs(1));
+
+    for _ in 0..5 {
+        t = run_swim(
+            &mut net,
+            t,
+            Duration::from_secs(1),
+            &mut client,
+            &mut server,
+        );
+    }
+    assert_eq!(client.migrations.len(), migrations, "false failover");
+}
+
+#[test]
+fn wave4_path_standby_failover_timer_stops_when_connection_ends() {
+    for how in ["close", "drain", "kill"] {
+        let (mut net, mut client, mut server, t) = settled_standby_pair(Duration::from_millis(150));
+        send_uni(&mut client, b"pending");
+        net.pump(t, &mut client, &mut server);
+        let deadline = client
+            .conn()
+            .timers
+            .get(super::Timer::StandbyFailover)
+            .expect("armed");
+        let stale = client.conn().path.standby_failover;
+        let migrations = client.migrations.len();
+
+        match how {
+            "close" => client
+                .conn_mut()
+                .close(t, 0u32.into(), bytes::Bytes::from_static(b"bye")),
+            "drain" => {
+                server
+                    .conn_mut()
+                    .close(t, 0u32.into(), bytes::Bytes::from_static(b"bye"));
+                let mut t = t;
+                while !client.conn().is_closed() {
+                    assert!(t < deadline, "peer close must arrive first");
+                    t = net.step(t, deadline, &mut client, &mut server);
+                }
+            }
+            _ => client.conn_mut().kill(crate::ConnectionError::TimedOut),
+        }
+        client.drain_events();
+        let conn = client.conn();
+        assert!(!matches!(conn.state, super::State::Established), "{how}");
+        assert_eq!(conn.timers.get(super::Timer::StandbyFailover), None);
+        assert_eq!(conn.path.standby_failover, None, "{how}");
+
+        // Even a stray expiry with an overdue deadline must do nothing.
+        let standby_events = client.standby_events.len();
+        let conn = client.conn_mut();
+        conn.path.standby_failover = stale.map(|d| super::StandbyFailoverDeadline {
+            confirming: true,
+            ..d
+        });
+        let probes = conn.spaces[crate::packet::SpaceId::Data].loss_probes;
+        conn.on_standby_failover_timeout(deadline);
+        assert_eq!(
+            conn.spaces[crate::packet::SpaceId::Data].loss_probes,
+            probes
+        );
+        assert_eq!(conn.timers.get(super::Timer::StandbyFailover), None);
+        assert_eq!(conn.path.standby_failover, None, "{how}");
+        client.drain_events();
+        assert_eq!(client.conn().remote_address(), DIRECT_SERVER_ADDR);
+        assert_eq!(client.migrations.len(), migrations, "{how}");
+        assert_eq!(client.standby_events.len(), standby_events, "{how}");
+    }
+}
+
+#[test]
+fn wave4_path_standby_failover_timer_needs_a_standby() {
+    let (mut net, mut client, mut server, t) = settled_standby_pair(Duration::from_millis(150));
+    client.conn_mut().evict_standby_relay_path(true);
+    send_uni(&mut client, b"no standby");
+    net.pump(t, &mut client, &mut server);
+    assert!(client.conn().path.in_flight.ack_eliciting > 0);
+    assert_eq!(
+        client.conn().timers.get(super::Timer::StandbyFailover),
+        None
+    );
 }

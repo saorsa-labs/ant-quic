@@ -453,7 +453,8 @@ impl TransportConfig {
     ///
     /// Sends restart the PTO timer, so failover also happens once the path has had
     /// unacknowledged packets for as long as that many PTOs would take
-    /// (`pto * (2^threshold - 1)`, at least 1 s) without receiving an ACK.
+    /// (`pto * (2^threshold - 1)`, at least 1 s) without receiving an ACK, plus a
+    /// 100 ms recheck for ACKs that were waiting to be read.
     pub fn standby_failover_pto_threshold(&mut self, threshold: u32) -> &mut Self {
         self.standby_failover_pto_threshold = threshold.max(1);
         self
