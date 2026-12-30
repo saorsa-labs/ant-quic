@@ -387,6 +387,11 @@ pub struct NatConfig {
 
     /// Consecutive PTO expirations on an active direct path before failing over
     /// to an active standby relay path. Default: `3`.
+    ///
+    /// Sends restart the PTO timer, so failover also happens once the path has had
+    /// unacknowledged packets for as long as that many PTOs would take
+    /// (`pto * (2^threshold - 1)`, at least 1 s) without receiving an ACK, plus a
+    /// 100 ms recheck for ACKs that were waiting to be read.
     pub standby_failover_pto_threshold: u32,
 
     /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay path.
@@ -1018,6 +1023,9 @@ impl P2pConfigBuilder {
 
     /// Consecutive direct-path PTO expirations before failing over to standby
     /// relay (default `3`, minimum `1`).
+    ///
+    /// Also sets how long a path under steady traffic may go without an ACK; see
+    /// [`NatConfig::standby_failover_pto_threshold`].
     pub fn standby_failover_pto_threshold(mut self, threshold: u32) -> Self {
         let mut nat = self.nat.unwrap_or_default();
         nat.standby_failover_pto_threshold = threshold.max(1);

@@ -29,6 +29,15 @@ use crate::{
 #[cfg(feature = "__qlog")]
 use qlog::events::quic::MetricsUpdated;
 
+/// Deadline for abandoning a direct path that has stopped acknowledging
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) struct StandbyFailoverDeadline {
+    pub(super) at: Instant,
+    /// The ACK window has already expired once. This is the short wait that lets ACKs still
+    /// queued in the socket be read before failing over.
+    pub(super) confirming: bool,
+}
+
 /// Description of a particular network path
 pub(super) struct PathData {
     pub(super) remote: SocketAddr,
@@ -77,6 +86,10 @@ pub(super) struct PathData {
     /// upper bound those packets would be wrongly debited from an older surviving path, underflowing
     /// its in-flight counters (issue #230).
     last_packet: Option<u64>,
+    /// When to fail over to a standby relay path if no ACK arrives first
+    ///
+    /// Set when an ack-eliciting packet starts waiting on this path. Later sends do not move it.
+    pub(super) standby_failover: Option<StandbyFailoverDeadline>,
 
     /// Snapshot of the qlog recovery metrics
     #[cfg(feature = "__qlog")]
@@ -148,6 +161,7 @@ impl PathData {
             in_flight: InFlight::new(),
             first_packet: None,
             last_packet: None,
+            standby_failover: None,
             #[cfg(feature = "__qlog")]
             congestion_metrics: CongestionMetrics::default(),
             address_info: PathAddressInfo::new(),
@@ -193,6 +207,7 @@ impl PathData {
             in_flight: InFlight::new(),
             first_packet: None,
             last_packet: None,
+            standby_failover: None,
             #[cfg(feature = "__qlog")]
             congestion_metrics: prev.congestion_metrics.clone(),
             address_info: PathAddressInfo::new(), // Reset for new path
@@ -375,6 +390,7 @@ impl PathData {
         self.in_flight = InFlight::new();
         self.first_packet = None;
         self.last_packet = None;
+        self.standby_failover = None;
     }
 
     #[cfg(feature = "__qlog")]
