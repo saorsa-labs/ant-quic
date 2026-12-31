@@ -89,6 +89,37 @@ pub(super) struct NatTraversalState {
     pub(super) bootstrap_coordinator: Option<BootstrapCoordinator>,
     /// Port predictor for symmetric NAT traversal
     pub(super) port_predictor: PortPredictor,
+    /// Addresses already advertised to this peer with ADD_ADDRESS, least
+    /// recently used first. Bounded by [`MAX_TRACKED_ADVERTISED_ADDRESSES`]
+    /// and scoped to the connection, so a reconnect starts empty.
+    pub(super) advertised_addresses: VecDeque<SocketAddr>,
+}
+
+/// Bound on [`NatTraversalState::advertised_addresses`].
+pub(super) const MAX_TRACKED_ADVERTISED_ADDRESSES: usize = 32;
+
+impl NatTraversalState {
+    /// Whether `address` (normalized) was already advertised on this
+    /// connection. A hit becomes most recently used.
+    pub(super) fn already_advertised(&mut self, address: SocketAddr) -> bool {
+        let Some(index) = self.advertised_addresses.iter().position(|a| *a == address) else {
+            return false;
+        };
+        self.advertised_addresses.remove(index);
+        self.advertised_addresses.push_back(address);
+        true
+    }
+
+    /// Remember that `address` (normalized) was advertised.
+    pub(super) fn note_advertised(&mut self, address: SocketAddr) {
+        if self.already_advertised(address) {
+            return;
+        }
+        while self.advertised_addresses.len() >= MAX_TRACKED_ADVERTISED_ADDRESSES {
+            self.advertised_addresses.pop_front();
+        }
+        self.advertised_addresses.push_back(address);
+    }
 }
 // v0.13.0: NatTraversalRole enum removed - all nodes are symmetric P2P nodes
 // Every node can initiate, accept, and coordinate NAT traversal without role distinction.
@@ -1867,6 +1898,7 @@ impl NatTraversalState {
             resource_manager: ResourceCleanupCoordinator::new(),
             bootstrap_coordinator,
             port_predictor: PortPredictor::new(PortPredictorConfig::default()),
+            advertised_addresses: VecDeque::new(),
         }
     }
 
@@ -4339,6 +4371,24 @@ mod tests {
             10,                      // max_candidates
             Duration::from_secs(30), // coordination_timeout
         )
+    }
+
+    #[test]
+    fn advertised_address_record_is_bounded_and_keeps_recent_entries() {
+        let mut state = create_test_state();
+        let addr = |port: u16| SocketAddr::from(([198, 52, 7, 20], port));
+        state.note_advertised(addr(1));
+        for port in 2..=200 {
+            state.note_advertised(addr(port));
+            // Re-evaluated on every pass, so it must never be evicted.
+            assert!(state.already_advertised(addr(1)));
+        }
+        assert_eq!(
+            state.advertised_addresses.len(),
+            MAX_TRACKED_ADVERTISED_ADDRESSES
+        );
+        assert!(state.already_advertised(addr(200)));
+        assert!(!state.already_advertised(addr(2)));
     }
 
     #[test]

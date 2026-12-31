@@ -2093,3 +2093,82 @@ fn invalid_slot_path_response_wrong_slot_stale_token_and_expiry_never_promote() 
         "expired PendingSlotValidation must be cleared without promoting"
     );
 }
+
+#[test]
+fn virtual_path_observed_address_is_ignored_while_physical_path_is_accepted() {
+    let do_relay_alloc: SocketAddr = "142.93.10.20:41234".parse().unwrap();
+    let own_wan_addr: SocketAddr = "81.2.69.10:5483".parse().unwrap();
+
+    // 1. Relayed (VIRTUAL) connection receives OBSERVED_ADDRESS pointing at
+    // the relay's egress socket. Intake must ignore it cleanly (no protocol
+    // error, 0 polluted observations).
+    let (mut relayed_client, _server, now) = establish_slot_pair(
+        TransportConfig::default(),
+        TransportConfig::default(),
+        SocketSlotId::VIRTUAL,
+    );
+    let relayed_conn = relayed_client.conn_mut();
+    if let Some(ref mut state) = relayed_conn.address_discovery_state {
+        state.enabled = true;
+    }
+    relayed_conn
+        .handle_observed_address_frame(
+            &frame::ObservedAddress {
+                sequence_number: VarInt::from_u32(1),
+                address: do_relay_alloc,
+            },
+            now,
+        )
+        .expect("virtual-path OBSERVED_ADDRESS must be ignored without protocol violation");
+    assert_eq!(
+        relayed_conn.observed_address(),
+        None,
+        "virtual/relayed connection must never record the relay's socket as observed_address"
+    );
+    assert!(
+        relayed_conn.all_observed_addresses().is_empty(),
+        "virtual/relayed connection must record 0 observed addresses"
+    );
+
+    // 2. Direct (PRIMARY) connection accepts OBSERVED_ADDRESS on PRIMARY, and
+    // refuses to let a subsequent packet arriving on VIRTUAL (standby relay)
+    // overwrite the real WAN observation with the relay's egress socket.
+    let (mut direct_client, _server2, now2) = establish_slot_pair(
+        TransportConfig::default(),
+        TransportConfig::default(),
+        SocketSlotId::PRIMARY,
+    );
+    let direct_conn = direct_client.conn_mut();
+    if let Some(ref mut state) = direct_conn.address_discovery_state {
+        state.enabled = true;
+    }
+    direct_conn
+        .handle_observed_address_frame(
+            &frame::ObservedAddress {
+                sequence_number: VarInt::from_u32(1),
+                address: own_wan_addr,
+            },
+            now2,
+        )
+        .expect("physical-path OBSERVED_ADDRESS should succeed");
+    assert_eq!(direct_conn.observed_address(), Some(own_wan_addr));
+
+    let synth_remote = make_synthetic_virtual_addr(2, 3, 42, 4433);
+    direct_conn
+        .handle_observed_address_frame_on_path(
+            &frame::ObservedAddress {
+                sequence_number: VarInt::from_u32(2),
+                address: do_relay_alloc,
+            },
+            now2 + Duration::from_millis(10),
+            synth_remote,
+            SocketSlotId::VIRTUAL,
+        )
+        .expect("standby-relay OBSERVED_ADDRESS must be ignored cleanly");
+    assert_eq!(
+        direct_conn.observed_address(),
+        Some(own_wan_addr),
+        "standby-relay OBSERVED_ADDRESS must not overwrite the direct WAN address"
+    );
+    assert_eq!(direct_conn.all_observed_addresses(), vec![own_wan_addr]);
+}

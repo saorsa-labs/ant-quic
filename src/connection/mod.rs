@@ -97,7 +97,7 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::RttEstimator;
-use paths::{PathData, PathResponses};
+use paths::{PathData, PathResponses, StandbyFailoverDeadline};
 
 mod send_buffer;
 
@@ -345,6 +345,19 @@ pub struct Connection {
 /// Consecutive unanswered standby keepalive challenges before evicting the
 /// standby relay path (ADR-021 Phase 4B).
 const MAX_MISSED_STANDBY_KEEPALIVES: u8 = 2;
+
+/// Shortest ACK silence that lets `Timer::StandbyFailover` abandon a direct path.
+///
+/// On low-RTT paths the PTO sequence lasts only a few hundred milliseconds. A busy
+/// path can stall that long and recover, so sustained traffic gets at least this long.
+/// Also the minimum retry delay.
+const MIN_STANDBY_FAILOVER_STALL: Duration = Duration::from_secs(1);
+
+/// Wait between `Timer::StandbyFailover` expiring and failing over.
+///
+/// Gives the endpoint driver time to read ACKs that queued in the socket while the process was
+/// stalled. Short compared with the failover window, so a dead path is still abandoned promptly.
+const STANDBY_FAILOVER_CONFIRM_DELAY: Duration = Duration::from_millis(100);
 
 /// Validated virtual MASQUE relay path retained in standby after a successful
 /// relay-to-direct migration (ADR-021 Phase 4B).
@@ -3135,6 +3148,7 @@ impl Connection {
                         self.evict_standby_relay_path(true);
                     }
                 }
+                Timer::StandbyFailover => self.on_standby_failover_timeout(now),
             }
         }
     }
@@ -3445,6 +3459,9 @@ impl Connection {
         }
 
         if space == SpaceId::Data {
+            // The path is making progress: `set_loss_detection_timer` below starts a new
+            // failover window if packets are still outstanding.
+            self.path.standby_failover = None;
             if let Some(ref mut mig) = self.in_connection_migration {
                 if !mig.promoted_acked && ack.largest >= mig.promoted_from_pn {
                     mig.promoted_acked = true;
@@ -3639,17 +3656,105 @@ impl Connection {
         };
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
-        if space == SpaceId::Data
-            && self.pto_count >= self.config.standby_failover_pto_threshold
-            && self.activate_standby_relay_failover(now)
-        {
-            debug!(
-                remote = %self.path.remote,
-                local_slot = ?self.path.local_slot,
-                "failed over to validated standby relay path after consecutive PTOs"
-            );
+        if space == SpaceId::Data && self.pto_count >= self.config.standby_failover_pto_threshold {
+            self.try_standby_relay_failover(now);
         }
         self.set_loss_detection_timer(now);
+    }
+
+    fn try_standby_relay_failover(&mut self, now: Instant) -> bool {
+        if !self.activate_standby_relay_failover(now) {
+            return false;
+        }
+        debug!(
+            remote = %self.path.remote,
+            local_slot = ?self.path.local_slot,
+            "failed over to validated standby relay path after direct path stopped acking"
+        );
+        true
+    }
+
+    /// Time a direct path may go without an ACK before standby failover.
+    ///
+    /// Equals the time `standby_failover_pto_threshold` consecutive PTOs take when nothing else
+    /// is sent (`pto * (2^threshold - 1)`), subject to `MIN_STANDBY_FAILOVER_STALL`.
+    fn standby_failover_window(&self) -> Duration {
+        let threshold = self
+            .config
+            .standby_failover_pto_threshold
+            .min(MAX_BACKOFF_EXPONENT);
+        self.pto(SpaceId::Data)
+            .saturating_mul(2u32.pow(threshold) - 1)
+            .max(MIN_STANDBY_FAILOVER_STALL)
+    }
+
+    /// Whether the active path is a direct path awaiting ACKs that could fail over to a relay.
+    fn standby_failover_applicable(&self) -> bool {
+        // Only the client initiates failover; the server follows it onto the relay.
+        self.side.is_client()
+            && matches!(self.state, State::Established)
+            && self.path.in_flight.ack_eliciting > 0
+            && !self.path.local_slot.is_virtual()
+            && !is_synthetic_virtual_addr(self.path.remote)
+            && self.supports_path_standby_relay_v1()
+            // Failover is refused during drain grace; timing starts so it can follow soon after.
+            && (self.standby_relay_path.is_some() || self.in_connection_migration.is_some())
+    }
+
+    /// Keep `Timer::StandbyFailover` armed while a direct path has unacked ack-eliciting packets.
+    ///
+    /// Unlike the PTO, an armed deadline is not pushed back by further sends (#436).
+    fn update_standby_failover_timer(&mut self, now: Instant) {
+        if !self.standby_failover_applicable() {
+            self.path.standby_failover = None;
+            self.timers.stop(Timer::StandbyFailover);
+            return;
+        }
+        let deadline = self
+            .path
+            .standby_failover
+            .unwrap_or_else(|| StandbyFailoverDeadline {
+                at: now + self.standby_failover_window(),
+                confirming: false,
+            });
+        self.path.standby_failover = Some(deadline);
+        self.timers.set(Timer::StandbyFailover, deadline.at);
+    }
+
+    fn on_standby_failover_timeout(&mut self, now: Instant) {
+        // The connection or active path may have changed since the timer was armed. This disarms
+        // the timer if failover no longer applies.
+        self.update_standby_failover_timer(now);
+        let Some(deadline) = self.path.standby_failover.filter(|d| d.at <= now) else {
+            return;
+        };
+        if !deadline.confirming {
+            // Timers can run before the socket is read, so after a process stall of any length
+            // the ACK may already be queued. Only a second expiry, after a chance to read it, is
+            // trusted.
+            self.path.standby_failover = Some(StandbyFailoverDeadline {
+                at: now + STANDBY_FAILOVER_CONFIRM_DELAY,
+                confirming: true,
+            });
+            self.update_standby_failover_timer(now);
+            return;
+        }
+        if self.try_standby_relay_failover(now) {
+            // Resend outstanding data on the relay at once, as a PTO-driven failover does.
+            let space = &mut self.spaces[SpaceId::Data];
+            space.loss_probes = space.loss_probes.saturating_add(2);
+            self.set_loss_detection_timer(now);
+            return;
+        }
+        // The standby may only be ineligible briefly (e.g. a keepalive is in flight), so retry
+        // sooner than a full window. The retry is confirmed again, as the process may stall in
+        // the meantime.
+        let retry = self.pto(SpaceId::Data).max(MIN_STANDBY_FAILOVER_STALL);
+        self.path.standby_failover = Some(StandbyFailoverDeadline {
+            at: now + retry,
+            confirming: false,
+        });
+        self.update_standby_failover_timer(now);
     }
 
     fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
@@ -3851,6 +3956,8 @@ impl Connection {
             // reordered packet being handled by state-insensitive code.
             return;
         }
+
+        self.update_standby_failover_timer(now);
 
         if let Some((loss_time, _)) = self.loss_time_and_space() {
             // Time threshold loss detection.
@@ -5371,7 +5478,12 @@ impl Connection {
                     self.handle_remove_address(&remove_address)?;
                 }
                 Frame::ObservedAddress(observed_address) => {
-                    self.handle_observed_address_frame(&observed_address, now)?;
+                    self.handle_observed_address_frame_on_path(
+                        &observed_address,
+                        now,
+                        remote,
+                        local_slot,
+                    )?;
                 }
                 Frame::TryConnectTo(try_connect_to) => {
                     self.handle_try_connect_to(&try_connect_to, now)?;
@@ -5675,6 +5787,9 @@ impl Connection {
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
         self.path.mtud.reset_ceiling_backoff();
+        // Packets lost with the old socket say nothing about the new one. The ping below, or the
+        // still-armed timer, starts a full window.
+        self.path.standby_failover = None;
         self.update_rem_cid();
         self.ping();
     }
@@ -6297,6 +6412,7 @@ impl Connection {
         for &timer in &Timer::VALUES {
             self.timers.stop(timer);
         }
+        self.path.standby_failover = None;
         self.evict_standby_relay_path(false);
     }
 
@@ -6895,11 +7011,25 @@ impl Connection {
         Ok(())
     }
 
-    /// Handle ObservedAddress frame from peer
+    /// Handle ObservedAddress frame from peer on the connection's active path.
+    #[cfg(test)]
     fn handle_observed_address_frame(
         &mut self,
         observed_address: &crate::frame::ObservedAddress,
         now: Instant,
+    ) -> Result<(), TransportError> {
+        let remote = self.path.remote;
+        let local_slot = self.path.local_slot;
+        self.handle_observed_address_frame_on_path(observed_address, now, remote, local_slot)
+    }
+
+    /// Handle ObservedAddress frame received on `(remote, local_slot)`.
+    fn handle_observed_address_frame_on_path(
+        &mut self,
+        observed_address: &crate::frame::ObservedAddress,
+        now: Instant,
+        remote: SocketAddr,
+        local_slot: SocketSlotId,
     ) -> Result<(), TransportError> {
         tracing::info!(
             address = %observed_address.address,
@@ -6926,6 +7056,26 @@ impl Connection {
             debug!(
                 "handle_observed_address_frame: ignoring synthetic virtual address {}",
                 observed_address.address
+            );
+            return Ok(());
+        }
+
+        // Never record OBSERVED_ADDRESS frames received over a relayed/virtual
+        // path: the remote peer observes the relay's egress socket, not this
+        // node's own direct external address. Returning Ok(()) preserves wire
+        // compatibility with peers that cannot tell our path is relayed.
+        if local_slot.is_virtual()
+            || is_synthetic_virtual_addr(remote)
+            || self.path.local_slot.is_virtual()
+            || is_synthetic_virtual_addr(self.path.remote)
+        {
+            debug!(
+                observed = %observed_address.address,
+                %remote,
+                ?local_slot,
+                active_remote = %self.path.remote,
+                active_local_slot = ?self.path.local_slot,
+                "handle_observed_address_frame: ignoring OBSERVED_ADDRESS over virtual/relayed path"
             );
             return Ok(());
         }
@@ -7564,6 +7714,7 @@ impl Connection {
 
         // Update statistics
         nat_state.stats.local_candidates_sent += 1;
+        nat_state.note_advertised(normalized_addr);
 
         // Queue the frame for transmission (must be done after releasing nat_state borrow)
         self.queue_add_address(sequence, normalized_addr, VarInt::from_u32(priority));
@@ -7573,6 +7724,46 @@ impl Connection {
             normalized_addr, address, priority, sequence
         );
         Ok(sequence.into_inner())
+    }
+
+    /// Send ADD_ADDRESS for `address` unless this connection already did.
+    ///
+    /// Returns the sequence number when a frame was queued. Safe to call
+    /// repeatedly: the record lives and dies with the connection.
+    pub(crate) fn advertise_nat_address_once(
+        &mut self,
+        address: SocketAddr,
+        priority: u32,
+    ) -> Option<u64> {
+        let normalized = crate::shared::normalize_socket_addr(address);
+        if self.nat_traversal.as_mut()?.already_advertised(normalized) {
+            return None;
+        }
+        self.send_nat_address_advertisement(normalized, priority)
+            .ok()
+    }
+
+    /// Whether ADD_ADDRESS for `address` was sent on this connection.
+    #[cfg(test)]
+    pub(crate) fn has_advertised_for_test(&self, address: SocketAddr) -> bool {
+        self.nat_traversal
+            .as_ref()
+            .is_some_and(|state| state.advertised_addresses.contains(&address))
+    }
+
+    /// Feed an OBSERVED_ADDRESS through the real intake on the active path.
+    #[cfg(test)]
+    pub(crate) fn inject_observed_address_for_test(&mut self, address: SocketAddr, now: Instant) {
+        let next = self
+            .address_discovery_state
+            .as_ref()
+            .and_then(|state| state.last_received_sequence.get(&0))
+            .map_or(1, |seq| seq.into_inner() + 1);
+        let frame = crate::frame::ObservedAddress {
+            sequence_number: VarInt::from_u64(next).unwrap(),
+            address,
+        };
+        self.handle_observed_address_frame(&frame, now).unwrap();
     }
 
     /// Send a PUNCH_ME_NOW frame to coordinate hole punching with a peer
@@ -7686,6 +7877,8 @@ impl Connection {
         })?;
 
         // Remove from local candidates
+        // The advertised record stays, so re-evaluating confirmed addresses
+        // does not undo an explicit withdrawal.
         nat_state.local_candidates.remove(&sequence_varint);
 
         // Queue the frame for transmission

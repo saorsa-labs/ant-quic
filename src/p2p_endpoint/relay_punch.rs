@@ -391,16 +391,19 @@ impl P2pEndpoint {
                 let _ = write_response(&mut send, &RelayPunchResponse::rejected(nat_code)).await;
                 return;
             }
-            // H1: openers go only to IPs we hold evidence for (never our own relay IP).
+            // H1: openers go only to IPs we hold evidence for (never our own
+            // relay IP, nor any other relay address we use).
             let evidence = state.evidence_for(peer_id).await;
             let local_relay_ip = inner
                 .relay_public_addr()
                 .map(|a| normalize_socket_addr(a).ip());
+            let relay_only = inner.relay_only_addresses();
             let filtered_candidates: Vec<SocketAddr> = request
                 .candidates
                 .into_iter()
                 .filter(|addr| {
-                    local_relay_ip.is_none_or(|rip| normalize_socket_addr(*addr).ip() != rip)
+                    let addr = normalize_socket_addr(*addr);
+                    local_relay_ip.is_none_or(|rip| addr.ip() != rip) && !relay_only.contains(&addr)
                 })
                 .collect();
             let (targets, refused) = responder_targets(filtered_candidates, &evidence, permitted);
