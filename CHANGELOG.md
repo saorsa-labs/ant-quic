@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.6] - 2026-12-31
+
 ### Fixed
 
-- **Steady low-rate traffic no longer starves standby relay failover (#436).** Each send restarts the QUIC PTO timer, so 1 s pings on a dead higher-RTT direct path could postpone `0x50C7` failover indefinitely. The client now also fails over once the direct path has had unacknowledged packets for `max(pto * (2^threshold - 1), 1 s)` without a new ACK, confirmed by a recheck 100 ms later so that ACKs queued during a process stall are read first. PTO behaviour is unchanged. No wire change.
+- **Relay addresses stay out of `external_addrs` (#465).** `OBSERVED_ADDRESS` received over a relayed path is ignored, because the peer sees the relay's socket rather than ours. An observed address that exactly matches a configured relay, or the server or allocation of an active relay session, is no longer treated as our own unless a dial-back, router mapping or local socket verifies it. A node that shares its public IP with a relay keeps its own address.
+- **Observed addresses are advertised only once two peers confirm them (#432, #465).** `ADD_ADDRESS` for an observed address now needs matching reports from at least two distinct authenticated peers on live direct connections. Confirmation is re-checked on every report, after a dial-back or router-mapping change, and every 30 s. Each connection is told about an address once, and a reconnected peer is told again. No wire change.
+- **Steady low-rate traffic no longer starves standby relay failover (#436, #466).** Each send restarts the QUIC PTO timer, so 1 s pings on a dead higher-RTT direct path could postpone `0x50C7` failover indefinitely. The client now also fails over once the direct path has had unacknowledged packets for `max(pto * (2^threshold - 1), 1 s)` without a new ACK, confirmed by a recheck 100 ms later so that ACKs queued during a process stall are read first. PTO behaviour is unchanged. No wire change.
 
 ## [0.37.5] - 2026-12-30
 
