@@ -187,7 +187,7 @@ async fn recv_after_reconnect() {
     let a2_addr = normalize(a2.local_addr().expect("bound addr"));
     let mut a2_peer_events = a2.subscribe_peer_events(&b_id);
     let accept_a2 = spawn_accept_loop(Arc::clone(&a2));
-    timeout(TIMEOUT, b.connect_addr(a2_addr))
+    timeout(TIMEOUT, b.connect_addr_replacing_for_testing(a2_addr))
         .await
         .expect("C2 connect timeout")
         .expect("C2 connect");

@@ -161,6 +161,24 @@ fn is_synthetic_peer_id(peer_id: &PeerId) -> bool {
     peer_id.0[10..].iter().all(|byte| *byte == 0)
 }
 
+/// Derive a deterministic, valid DNS `ServerName` for a target `PeerId` so
+/// rustls stores TLS 1.3 PSK session tickets in a per-peer slot rather than
+/// colliding all peers under `"peer"`.
+///
+/// Uses two 32-hex-char labels (well within the 63-char RFC 1035 DNS label
+/// limit) covering all 256 bits of the `PeerId`. Falls back to `"peer"` when
+/// the target `PeerId` is unknown or synthetic.
+pub(crate) fn tls_server_name_for_peer(expected_peer_id: Option<PeerId>) -> String {
+    match expected_peer_id.filter(|id| !is_synthetic_peer_id(id)) {
+        Some(peer_id) => format!(
+            "{}.{}.peer.ant-quic.internal",
+            hex::encode(&peer_id.0[..16]),
+            hex::encode(&peer_id.0[16..]),
+        ),
+        None => "peer".to_string(),
+    }
+}
+
 /// Whether `(peer_id, connection)` is an authenticated, live, non-closing
 /// physical-slot peer connection eligible to vouch for our observed external
 /// address (#431, #432).
@@ -11891,6 +11909,13 @@ impl NatTraversalEndpoint {
             .is_some()
     }
 
+    /// Pure read-only peek at the peer's current open winner connection
+    /// without triggering lazy repromotion or retirement side effects.
+    pub(crate) fn peek_live_connection(&self, peer_id: &PeerId) -> Option<InnerConnection> {
+        let connection = self.connections.get(peer_id)?.value().clone();
+        (connection.is_alive() && connection.close_reason().is_none()).then_some(connection)
+    }
+
     /// Get an active live connection by peer ID.
     pub fn get_connection(
         &self,
@@ -13843,8 +13868,8 @@ impl NatTraversalEndpoint {
                 NatTraversalError::ConfigError("QUIC endpoint not initialized".to_string())
             })?;
 
-            // Create server name for the connection
-            let server_name = format!("peer-{:x}", peer_id.0[0] as u32);
+            // Per-peer deterministic SNI for TLS 1.3 session ticket isolation.
+            let server_name = tls_server_name_for_peer(Some(peer_id));
 
             debug!(
                 "Attempting QUIC connection to candidate {} for peer {:?}",
@@ -15794,9 +15819,10 @@ impl NatTraversalEndpoint {
             ));
         }
 
-        // Attempt connection to the validated address
+        // Attempt connection to the validated address with per-peer SNI.
+        let server_name = tls_server_name_for_peer(Some(peer_id));
         let connecting = endpoint
-            .connect(candidate_address, "nat-traversal-peer")
+            .connect(candidate_address, &server_name)
             .map_err(|e| {
                 NatTraversalError::ConnectionFailed(format!("Failed to initiate connection: {e}"))
             })?;

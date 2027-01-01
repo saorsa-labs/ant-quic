@@ -35,6 +35,17 @@ pub struct MdnsSnapshot {
     pub discovered_peers: Vec<MdnsPeerRecord>,
 }
 
+impl MdnsSnapshot {
+    /// Return the pre-auth claimed `PeerId` of an eligible mDNS peer advertising `addr`, if any.
+    pub(crate) fn peer_id_for_addr(&self, addr: SocketAddr) -> Option<PeerId> {
+        self.discovered_peers.iter().find_map(|peer| {
+            (peer.eligible && peer.addresses.contains(&addr))
+                .then_some(peer.claimed_peer_id)
+                .flatten()
+        })
+    }
+}
+
 /// Queryable record for a discovered mDNS peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdnsPeerRecord {
@@ -1195,5 +1206,28 @@ mod tests {
             metadata.get("bootstrap_service").map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn test_snapshot_peer_id_for_addr_resolves_eligible_record() {
+        let local_peer_id = PeerId([0xaa; 32]);
+        let remote_peer_id = PeerId([0xbb; 32]);
+        let mut directory = base_directory(local_peer_id);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+        let addr = SocketAddr::new(ip, 9443);
+
+        let _ = directory.apply_resolved(resolved_service(
+            "peer-addr-lookup._ant-quic._udp.local.",
+            9443,
+            vec![ip],
+            &[
+                ("peer_id", &hex::encode(remote_peer_id.0)),
+                ("namespace", "workspace-a"),
+            ],
+        ));
+
+        let snapshot = directory.snapshot(true, false);
+        assert_eq!(snapshot.peer_id_for_addr(addr), Some(remote_peer_id));
+        assert_eq!(snapshot.peer_id_for_addr(SocketAddr::new(ip, 9999)), None);
     }
 }

@@ -2054,7 +2054,7 @@ pub struct P2pEndpoint {
     peer_event_channels: Arc<ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>>,
 
     /// Last live generation published for each peer.
-    peer_event_generations: Arc<ParkingRwLock<HashMap<PeerId, u64>>>,
+    peer_event_generations: Arc<ParkingRwLock<HashMap<PeerId, PeerGenerationHistory>>>,
 
     /// Circuit-breaker for coordinator peers (tracks failures by address).
     pub(crate) coordinator_health: Arc<crate::coordinator_health::CoordinatorHealth>,
@@ -3107,6 +3107,72 @@ impl Default for EndpointStats {
     }
 }
 
+/// Outcome of recording a newly-live connection generation for a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerGenerationTransition {
+    /// First live connection or reconnect after a clean close.
+    Established,
+    /// Replaced a currently-live generation while it was still active.
+    Replaced { previous: u64 },
+    /// Same generation already recorded as live (no-op).
+    Unchanged,
+}
+
+/// Per-peer lifecycle generation state distinguishing true live replacements
+/// from clean close followed by a normal reconnect.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerGenerationHistory {
+    live: Option<u64>,
+}
+
+impl PeerGenerationHistory {
+    pub(crate) fn record_live(&mut self, generation: u64) -> PeerGenerationTransition {
+        match self.live {
+            None => {
+                self.live = Some(generation);
+                PeerGenerationTransition::Established
+            }
+            Some(current) if current == generation => PeerGenerationTransition::Unchanged,
+            Some(current) => {
+                self.live = Some(generation);
+                PeerGenerationTransition::Replaced { previous: current }
+            }
+        }
+    }
+
+    pub(crate) fn mark_closed(&mut self, generation: u64) {
+        if self.live == Some(generation) {
+            self.live = None;
+        }
+    }
+
+    pub(crate) fn clear_live(&mut self) {
+        self.live = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> Option<u64> {
+        self.live
+    }
+}
+
+/// Whether an address-only dial should probe and abort when a proven-live
+/// direct connection already exists for the authenticated `PeerId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedundantDialPolicy {
+    /// Probe the exact existing connection via `probe_connection` (never
+    /// `probe_peer`). On answer, abort the newcomer before registration; on
+    /// probe failure/timeout, never close the existing link — proceed with
+    /// normal registration and let ADR-017's single-arbiter retirement converge.
+    ProbeAndAbortIfLive,
+    /// Deliberate replacement or relay-to-direct migration dial: register normally.
+    AllowSupersede,
+}
+
+/// Upper bound for the dialler-side `probe_connection` check on a redundant
+/// address-only dial before falling back to normal ADR-017 registration.
+const REDUNDANT_DIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Peer lifecycle events for a specific authenticated peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerLifecycleEvent {
@@ -3735,7 +3801,7 @@ async fn do_cleanup_connection(
     event_tx: &broadcast::Sender<P2pEvent>,
     peer_event_tx: &broadcast::Sender<(PeerId, PeerLifecycleEvent)>,
     peer_event_channels: &ParkingRwLock<HashMap<PeerId, broadcast::Sender<PeerLifecycleEvent>>>,
-    peer_event_generations: &ParkingRwLock<HashMap<PeerId, u64>>,
+    peer_event_generations: &ParkingRwLock<HashMap<PeerId, PeerGenerationHistory>>,
     ack_waiters: &ParkingRwLock<HashMap<usize, AckWaiterMap>>,
     peer_id: &PeerId,
     reason: DisconnectReason,
@@ -3801,10 +3867,9 @@ async fn do_cleanup_connection(
             },
         );
         fail_ack_waiters_for_connection(ack_waiters, snapshot.stable_id, close_reason);
-        // Keep the generation recorded in `peer_event_generations` so the next
-        // registration emits Replaced{old,new} when a replacement races the close.
-        // The entry will be overwritten when a new connection registers.
-        let _ = peer_event_generations;
+        if let Some(history) = peer_event_generations.write().get_mut(peer_id) {
+            history.mark_closed(snapshot.generation);
+        }
     }
 
     // Tear down all background readers for this peer. Cooperative cancel first
@@ -3837,6 +3902,11 @@ async fn do_cleanup_connection(
     };
     if removed {
         direct_path_statuses.write().remove(peer_id);
+        if !inner.is_peer_connected(peer_id)
+            && let Some(history) = peer_event_generations.write().get_mut(peer_id)
+        {
+            history.clear_live();
+        }
     }
     if removed {
         info!("Cleaned up connection for peer {:?}", peer_id);
@@ -5003,6 +5073,25 @@ impl P2pEndpoint {
         self.connect_orchestrated(None, vec![addr]).await
     }
 
+    /// Test-only: connect to `addr` bypassing address-only redundant-dial abort
+    /// so ADR-017 and lifecycle supersede tests can deliberately open a second
+    /// same-initiator connection while the first is live.
+    #[doc(hidden)]
+    pub async fn connect_addr_replacing_for_testing(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<PeerConnection, EndpointError> {
+        let connection = self.attempt_direct_handshake(addr).await?;
+        self.finalize_direct_connection_with_policy(
+            connection,
+            addr,
+            None,
+            &HashMap::new(),
+            RedundantDialPolicy::AllowSupersede,
+        )
+        .await
+    }
+
     /// Drop `connected_peers` entries at `addrs` whose connection is no longer
     /// routable, releasing their live counters under the same write lock.
     async fn evict_stale_peers_at(&self, addrs: &[SocketAddr]) {
@@ -5038,30 +5127,14 @@ impl P2pEndpoint {
             return Err(EndpointError::ShuttingDown);
         }
 
-        // Dedup check: if we already have a live connection to this address, return it.
-        // This prevents creating duplicate connections when connect_addr() is called
-        // multiple times to the same target (e.g. during reconnect loops).
-        {
-            let peers = self.connected_peers.read().await;
-            for existing in peers.values() {
-                if existing.remote_addr == TransportAddr::Udp(addr) {
-                    // Verify the underlying QUIC connection is still alive
-                    if let Some(peer_id) = peers
-                        .iter()
-                        .find(|(_, p)| p.remote_addr == TransportAddr::Udp(addr))
-                        .map(|(id, _)| *id)
-                    {
-                        if self.inner.is_peer_connected(&peer_id) {
-                            info!(
-                                "connect: reusing existing live connection to {} (peer {:?})",
-                                addr, peer_id
-                            );
-                            return Ok(Some(existing.clone()));
-                        }
-                    }
-                    break;
-                }
-            }
+        // Dedup check: if we already have a live connection to this address or
+        // to a known peer ID that owns this address, return it before dialing.
+        if let Some(existing) = self.find_live_connection_for_addrs(&[addr]).await {
+            info!(
+                "connect: reusing existing live connection to {} (peer {:?})",
+                addr, existing.peer_id
+            );
+            return Ok(Some(existing));
         }
 
         // If a dead connection was found, is_peer_connected() already cleaned it up.
@@ -5075,6 +5148,14 @@ impl P2pEndpoint {
         &self,
         addr: SocketAddr,
     ) -> Result<crate::high_level::Connection, EndpointError> {
+        self.attempt_direct_handshake_for_peer(addr, None).await
+    }
+
+    pub(super) async fn attempt_direct_handshake_for_peer(
+        &self,
+        addr: SocketAddr,
+        expected_peer_id: Option<PeerId>,
+    ) -> Result<crate::high_level::Connection, EndpointError> {
         info!("Connecting directly to {}", addr);
 
         let endpoint = self
@@ -5082,8 +5163,9 @@ impl P2pEndpoint {
             .get_endpoint()
             .ok_or_else(|| EndpointError::Config("QUIC endpoint not available".to_string()))?;
 
+        let server_name = crate::nat_traversal_api::tls_server_name_for_peer(expected_peer_id);
         let connecting = endpoint
-            .connect(addr, "peer")
+            .connect(addr, &server_name)
             .map_err(|e| EndpointError::Connection(e.to_string()))?;
 
         // Enforce a hard timeout on the QUIC handshake to prevent the 76s hang
@@ -5119,7 +5201,13 @@ impl P2pEndpoint {
             return Ok(existing);
         }
 
-        let connection = self.attempt_direct_handshake(addr).await?;
+        let sni_peer_id = match hint_peer_id {
+            Some(peer_id) => Some(peer_id),
+            None => self.known_peer_id_for_addr(addr).await,
+        };
+        let connection = self
+            .attempt_direct_handshake_for_peer(addr, sni_peer_id)
+            .await?;
         self.finalize_direct_connection(connection, addr, hint_peer_id)
             .await
     }
@@ -5486,19 +5574,147 @@ impl P2pEndpoint {
         }
     }
 
-    async fn find_live_connection_for_addrs(&self, addrs: &[SocketAddr]) -> Option<PeerConnection> {
-        let peers = self.connected_peers.read().await;
+    /// Resolve a known non-synthetic `PeerId` associated with `addr` from
+    /// live connections, authenticated peer hints, mDNS records, or the
+    /// bootstrap cache. Used for pre-dial dedupe and per-peer TLS SNI hints.
+    pub(super) async fn known_peer_id_for_addr(&self, addr: SocketAddr) -> Option<PeerId> {
+        let normalized = normalize_socket_addr(addr);
+        {
+            let peers = self.connected_peers.read().await;
+            if let Some(peer_id) = peers.iter().find_map(|(id, conn)| {
+                conn.remote_addr
+                    .as_socket_addr()
+                    .is_some_and(|remote| normalize_socket_addr(remote) == normalized)
+                    .then_some(*id)
+                    .filter(|id| !is_synthetic_peer_id(id))
+            }) {
+                return Some(peer_id);
+            }
+        }
+        {
+            let hints = self.peer_hint_records.read().await;
+            if let Some(peer_id) = hints.iter().find_map(|(id, record)| {
+                (!is_synthetic_peer_id(id)
+                    && record
+                        .addrs
+                        .iter()
+                        .any(|candidate| normalize_socket_addr(*candidate) == normalized))
+                .then_some(*id)
+            }) {
+                return Some(peer_id);
+            }
+        }
+        if let Some(peer_id) = self
+            .mdns_state
+            .read()
+            .peer_id_for_addr(addr)
+            .or_else(|| self.mdns_state.read().peer_id_for_addr(normalized))
+            .filter(|id| !is_synthetic_peer_id(id))
+        {
+            return Some(peer_id);
+        }
+        self.bootstrap_cache
+            .all_peers()
+            .await
+            .into_iter()
+            .find_map(|peer| {
+                (!is_synthetic_peer_id(&peer.peer_id)
+                    && peer
+                        .addresses
+                        .iter()
+                        .any(|candidate| normalize_socket_addr(*candidate) == normalized))
+                .then_some(peer.peer_id)
+            })
+    }
+
+    async fn known_peer_id_for_addrs(&self, addrs: &[SocketAddr]) -> Option<PeerId> {
         for addr in addrs {
-            if let Some((existing_peer_id, existing)) = peers
+            if let Some(peer_id) = self.known_peer_id_for_addr(*addr).await {
+                return Some(peer_id);
+            }
+        }
+        None
+    }
+
+    async fn find_live_connection_for_addrs(&self, addrs: &[SocketAddr]) -> Option<PeerConnection> {
+        let connected_snapshot: Vec<(PeerId, PeerConnection)> = {
+            let peers = self.connected_peers.read().await;
+            for addr in addrs {
+                let normalized = normalize_socket_addr(*addr);
+                if let Some((existing_peer_id, existing)) = peers
+                    .iter()
+                    .find(|(_, p)| {
+                        p.remote_addr == TransportAddr::Udp(*addr)
+                            || p.remote_addr
+                                .as_socket_addr()
+                                .is_some_and(|remote| normalize_socket_addr(remote) == normalized)
+                    })
+                    .map(|(id, conn)| (*id, conn.clone()))
+                {
+                    if self.inner.is_peer_connected(&existing_peer_id) {
+                        return Some(existing);
+                    }
+                }
+            }
+            peers
                 .iter()
-                .find(|(_, p)| p.remote_addr == TransportAddr::Udp(*addr))
+                .filter(|(id, _)| !is_synthetic_peer_id(id))
                 .map(|(id, conn)| (*id, conn.clone()))
-            {
-                if self.inner.is_peer_connected(&existing_peer_id) {
-                    return Some(existing);
+                .collect()
+        };
+
+        if connected_snapshot.is_empty() || addrs.is_empty() {
+            return None;
+        }
+
+        let normalized_targets: Vec<SocketAddr> =
+            addrs.iter().copied().map(normalize_socket_addr).collect();
+
+        // Check authenticated peer hints for any already-connected peer owning one of `addrs`.
+        {
+            let hints = self.peer_hint_records.read().await;
+            for (peer_id, existing) in &connected_snapshot {
+                if let Some(record) = hints.get(peer_id)
+                    && record.addrs.iter().any(|candidate| {
+                        normalized_targets.contains(&normalize_socket_addr(*candidate))
+                    })
+                    && self.inner.is_peer_connected(peer_id)
+                {
+                    return Some(existing.clone());
                 }
             }
         }
+
+        // Check eligible mDNS records claiming an already-connected peer ID at one of `addrs`.
+        {
+            let mdns = self.mdns_state.read();
+            for addr in addrs
+                .iter()
+                .copied()
+                .chain(normalized_targets.iter().copied())
+            {
+                if let Some(claimed_id) = mdns.peer_id_for_addr(addr)
+                    && let Some((_, existing)) =
+                        connected_snapshot.iter().find(|(id, _)| *id == claimed_id)
+                    && self.inner.is_peer_connected(&claimed_id)
+                {
+                    return Some(existing.clone());
+                }
+            }
+        }
+
+        // Check bootstrap cache addresses for already-connected peers.
+        for (peer_id, existing) in &connected_snapshot {
+            if let Some(cached) = self.bootstrap_cache.get(peer_id).await
+                && cached.addresses.iter().any(|candidate| {
+                    normalized_targets.contains(&normalize_socket_addr(*candidate))
+                })
+                && self.inner.is_peer_connected(peer_id)
+            {
+                return Some(existing.clone());
+            }
+        }
+
         None
     }
 
@@ -5544,23 +5760,14 @@ impl P2pEndpoint {
             }
         }
 
-        if !is_simple_address_only {
-            let peers = self.connected_peers.read().await;
-            for addr in &explicit_addrs {
-                if let Some((existing_peer_id, existing)) = peers
-                    .iter()
-                    .find(|(_, p)| p.remote_addr == TransportAddr::Udp(*addr))
-                    .map(|(id, conn)| (*id, conn.clone()))
-                {
-                    if self.inner.is_peer_connected(&existing_peer_id) {
-                        info!(
-                            "connect_orchestrated: reusing existing live connection to {} (peer {:?})",
-                            addr, existing_peer_id
-                        );
-                        return Ok(existing);
-                    }
-                }
-            }
+        if !is_simple_address_only
+            && let Some(existing) = self.find_live_connection_for_addrs(&explicit_addrs).await
+        {
+            info!(
+                "connect_orchestrated: reusing existing live connection (peer {:?})",
+                existing.peer_id
+            );
+            return Ok(existing);
         }
 
         if !is_simple_address_only {
@@ -5970,6 +6177,10 @@ impl P2pEndpoint {
         } else {
             (HappyEyeballsConfig::default(), None)
         };
+        let sni_peer_id = match peer_id {
+            Some(id) => Some(id),
+            None => self.known_peer_id_for_addrs(&direct_candidate_addrs).await,
+        };
         let endpoint = self.clone();
         self.race_dual_stack_and_finalize_with_nat64(
             &direct_candidate_addrs,
@@ -5982,7 +6193,7 @@ impl P2pEndpoint {
                 let endpoint = endpoint.clone();
                 async move {
                     endpoint
-                        .attempt_direct_handshake(addr)
+                        .attempt_direct_handshake_for_peer(addr, sni_peer_id)
                         .await
                         .map(PendingDirectConnection::new)
                         .map_err(|e| e.to_string())
@@ -6471,9 +6682,12 @@ impl P2pEndpoint {
     ) -> Result<PeerConnection, EndpointError> {
         let peer_id = relayed_peer.peer_id;
         let deadline = Instant::now() + budget;
-        let connection = timeout(budget, self.attempt_direct_handshake(candidate))
-            .await
-            .map_err(|_| EndpointError::Timeout)??;
+        let connection = timeout(
+            budget,
+            self.attempt_direct_handshake_for_peer(candidate, Some(peer_id)),
+        )
+        .await
+        .map_err(|_| EndpointError::Timeout)??;
         if connection.stable_id() == relayed.stable_id() {
             return Err(EndpointError::Connection(
                 "direct probe returned the relayed connection".to_string(),
@@ -6494,7 +6708,13 @@ impl P2pEndpoint {
         }
 
         let upgraded = self
-            .finalize_direct_connection(connection.clone(), candidate, Some(peer_id))
+            .finalize_direct_connection_with_policy(
+                connection.clone(),
+                candidate,
+                Some(peer_id),
+                &HashMap::new(),
+                RedundantDialPolicy::AllowSupersede,
+            )
             .await?;
         let registered = self
             .inner
@@ -7483,14 +7703,21 @@ impl P2pEndpoint {
 
                     let addrs = direct_addresses.clone();
                     let expected_peer = peer_id.filter(|id| !is_synthetic_peer_id(id));
+                    let sni_peer_id = match expected_peer {
+                        Some(id) => Some(id),
+                        None => self.known_peer_id_for_addrs(&addrs).await,
+                    };
+                    let server_name =
+                        crate::nat_traversal_api::tls_server_name_for_peer(sni_peer_id);
                     let direct_race = async {
                         happy_eyeballs::race_connect(&addrs, &he_config, |addr| {
                             let ep = quic_endpoint.clone();
+                            let server_name = server_name.clone();
                             #[cfg(all(test, feature = "network-discovery"))]
                             let gate = self.late_direct_gate.lock().clone();
                             async move {
                                 let connecting = ep
-                                    .connect(addr, "peer")
+                                    .connect(addr, &server_name)
                                     .map_err(|e| format!("connect error: {e}"))?;
                                 #[cfg(all(test, feature = "network-discovery"))]
                                 let connecting = async move {
@@ -8101,6 +8328,24 @@ impl P2pEndpoint {
         hint_peer_id: Option<PeerId>,
         nat64_reverse_map: &HashMap<SocketAddr, SocketAddr>,
     ) -> Result<PeerConnection, EndpointError> {
+        self.finalize_direct_connection_with_policy(
+            connection,
+            addr,
+            hint_peer_id,
+            nat64_reverse_map,
+            RedundantDialPolicy::ProbeAndAbortIfLive,
+        )
+        .await
+    }
+
+    async fn finalize_direct_connection_with_policy(
+        &self,
+        connection: crate::high_level::Connection,
+        addr: SocketAddr,
+        hint_peer_id: Option<PeerId>,
+        nat64_reverse_map: &HashMap<SocketAddr, SocketAddr>,
+        redial_policy: RedundantDialPolicy,
+    ) -> Result<PeerConnection, EndpointError> {
         let wire_addr = connection.remote_address();
         // Extract authenticated peer ID from TLS, or derive from address/hint
         let peer_id = self
@@ -8109,6 +8354,56 @@ impl P2pEndpoint {
             .await
             .or(hint_peer_id)
             .unwrap_or_else(|| peer_id_from_socket_addr(addr));
+
+        // Dialler-side redundant address-only dial guard (ADR-017 compliant):
+        // if an address-only dial authenticates a peer we already have an open
+        // direct link to, probe that exact existing connection via
+        // `probe_connection` (never `probe_peer`). On answer, abort the
+        // redundant newcomer BEFORE registering it so no generation churn
+        // occurs. On failure or timeout, NEVER close the existing connection;
+        // register the newcomer and let ADR-017's single-arbiter retirement
+        // converge safely.
+        if redial_policy == RedundantDialPolicy::ProbeAndAbortIfLive
+            && hint_peer_id.is_none()
+            && !is_synthetic_peer_id(&peer_id)
+            && let Some(existing_conn) = self.inner.peek_live_connection(&peer_id)
+            && existing_conn.stable_id() != connection.stable_id()
+        {
+            let existing_peer = self.connected_peers.read().await.get(&peer_id).cloned();
+            let existing_is_direct = existing_peer
+                .as_ref()
+                .is_some_and(|p| matches!(p.traversal_method, TraversalMethod::Direct));
+            if existing_is_direct {
+                match self
+                    .probe_connection(&peer_id, &existing_conn, REDUNDANT_DIAL_PROBE_TIMEOUT)
+                    .await
+                {
+                    Ok(rtt) => {
+                        info!(
+                            peer_id = ?peer_id,
+                            new_addr = %addr,
+                            existing_stable_id = existing_conn.stable_id(),
+                            probe_rtt_ms = rtt.as_millis() as u64,
+                            "aborting redundant address-only dial before registration: existing direct connection answered probe"
+                        );
+                        connection
+                            .close(crate::VarInt::from_u32(0), b"redundant_dial_existing_live");
+                        if let Some(existing_peer) = existing_peer {
+                            return Ok(existing_peer);
+                        }
+                    }
+                    Err(err) => {
+                        debug!(
+                            peer_id = ?peer_id,
+                            new_addr = %addr,
+                            existing_stable_id = existing_conn.stable_id(),
+                            error = %err,
+                            "existing direct connection did not answer probe; proceeding with ADR-017 registration"
+                        );
+                    }
+                }
+            }
+        }
 
         // Store in NAT traversal layer
         let registration = self
@@ -8655,8 +8950,13 @@ impl P2pEndpoint {
 
         // Step 2: Connect to target through the sole unified endpoint on
         // SocketSlotId::VIRTUAL (automatically selected for synthetic ULA targets).
+        let relay_sni_peer = match hint_peer_id {
+            Some(peer_id) => Some(peer_id),
+            None => self.known_peer_id_for_addr(target).await,
+        };
+        let server_name = crate::nat_traversal_api::tls_server_name_for_peer(relay_sni_peer);
         let connecting = unified_endpoint
-            .connect(synthetic_target, "peer")
+            .connect(synthetic_target, &server_name)
             .map_err(|e| {
                 EndpointError::Connection(format!("Failed to initiate relay connection: {}", e))
             })?;
@@ -9752,31 +10052,35 @@ impl P2pEndpoint {
             let mut spawn_watcher = false;
             let lifecycle_events = {
                 let mut generations = self.peer_event_generations.write();
-                match generations.insert(peer_conn.peer_id, snapshot.generation) {
-                    None => {
+                match generations
+                    .entry(peer_conn.peer_id)
+                    .or_default()
+                    .record_live(snapshot.generation)
+                {
+                    PeerGenerationTransition::Established => {
                         spawn_watcher = true;
                         vec![PeerLifecycleEvent::Established {
                             generation: snapshot.generation,
                         }]
                     }
-                    Some(previous_generation) if previous_generation != snapshot.generation => {
+                    PeerGenerationTransition::Replaced { previous } => {
                         spawn_watcher = true;
                         vec![
                             PeerLifecycleEvent::Replaced {
-                                old_generation: previous_generation,
+                                old_generation: previous,
                                 new_generation: snapshot.generation,
                             },
                             PeerLifecycleEvent::Closing {
-                                generation: previous_generation,
+                                generation: previous,
                                 reason: ConnectionCloseReason::Superseded,
                             },
                             PeerLifecycleEvent::Closed {
-                                generation: previous_generation,
+                                generation: previous,
                                 reason: ConnectionCloseReason::Superseded,
                             },
                         ]
                     }
-                    Some(_) => Vec::new(),
+                    PeerGenerationTransition::Unchanged => Vec::new(),
                 }
             };
 
@@ -10020,6 +10324,9 @@ impl P2pEndpoint {
             },
         );
         fail_ack_waiters_for_connection(self.ack_waiters.as_ref(), stable_id, close_reason);
+        if let Some(history) = self.peer_event_generations.write().get_mut(peer_id) {
+            history.mark_closed(snapshot.generation);
+        }
 
         do_cleanup_connection(
             &*self.connected_peers,
@@ -12869,12 +13176,16 @@ impl P2pEndpoint {
             .filter_map(|record| record.mdns_peer.clone())
             .collect::<Vec<_>>();
         let mut connected_udp_addrs = std::collections::HashSet::new();
+        let mut connected_peer_ids = std::collections::HashSet::new();
 
         for addr in &static_known_peers {
             // Use connect_transport for all statically configured transport-capable addresses
             match self.connect_transport(addr, None).await {
-                Ok(_) => {
+                Ok(conn) => {
                     connected += 1;
+                    if !is_synthetic_peer_id(&conn.peer_id) {
+                        connected_peer_ids.insert(conn.peer_id);
+                    }
                     if let Some(socket_addr) = addr.as_socket_addr() {
                         connected_udp_addrs.insert(socket_addr);
                     }
@@ -12892,8 +13203,11 @@ impl P2pEndpoint {
             }
 
             match self.connect_addr(*addr).await {
-                Ok(_) => {
+                Ok(conn) => {
                     connected += 1;
+                    if !is_synthetic_peer_id(&conn.peer_id) {
+                        connected_peer_ids.insert(conn.peer_id);
+                    }
                     connected_udp_addrs.insert(*addr);
                     info!("Connected to manual known peer {}", addr);
                 }
@@ -12909,8 +13223,11 @@ impl P2pEndpoint {
             }
 
             match self.connect_addr(*addr).await {
-                Ok(_) => {
+                Ok(conn) => {
                     connected += 1;
+                    if !is_synthetic_peer_id(&conn.peer_id) {
+                        connected_peer_ids.insert(conn.peer_id);
+                    }
                     connected_udp_addrs.insert(*addr);
                     info!("Connected to runtime known peer {}", addr);
                 }
@@ -12925,6 +13242,13 @@ impl P2pEndpoint {
                 .addresses
                 .iter()
                 .all(|addr| connected_udp_addrs.contains(addr))
+                || peer
+                    .claimed_peer_id
+                    .filter(|id| !is_synthetic_peer_id(id))
+                    .is_some_and(|claimed_id| {
+                        connected_peer_ids.contains(&claimed_id)
+                            || self.inner.is_peer_connected(&claimed_id)
+                    })
             {
                 continue;
             }
@@ -13562,23 +13886,45 @@ impl P2pEndpoint {
             return;
         }
 
+        if peer
+            .claimed_peer_id
+            .filter(|id| !is_synthetic_peer_id(id))
+            .is_some_and(|claimed_id| self.inner.is_peer_connected(&claimed_id))
+        {
+            debug!(
+                fullname = %peer.fullname,
+                claimed_peer_id = ?peer.claimed_peer_id,
+                "skipping mDNS auto-connect: already connected to claimed peer ID"
+            );
+            return;
+        }
+
+        let inflight_key = match peer.claimed_peer_id.filter(|id| !is_synthetic_peer_id(id)) {
+            Some(peer_id) => format!("peer:{}", hex::encode(peer_id.0)),
+            None => peer.fullname.clone(),
+        };
+
         {
             let mut inflight = self.mdns_auto_connect_inflight.write();
-            if !inflight.insert(peer.fullname.clone()) {
+            if !inflight.insert(inflight_key.clone()) {
                 return;
             }
         }
 
         let endpoint = self.clone();
         tokio::spawn(async move {
-            let fullname = peer.fullname.clone();
             let addresses = peer.addresses.clone();
 
-            if endpoint
-                .find_live_connection_for_addrs(&addresses)
-                .await
-                .is_none()
-            {
+            let already_connected = peer
+                .claimed_peer_id
+                .filter(|id| !is_synthetic_peer_id(id))
+                .is_some_and(|claimed_id| endpoint.inner.is_peer_connected(&claimed_id))
+                || endpoint
+                    .find_live_connection_for_addrs(&addresses)
+                    .await
+                    .is_some();
+
+            if !already_connected {
                 if let Err(e) = endpoint.event_tx.send(P2pEvent::MdnsAutoConnectAttempted {
                     peer: peer.clone(),
                     addresses: addresses.clone(),
@@ -13611,7 +13957,7 @@ impl P2pEndpoint {
             endpoint
                 .mdns_auto_connect_inflight
                 .write()
-                .remove(&fullname);
+                .remove(&inflight_key);
         });
     }
 
@@ -14966,6 +15312,11 @@ impl P2pEndpoint {
                                             reason: close_reason,
                                         },
                                     );
+                                    if let Some(history) =
+                                        peer_event_generations.write().get_mut(&peer_id)
+                                    {
+                                        history.mark_closed(snapshot.generation);
+                                    }
                                 }
                                 crate::connection_lifecycle::ConnectionLifecycleState::Retiring { .. }
                                 | crate::connection_lifecycle::ConnectionLifecycleState::Closing { .. }
@@ -15044,10 +15395,10 @@ impl P2pEndpoint {
                                 conn_stable_id,
                                 close_reason,
                             );
-                            // Retain the generation in `peer_event_generations` so a
-                            // replacement connection racing this close still sees the
-                            // prior generation and emits Replaced{old,new}. The next
-                            // register_connected_peer overwrites the entry.
+                            if let Some(history) = peer_event_generations.write().get_mut(&peer_id)
+                            {
+                                history.mark_closed(generation);
+                            }
 
                             if !last_reader {
                                 debug!(
@@ -27422,10 +27773,13 @@ mod tests {
                 let a_c1 = wait_for_winner(&a, &b_peer, "A's C1", |_| true).await;
                 let b_c1 = wait_for_winner(&b, &a_peer, "B's C1", |_| true).await;
                 wait_for_reader(&b, &a_peer, b_c1.stable_id(), "B's reader on C1").await;
-                tokio::time::timeout(Duration::from_secs(10), a.connect_addr(shim_addr(&b2)))
-                    .await
-                    .expect("C2 connect timeout")
-                    .expect("C2 connect");
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    a.connect_addr_replacing_for_testing(shim_addr(&b2)),
+                )
+                .await
+                .expect("C2 connect timeout")
+                .expect("C2 connect");
                 let a_c2 = wait_for_winner(&a, &b_peer, "C2 supersedes C1 at A", |connection| {
                     connection.stable_id() != a_c1.stable_id()
                 })
@@ -28402,10 +28756,13 @@ mod tests {
                 wait_for_reader(&a, &b_peer, a_h.stable_id(), "A's reader on H").await;
                 let b_h = wait_for_winner(&b, &a_peer, "B's H", |_| true).await;
                 wait_for_reader(&b, &a_peer, b_h.stable_id(), "B's reader on H").await;
-                tokio::time::timeout(Duration::from_secs(10), a.connect_addr(shim_addr(&b2)))
-                    .await
-                    .expect("C2 connect timeout")
-                    .expect("C2 connect");
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    a.connect_addr_replacing_for_testing(shim_addr(&b2)),
+                )
+                .await
+                .expect("C2 connect timeout")
+                .expect("C2 connect");
                 let a_c2 = wait_for_winner(&a, &b_peer, "C2 supersedes H at A", |connection| {
                     connection.stable_id() != a_h.stable_id()
                 })
@@ -28661,10 +29018,13 @@ mod tests {
                     hold.wait_until_parked(Duration::from_secs(10)).await,
                     "fixture: B holds the CONNECT-UDP response"
                 );
-                tokio::time::timeout(Duration::from_secs(10), a.connect_addr(shim_addr(&b2)))
-                    .await
-                    .expect("C2 connect timeout")
-                    .expect("C2 connect");
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    a.connect_addr_replacing_for_testing(shim_addr(&b2)),
+                )
+                .await
+                .expect("C2 connect timeout")
+                .expect("C2 connect");
                 wait_for_winner(&a, &b_peer, "C2 supersedes L at A", |connection| {
                     connection.stable_id() != a_l.stable_id()
                 })
@@ -29572,6 +29932,526 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(5), accept_task).await;
             dialer.shutdown().await;
             server.shutdown().await;
+        }
+    }
+
+    mod p1_conn_dedupe_and_sni {
+        use super::*;
+
+        #[test]
+        fn peer_generation_history_mark_closed_clears_live_and_avoids_false_replaced() {
+            let mut history = PeerGenerationHistory::default();
+            assert_eq!(history.live(), None);
+
+            // Initial connection -> Established.
+            assert_eq!(
+                history.record_live(1),
+                PeerGenerationTransition::Established
+            );
+            assert_eq!(history.live(), Some(1));
+
+            // Re-recording the same live generation is a no-op.
+            assert_eq!(history.record_live(1), PeerGenerationTransition::Unchanged);
+            assert_eq!(history.live(), Some(1));
+
+            // Replacing a currently-live generation -> Replaced.
+            assert_eq!(
+                history.record_live(2),
+                PeerGenerationTransition::Replaced { previous: 1 }
+            );
+            assert_eq!(history.live(), Some(2));
+
+            // Stale close of generation 1 must NOT clear the active generation 2.
+            history.mark_closed(1);
+            assert_eq!(history.live(), Some(2));
+
+            // Clean close of the active generation 2 clears `live`.
+            history.mark_closed(2);
+            assert_eq!(history.live(), None);
+
+            // Normal reconnect after clean close emits Established, NOT Replaced.
+            assert_eq!(
+                history.record_live(3),
+                PeerGenerationTransition::Established
+            );
+            assert_eq!(history.live(), Some(3));
+
+            // Unroutable cleanup (`clear_live`) + repromotion of an older generation.
+            history.clear_live();
+            assert_eq!(history.live(), None);
+            assert_eq!(
+                history.record_live(1),
+                PeerGenerationTransition::Established
+            );
+            assert_eq!(history.live(), Some(1));
+        }
+
+        #[test]
+        fn tls_server_name_for_peer_is_deterministic_valid_and_disables_early_data() {
+            use rustls::pki_types::ServerName;
+
+            assert_eq!(
+                crate::nat_traversal_api::tls_server_name_for_peer(None),
+                "peer"
+            );
+
+            let synthetic = peer_id_from_socket_addr("127.0.0.1:9000".parse().unwrap());
+            assert_eq!(
+                crate::nat_traversal_api::tls_server_name_for_peer(Some(synthetic)),
+                "peer"
+            );
+
+            let peer_a = PeerId([0x11; 32]);
+            let peer_b = PeerId([0x22; 32]);
+            let sni_a1 = crate::nat_traversal_api::tls_server_name_for_peer(Some(peer_a));
+            let sni_a2 = crate::nat_traversal_api::tls_server_name_for_peer(Some(peer_a));
+            let sni_b = crate::nat_traversal_api::tls_server_name_for_peer(Some(peer_b));
+
+            assert_eq!(sni_a1, sni_a2, "per-peer SNI must be deterministic");
+            assert_ne!(sni_a1, sni_b, "distinct peers must not share an SNI slot");
+            assert_ne!(sni_a1, "peer");
+            assert!(sni_a1.len() <= 253);
+            assert!(
+                sni_a1
+                    .split('.')
+                    .all(|label| !label.is_empty() && label.len() <= 63)
+            );
+            assert!(
+                ServerName::try_from(sni_a1.as_str()).is_ok(),
+                "per-peer SNI must be a valid rustls DNS ServerName: {sni_a1}"
+            );
+            assert!(
+                ServerName::try_from(sni_b.as_str()).is_ok(),
+                "per-peer SNI must be a valid rustls DNS ServerName: {sni_b}"
+            );
+
+            // Verify RPK client config keeps 0-RTT early data disabled.
+            let client_cfg = crate::crypto::raw_public_keys::RawPublicKeyConfigBuilder::new()
+                .allow_any_key()
+                .build_client_config()
+                .expect("RPK client config");
+            assert!(
+                !client_cfg.enable_early_data,
+                "P2P RPK client config must keep 0-RTT early data disabled"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_clean_disconnect_then_reconnect_emits_established_not_replaced() {
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b"),
+            )
+            .await
+            .expect("endpoint b");
+
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let b_accept = tokio::spawn({
+                let b = b.clone();
+                async move { while b.accept().await.is_some() {} }
+            });
+
+            let mut a_events = a.subscribe_peer_events(&b_id);
+
+            // Initial connect using per-peer SNI via connect_peer_with_addrs.
+            let first = tokio::time::timeout(
+                Duration::from_secs(10),
+                a.connect_peer_with_addrs(b_id, vec![b_addr]),
+            )
+            .await
+            .expect("first connect timeout")
+            .expect("first connect");
+            assert_eq!(first.peer_id, b_id);
+
+            let mut seen = Vec::new();
+            let g1 = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(ev) = a_events.recv().await {
+                        seen.push(ev.clone());
+                        if let PeerLifecycleEvent::Established { generation } = ev {
+                            break generation;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("first Established");
+
+            // Clean disconnect.
+            a.disconnect(&b_id).await.expect("disconnect");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(ev) = a_events.recv().await {
+                        seen.push(ev.clone());
+                        if matches!(
+                            ev,
+                            PeerLifecycleEvent::Closed { generation, .. } if generation == g1
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("Closed after disconnect");
+
+            // Reconnect to the same peer (exercises per-peer SNI ticket reuse + full peer auth).
+            let second = tokio::time::timeout(
+                Duration::from_secs(10),
+                a.connect_peer_with_addrs(b_id, vec![b_addr]),
+            )
+            .await
+            .expect("reconnect timeout")
+            .expect("reconnect");
+            assert_eq!(second.peer_id, b_id);
+
+            let g2 = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(ev) = a_events.recv().await {
+                        seen.push(ev.clone());
+                        if let PeerLifecycleEvent::Established { generation } = ev
+                            && generation != g1
+                        {
+                            break generation;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("second Established after clean close");
+            assert!(g2 > g1);
+            assert!(
+                !seen
+                    .iter()
+                    .any(|ev| matches!(ev, PeerLifecycleEvent::Replaced { .. })),
+                "clean close + reconnect must not emit Replaced; saw {seen:?}"
+            );
+
+            a.shutdown().await;
+            b.shutdown().await;
+            b_accept.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_mdns_dedupes_by_claimed_peer_id_on_different_address() {
+            let node_b = crate::Node::bind(SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0,
+            ))
+            .await
+            .expect("node_b bind");
+            let addr_b = localhost_addr(node_b.local_addr().expect("node_b addr"));
+            let b_id = node_b.peer_id();
+            let b_accept = tokio::spawn({
+                let node = node_b.clone();
+                async move { while node.accept().await.is_some() {} }
+            });
+
+            let endpoint_a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .port_mapping_enabled(false)
+                    .mdns(crate::unified_config::MdnsConfig {
+                        enabled: true,
+                        service: Some("ant-quic".to_string()),
+                        namespace: Some("workspace-a".to_string()),
+                        mode: crate::unified_config::MdnsMode::BrowseOnly,
+                        auto_connect: crate::unified_config::AutoConnectPolicy::Enabled,
+                        metadata: std::collections::BTreeMap::new(),
+                    })
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint_a bind");
+
+            // Establish live connection to node_b on addr_b.
+            tokio::time::timeout(Duration::from_secs(10), endpoint_a.connect_addr(addr_b))
+                .await
+                .expect("connect timeout")
+                .expect("connect");
+            let before_stable_id = endpoint_a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("live conn")
+                .stable_id();
+
+            let mut events = endpoint_a.subscribe();
+            let mut lifecycle = endpoint_a.subscribe_peer_events(&b_id);
+
+            // mDNS now advertises node_b's claimed_peer_id on a DIFFERENT address.
+            let alternate_addr: SocketAddr = "192.0.2.99:9999".parse().unwrap();
+            endpoint_a.apply_mdns_runtime_event(MdnsRuntimeEvent::PeerEligible(mdns_peer_record(
+                alternate_addr,
+                b_id,
+            )));
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            let collected = collect_broadcast_events(&mut events);
+            assert!(
+                !collected
+                    .iter()
+                    .any(|ev| matches!(ev, P2pEvent::MdnsAutoConnectAttempted { .. })),
+                "mDNS must skip auto-connect when claimed_peer_id is already connected; events={collected:?}"
+            );
+            while let Ok(ev) = lifecycle.try_recv() {
+                assert!(
+                    !matches!(ev, PeerLifecycleEvent::Replaced { .. }),
+                    "mDNS peer-ID dedupe must not emit Replaced: {ev:?}"
+                );
+            }
+            let after_stable_id = endpoint_a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("live conn")
+                .stable_id();
+            assert_eq!(before_stable_id, after_stable_id);
+
+            endpoint_a.shutdown().await;
+            node_b.shutdown().await;
+            b_accept.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_dialler_side_probe_connection_aborts_redundant_address_only_dial() {
+            let (b_pub, b_sec) = crate::generate_ml_dsa_keypair().expect("keypair");
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b1 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub.clone(), b_sec.clone())
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b1"),
+            )
+            .await
+            .expect("endpoint b1");
+            let b2 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub, b_sec)
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b2"),
+            )
+            .await
+            .expect("endpoint b2");
+
+            let b_id = b1.peer_id();
+            assert_eq!(b2.peer_id(), b_id);
+            let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
+            let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
+
+            let accept_b1 = tokio::spawn({
+                let b1 = b1.clone();
+                async move { while b1.accept().await.is_some() {} }
+            });
+            let accept_b2 = tokio::spawn({
+                let b2 = b2.clone();
+                async move { while b2.accept().await.is_some() {} }
+            });
+
+            // Establish live C1 to b1 and ensure b1's reader is running.
+            let c1_peer = tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b1_addr))
+                .await
+                .expect("c1 connect timeout")
+                .expect("c1 connect");
+            let c1_stable = a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("c1 live")
+                .stable_id();
+            let a_id = a.peer_id();
+            // Confirm b1 accepted C1 and has a live reader.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("b1 accept c1");
+
+            let mut a_lifecycle = a.subscribe_peer_events(&b_id);
+
+            // Address-only dial to b2_addr (unknown to hints/mDNS/cache). Because C1
+            // answers `probe_connection`, A must abort C2 before registration and
+            // keep C1 untouched with zero Replaced events.
+            let reused = tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b2_addr))
+                .await
+                .expect("redundant connect_addr timeout")
+                .expect("redundant connect_addr");
+            assert_eq!(reused.peer_id, b_id);
+            assert_eq!(reused.remote_addr, c1_peer.remote_addr);
+            assert_eq!(
+                a.get_quic_connection(&b_id)
+                    .expect("lookup")
+                    .expect("still live")
+                    .stable_id(),
+                c1_stable,
+                "dialler must keep existing proven-live C1 instead of replacing it"
+            );
+            while let Ok(ev) = a_lifecycle.try_recv() {
+                assert!(
+                    !matches!(ev, PeerLifecycleEvent::Replaced { .. }),
+                    "redundant address-only dial must not emit Replaced: {ev:?}"
+                );
+            }
+
+            // Verify C1 still carries traffic cleanly.
+            a.send(&b_id, b"still-on-c1").await.expect("send on c1");
+            let (from, payload) = tokio::time::timeout(Duration::from_secs(5), b1.recv())
+                .await
+                .expect("b1 recv timeout")
+                .expect("b1 recv");
+            assert_eq!(from, a_id);
+            assert_eq!(&payload, b"still-on-c1");
+
+            a.shutdown().await;
+            b1.shutdown().await;
+            b2.shutdown().await;
+            accept_b1.abort();
+            accept_b2.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_address_only_dial_dedupes_via_peer_hints_before_handshake() {
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b"),
+            )
+            .await
+            .expect("endpoint b");
+
+            let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let b_id = b.peer_id();
+            let b_accept = tokio::spawn({
+                let b = b.clone();
+                async move { while b.accept().await.is_some() {} }
+            });
+
+            let first = tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b_addr))
+                .await
+                .expect("connect timeout")
+                .expect("connect");
+            let before_stable = a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("live conn")
+                .stable_id();
+
+            // Register an unreachable alternate address for b_id via peer hints.
+            let alternate_addr: SocketAddr = "192.0.2.88:4433".parse().unwrap();
+            a.upsert_peer_hints(b_id, vec![alternate_addr], None).await;
+
+            // Address-only dial to alternate_addr must resolve b_id and reuse the
+            // existing live connection immediately without dialing alternate_addr.
+            let reused =
+                tokio::time::timeout(Duration::from_secs(2), a.connect_addr(alternate_addr))
+                    .await
+                    .expect("pre-dial peer-ID dedupe should return immediately")
+                    .expect("should reuse existing live connection");
+            assert_eq!(reused.peer_id, b_id);
+            assert_eq!(reused.remote_addr, first.remote_addr);
+            assert_eq!(
+                a.get_quic_connection(&b_id)
+                    .expect("lookup")
+                    .expect("live conn")
+                    .stable_id(),
+                before_stable
+            );
+
+            a.shutdown().await;
+            b.shutdown().await;
+            b_accept.abort();
         }
     }
 }
