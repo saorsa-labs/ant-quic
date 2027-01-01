@@ -161,10 +161,13 @@ async fn wait_for_live_id(
 
 async fn connect(from: &Arc<P2pEndpoint>, to: &Arc<P2pEndpoint>) {
     let addr = normalize_local_addr(to.local_addr().expect("bound addr"));
-    timeout(CONNECT_TIMEOUT, from.connect_addr(addr))
-        .await
-        .expect("connect timeout")
-        .expect("connect");
+    timeout(
+        CONNECT_TIMEOUT,
+        from.connect_addr_replacing_for_testing(addr),
+    )
+    .await
+    .expect("connect timeout")
+    .expect("connect");
 }
 
 /// One trial. Returns whether the later connection (C2) won at A.

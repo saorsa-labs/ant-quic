@@ -301,4 +301,51 @@ mod tests {
             "Should return the most recently inserted token"
         );
     }
+
+    #[tokio::test]
+    async fn bounded_local_cache_evicts_oldest_fifo_at_cap() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let cache = create_test_cache(&temp_dir).await;
+        let store = BootstrapTokenStore::new(cache).await;
+
+        let overflow = 5usize;
+        let total = MAX_LOCAL_TOKEN_CACHE_ENTRIES + overflow;
+        for i in 0..total {
+            let key = format!("peer-{i}.peer.ant-quic.internal");
+            let val = Bytes::from(format!("tok-{i}"));
+            store.insert(&key, val);
+        }
+
+        // Overwriting an existing key must not grow the cache or evict another entry.
+        let overwrite_key = format!("peer-{overflow}.peer.ant-quic.internal");
+        store.insert(&overwrite_key, Bytes::from_static(b"updated"));
+
+        let cached_len = store
+            .local_cache
+            .read()
+            .expect("local_cache read lock")
+            .len();
+        assert_eq!(cached_len, MAX_LOCAL_TOKEN_CACHE_ENTRIES);
+
+        // The oldest `overflow` entries must have been evicted FIFO.
+        for i in 0..overflow {
+            let key = format!("peer-{i}.peer.ant-quic.internal");
+            assert_eq!(
+                store.take(&key),
+                None,
+                "oldest entry {key} should have been evicted"
+            );
+        }
+
+        // The overwritten oldest-surviving entry and the newest entry remain intact.
+        assert_eq!(
+            store.take(&overwrite_key),
+            Some(Bytes::from_static(b"updated"))
+        );
+        let newest_key = format!("peer-{}.peer.ant-quic.internal", total - 1);
+        assert_eq!(
+            store.take(&newest_key),
+            Some(Bytes::from(format!("tok-{}", total - 1)))
+        );
+    }
 }

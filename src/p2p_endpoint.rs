@@ -29969,6 +29969,28 @@ mod tests {
     mod p1_conn_dedupe_and_sni {
         use super::*;
 
+        /// Wait until `endpoint` has at least one running reader task for
+        /// `peer_id` and stop it under the same write lock so the stop can
+        /// never race ahead of inbound reader registration.
+        async fn wait_for_running_reader_and_stop(endpoint: &P2pEndpoint, peer_id: &PeerId) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut handles = endpoint.reader_handles.write().await;
+                    let has_running = handles
+                        .get(peer_id)
+                        .is_some_and(|entries| entries.iter().any(ReaderTaskHandle::is_running));
+                    if has_running {
+                        stop_peer_readers(&mut handles, peer_id);
+                        break;
+                    }
+                    drop(handles);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("peer should register a running reader before stopping it");
+        }
+
         #[test]
         fn peer_generation_history_mark_closed_clears_live_and_avoids_false_replaced() {
             let mut history = PeerGenerationHistory::default();
@@ -30659,10 +30681,7 @@ mod tests {
             // Simulate silent death of b1's reader (C1 stays transport-open /
             // un-timed-out at A, so `is_peer_connected(&b_id)` is still true,
             // but `probe_connection` on C1 will time out).
-            {
-                let mut handles = b1.reader_handles.write().await;
-                stop_peer_readers(&mut handles, &a_id);
-            }
+            wait_for_running_reader_and_stop(&b1, &a_id).await;
             assert!(
                 a.inner.is_peer_connected(&b_id),
                 "precondition: old link C1 is still un-timed-out"
@@ -30794,10 +30813,7 @@ mod tests {
 
             // Stop b1's reader so `probe_connection` on C1 times out while C1
             // remains open at the QUIC transport layer.
-            {
-                let mut handles = b1.reader_handles.write().await;
-                stop_peer_readers(&mut handles, &a_id);
-            }
+            wait_for_running_reader_and_stop(&b1, &a_id).await;
 
             // Address-only dial to b2_addr: `probe_connection` on C1 times out,
             // so A MUST register C2 normally AND MUST NOT close C1 (ADR-017).
@@ -30931,10 +30947,7 @@ mod tests {
 
             // Stop b1's reader so it stops accepting streams and returning
             // MAX_STREAMS credit, then exhaust all 100 uni-stream credits on C1.
-            {
-                let mut handles = b1.reader_handles.write().await;
-                stop_peer_readers(&mut handles, &a_id);
-            }
+            wait_for_running_reader_and_stop(&b1, &a_id).await;
             for _ in 0..100 {
                 let mut s = tokio::time::timeout(Duration::from_secs(2), c1.open_uni())
                     .await
