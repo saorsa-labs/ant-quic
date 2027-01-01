@@ -3146,11 +3146,6 @@ impl PeerGenerationHistory {
         }
     }
 
-    pub(crate) fn clear_live(&mut self) {
-        self.live = None;
-    }
-
-    #[cfg(test)]
     pub(crate) fn live(&self) -> Option<u64> {
         self.live
     }
@@ -3812,6 +3807,14 @@ async fn do_cleanup_connection(
     if if_unroutable && inner.is_peer_connected(peer_id) {
         return false;
     }
+    // Capture the generation recorded as live before cleanup so that if
+    // `removed == true` on an `IfUnroutable` path (where `lifecycle_snapshot`
+    // is `None`), we clear only THAT generation via `mark_closed` and never
+    // wipe a newer generation registered concurrently.
+    let generation_before_cleanup = peer_event_generations
+        .read()
+        .get(peer_id)
+        .and_then(PeerGenerationHistory::live);
     let lifecycle_snapshot = if if_unroutable {
         None
     } else {
@@ -3902,10 +3905,10 @@ async fn do_cleanup_connection(
     };
     if removed {
         direct_path_statuses.write().remove(peer_id);
-        if !inner.is_peer_connected(peer_id)
+        if let Some(closed_gen) = generation_before_cleanup
             && let Some(history) = peer_event_generations.write().get_mut(peer_id)
         {
-            history.clear_live();
+            history.mark_closed(closed_gen);
         }
     }
     if removed {
@@ -5604,14 +5607,15 @@ impl P2pEndpoint {
                 return Some(peer_id);
             }
         }
-        if let Some(peer_id) = self
-            .mdns_state
-            .read()
-            .peer_id_for_addr(addr)
-            .or_else(|| self.mdns_state.read().peer_id_for_addr(normalized))
-            .filter(|id| !is_synthetic_peer_id(id))
         {
-            return Some(peer_id);
+            let mdns = self.mdns_state.read();
+            if let Some(peer_id) = mdns
+                .peer_id_for_addr(addr)
+                .or_else(|| mdns.peer_id_for_addr(normalized))
+                .filter(|id| !is_synthetic_peer_id(id))
+            {
+                return Some(peer_id);
+            }
         }
         self.bootstrap_cache
             .all_peers()
@@ -5637,85 +5641,45 @@ impl P2pEndpoint {
     }
 
     async fn find_live_connection_for_addrs(&self, addrs: &[SocketAddr]) -> Option<PeerConnection> {
-        let connected_snapshot: Vec<(PeerId, PeerConnection)> = {
-            let peers = self.connected_peers.read().await;
-            for addr in addrs {
-                let normalized = normalize_socket_addr(*addr);
-                if let Some((existing_peer_id, existing)) = peers
-                    .iter()
-                    .find(|(_, p)| {
-                        p.remote_addr == TransportAddr::Udp(*addr)
-                            || p.remote_addr
-                                .as_socket_addr()
-                                .is_some_and(|remote| normalize_socket_addr(remote) == normalized)
-                    })
-                    .map(|(id, conn)| (*id, conn.clone()))
-                {
-                    if self.inner.is_peer_connected(&existing_peer_id) {
-                        return Some(existing);
-                    }
-                }
-            }
-            peers
+        let peers = self.connected_peers.read().await;
+        for addr in addrs {
+            let normalized = normalize_socket_addr(*addr);
+            if let Some((existing_peer_id, existing)) = peers
                 .iter()
-                .filter(|(id, _)| !is_synthetic_peer_id(id))
-                .map(|(id, conn)| (*id, conn.clone()))
-                .collect()
-        };
-
-        if connected_snapshot.is_empty() || addrs.is_empty() {
-            return None;
-        }
-
-        let normalized_targets: Vec<SocketAddr> =
-            addrs.iter().copied().map(normalize_socket_addr).collect();
-
-        // Check authenticated peer hints for any already-connected peer owning one of `addrs`.
-        {
-            let hints = self.peer_hint_records.read().await;
-            for (peer_id, existing) in &connected_snapshot {
-                if let Some(record) = hints.get(peer_id)
-                    && record.addrs.iter().any(|candidate| {
-                        normalized_targets.contains(&normalize_socket_addr(*candidate))
-                    })
-                    && self.inner.is_peer_connected(peer_id)
-                {
-                    return Some(existing.clone());
-                }
-            }
-        }
-
-        // Check eligible mDNS records claiming an already-connected peer ID at one of `addrs`.
-        {
-            let mdns = self.mdns_state.read();
-            for addr in addrs
-                .iter()
-                .copied()
-                .chain(normalized_targets.iter().copied())
-            {
-                if let Some(claimed_id) = mdns.peer_id_for_addr(addr)
-                    && let Some((_, existing)) =
-                        connected_snapshot.iter().find(|(id, _)| *id == claimed_id)
-                    && self.inner.is_peer_connected(&claimed_id)
-                {
-                    return Some(existing.clone());
-                }
-            }
-        }
-
-        // Check bootstrap cache addresses for already-connected peers.
-        for (peer_id, existing) in &connected_snapshot {
-            if let Some(cached) = self.bootstrap_cache.get(peer_id).await
-                && cached.addresses.iter().any(|candidate| {
-                    normalized_targets.contains(&normalize_socket_addr(*candidate))
+                .find(|(_, p)| {
+                    p.remote_addr == TransportAddr::Udp(*addr)
+                        || p.remote_addr
+                            .as_socket_addr()
+                            .is_some_and(|remote| normalize_socket_addr(remote) == normalized)
                 })
-                && self.inner.is_peer_connected(peer_id)
+                .map(|(id, conn)| (*id, conn.clone()))
             {
-                return Some(existing.clone());
+                if self.inner.is_peer_connected(&existing_peer_id) {
+                    return Some(existing);
+                }
             }
         }
-
         None
+    }
+
+    /// Prove that our existing live connection to `peer_id` is actively
+    /// answering probes right now using `probe_connection` (never `probe_peer`).
+    ///
+    /// Never closes the existing connection on probe failure or timeout (ADR-017).
+    async fn has_proven_live_connection_for_peer(&self, peer_id: PeerId) -> bool {
+        if is_synthetic_peer_id(&peer_id) {
+            return false;
+        }
+        let Some(existing_conn) = self.inner.peek_live_connection(&peer_id) else {
+            return false;
+        };
+        match self
+            .probe_connection(&peer_id, &existing_conn, REDUNDANT_DIAL_PROBE_TIMEOUT)
+            .await
+        {
+            Ok(_) => existing_conn.is_alive() && existing_conn.close_reason().is_none(),
+            Err(_) => false,
+        }
     }
 
     async fn connect_orchestrated(
@@ -8379,18 +8343,27 @@ impl P2pEndpoint {
                     .await
                 {
                     Ok(rtt) => {
-                        info!(
+                        if existing_conn.is_alive()
+                            && existing_conn.close_reason().is_none()
+                            && let Some(existing_peer) = existing_peer
+                        {
+                            info!(
+                                peer_id = ?peer_id,
+                                new_addr = %addr,
+                                existing_stable_id = existing_conn.stable_id(),
+                                probe_rtt_ms = rtt.as_millis() as u64,
+                                "aborting redundant address-only dial before registration: existing direct connection answered probe"
+                            );
+                            connection
+                                .close(crate::VarInt::from_u32(0), b"redundant_dial_existing_live");
+                            return Ok(existing_peer);
+                        }
+                        debug!(
                             peer_id = ?peer_id,
                             new_addr = %addr,
                             existing_stable_id = existing_conn.stable_id(),
-                            probe_rtt_ms = rtt.as_millis() as u64,
-                            "aborting redundant address-only dial before registration: existing direct connection answered probe"
+                            "existing direct connection closed right after answering probe; proceeding with ADR-017 registration"
                         );
-                        connection
-                            .close(crate::VarInt::from_u32(0), b"redundant_dial_existing_live");
-                        if let Some(existing_peer) = existing_peer {
-                            return Ok(existing_peer);
-                        }
                     }
                     Err(err) => {
                         debug!(
@@ -13238,17 +13211,17 @@ impl P2pEndpoint {
         }
 
         for peer in &mdns_discovered_peers {
+            let already_connected_by_peer_id =
+                match peer.claimed_peer_id.filter(|id| !is_synthetic_peer_id(id)) {
+                    Some(claimed_id) if connected_peer_ids.contains(&claimed_id) => true,
+                    Some(claimed_id) => self.has_proven_live_connection_for_peer(claimed_id).await,
+                    None => false,
+                };
             if peer
                 .addresses
                 .iter()
                 .all(|addr| connected_udp_addrs.contains(addr))
-                || peer
-                    .claimed_peer_id
-                    .filter(|id| !is_synthetic_peer_id(id))
-                    .is_some_and(|claimed_id| {
-                        connected_peer_ids.contains(&claimed_id)
-                            || self.inner.is_peer_connected(&claimed_id)
-                    })
+                || already_connected_by_peer_id
             {
                 continue;
             }
@@ -13886,22 +13859,24 @@ impl P2pEndpoint {
             return;
         }
 
-        if peer
-            .claimed_peer_id
-            .filter(|id| !is_synthetic_peer_id(id))
-            .is_some_and(|claimed_id| self.inner.is_peer_connected(&claimed_id))
-        {
-            debug!(
-                fullname = %peer.fullname,
-                claimed_peer_id = ?peer.claimed_peer_id,
-                "skipping mDNS auto-connect: already connected to claimed peer ID"
-            );
-            return;
-        }
-
+        // Key inflight tracking by `(claimed_peer_id, addresses)` (or
+        // `(fullname, addresses)`) so a spoofed mDNS record claiming a peer ID
+        // at an unreachable address cannot starve legitimate mDNS auto-connect
+        // records for that peer.
+        let mut addr_key_parts: Vec<String> = peer
+            .addresses
+            .iter()
+            .map(|a| normalize_socket_addr(*a).to_string())
+            .collect();
+        addr_key_parts.sort_unstable();
+        addr_key_parts.dedup();
         let inflight_key = match peer.claimed_peer_id.filter(|id| !is_synthetic_peer_id(id)) {
-            Some(peer_id) => format!("peer:{}", hex::encode(peer_id.0)),
-            None => peer.fullname.clone(),
+            Some(peer_id) => format!(
+                "peer:{}:{}",
+                hex::encode(peer_id.0),
+                addr_key_parts.join(",")
+            ),
+            None => format!("name:{}:{}", peer.fullname, addr_key_parts.join(",")),
         };
 
         {
@@ -13915,14 +13890,24 @@ impl P2pEndpoint {
         tokio::spawn(async move {
             let addresses = peer.addresses.clone();
 
-            let already_connected = peer
-                .claimed_peer_id
-                .filter(|id| !is_synthetic_peer_id(id))
-                .is_some_and(|claimed_id| endpoint.inner.is_peer_connected(&claimed_id))
-                || endpoint
-                    .find_live_connection_for_addrs(&addresses)
+            let already_connected = if endpoint
+                .find_live_connection_for_addrs(&addresses)
+                .await
+                .is_some()
+            {
+                true
+            } else if let Some(claimed_id) =
+                peer.claimed_peer_id.filter(|id| !is_synthetic_peer_id(id))
+            {
+                // Probe the exact existing connection via `probe_connection`
+                // before skipping so a silently restarted peer on a new address
+                // is never locked out while its dead prior link awaits idle timeout.
+                endpoint
+                    .has_proven_live_connection_for_peer(claimed_id)
                     .await
-                    .is_some();
+            } else {
+                false
+            };
 
             if !already_connected {
                 if let Err(e) = endpoint.event_tx.send(P2pEvent::MdnsAutoConnectAttempted {
@@ -29976,8 +29961,13 @@ mod tests {
             );
             assert_eq!(history.live(), Some(3));
 
-            // Unroutable cleanup (`clear_live`) + repromotion of an older generation.
-            history.clear_live();
+            // Generation-scoped close of a stale generation never wipes a newer
+            // live generation (prevents TOCTOU race during concurrent reconnect).
+            history.mark_closed(2);
+            assert_eq!(history.live(), Some(3));
+
+            // Active close + repromotion of an older generation emits Established.
+            history.mark_closed(3);
             assert_eq!(history.live(), None);
             assert_eq!(
                 history.record_live(1),
@@ -30010,6 +30000,15 @@ mod tests {
             assert_eq!(sni_a1, sni_a2, "per-peer SNI must be deterministic");
             assert_ne!(sni_a1, sni_b, "distinct peers must not share an SNI slot");
             assert_ne!(sni_a1, "peer");
+            // Pseudonymous keyed-hash SNI must not leak raw cleartext PeerId hex.
+            assert!(
+                !sni_a1.contains(&hex::encode(&peer_a.0[..8])),
+                "SNI must not broadcast cleartext PeerId bytes: {sni_a1}"
+            );
+            assert!(
+                !sni_b.contains(&hex::encode(&peer_b.0[..8])),
+                "SNI must not broadcast cleartext PeerId bytes: {sni_b}"
+            );
             assert!(sni_a1.len() <= 253);
             assert!(
                 sni_a1
@@ -30195,11 +30194,28 @@ mod tests {
             .await
             .expect("endpoint_a bind");
 
-            // Establish live connection to node_b on addr_b.
+            // Establish live connection to node_b on addr_b and wait until
+            // node_b accepts it so its reader answers `probe_connection`.
             tokio::time::timeout(Duration::from_secs(10), endpoint_a.connect_addr(addr_b))
                 .await
                 .expect("connect timeout")
                 .expect("connect");
+            let a_id = endpoint_a.peer_id();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if node_b
+                        .connected_peers()
+                        .await
+                        .iter()
+                        .any(|peer| peer.peer_id == a_id)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("node_b should accept connection");
             let before_stable_id = endpoint_a
                 .get_quic_connection(&b_id)
                 .expect("lookup")
@@ -30377,7 +30393,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn p1_address_only_dial_dedupes_via_peer_hints_before_handshake() {
+        async fn p1_stale_or_spoofed_addr_mapping_does_not_hijack_connect_addr() {
             let a = P2pEndpoint::new(
                 P2pConfig::builder()
                     .bind_addr(SocketAddr::new(
@@ -30410,48 +30426,357 @@ mod tests {
             )
             .await
             .expect("endpoint b");
+            let c = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config c"),
+            )
+            .await
+            .expect("endpoint c");
 
             let b_addr = localhost_addr(b.local_addr().expect("b addr"));
+            let c_addr = localhost_addr(c.local_addr().expect("c addr"));
+            let a_id = a.peer_id();
             let b_id = b.peer_id();
+            let c_id = c.peer_id();
+            assert_ne!(b_id, c_id);
+
             let b_accept = tokio::spawn({
                 let b = b.clone();
                 async move { while b.accept().await.is_some() {} }
             });
+            let c_accept = tokio::spawn({
+                let c = c.clone();
+                async move { while c.accept().await.is_some() {} }
+            });
 
-            let first = tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b_addr))
+            // Connect A -> B.
+            tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b_addr))
                 .await
-                .expect("connect timeout")
-                .expect("connect");
-            let before_stable = a
-                .get_quic_connection(&b_id)
-                .expect("lookup")
-                .expect("live conn")
-                .stable_id();
+                .expect("connect b timeout")
+                .expect("connect b");
 
-            // Register an unreachable alternate address for b_id via peer hints.
-            let alternate_addr: SocketAddr = "192.0.2.88:4433".parse().unwrap();
-            a.upsert_peer_hints(b_id, vec![alternate_addr], None).await;
+            // Seed stale/spoofed mappings claiming `c_addr` belongs to `b_id`.
+            a.upsert_peer_hints(b_id, vec![c_addr], None).await;
+            a.apply_mdns_runtime_event(MdnsRuntimeEvent::PeerDiscovered(mdns_peer_record(
+                c_addr, b_id,
+            )));
 
-            // Address-only dial to alternate_addr must resolve b_id and reuse the
-            // existing live connection immediately without dialing alternate_addr.
-            let reused =
-                tokio::time::timeout(Duration::from_secs(2), a.connect_addr(alternate_addr))
-                    .await
-                    .expect("pre-dial peer-ID dedupe should return immediately")
-                    .expect("should reuse existing live connection");
-            assert_eq!(reused.peer_id, b_id);
-            assert_eq!(reused.remote_addr, first.remote_addr);
+            // `connect_addr(c_addr)` MUST dial `c_addr` and authenticate C,
+            // never silently hijacking the call to return B's connection.
+            let conn_c = tokio::time::timeout(Duration::from_secs(10), a.connect_addr(c_addr))
+                .await
+                .expect("connect c timeout")
+                .expect("connect c");
             assert_eq!(
-                a.get_quic_connection(&b_id)
-                    .expect("lookup")
-                    .expect("live conn")
-                    .stable_id(),
-                before_stable
+                conn_c.peer_id, c_id,
+                "stale/spoofed addr->B mapping must not hijack connect_addr(c_addr)"
             );
+            assert_eq!(conn_c.remote_addr, TransportAddr::Udp(c_addr));
+
+            a.send(&c_id, b"hello-c").await.expect("send c");
+            let (from, payload) = tokio::time::timeout(Duration::from_secs(5), c.recv())
+                .await
+                .expect("c recv timeout")
+                .expect("c recv");
+            assert_eq!(from, a_id);
+            assert_eq!(&payload, b"hello-c");
 
             a.shutdown().await;
             b.shutdown().await;
+            c.shutdown().await;
             b_accept.abort();
+            c_accept.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_silent_restart_on_new_address_recovers_via_mdns_when_old_link_is_silent() {
+            let (b_pub, b_sec) = crate::generate_ml_dsa_keypair().expect("keypair");
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .mdns(crate::unified_config::MdnsConfig {
+                        enabled: true,
+                        service: Some("ant-quic".to_string()),
+                        namespace: Some("workspace-a".to_string()),
+                        mode: crate::unified_config::MdnsMode::BrowseOnly,
+                        auto_connect: crate::unified_config::AutoConnectPolicy::Enabled,
+                        metadata: std::collections::BTreeMap::new(),
+                    })
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b1 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub.clone(), b_sec.clone())
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b1"),
+            )
+            .await
+            .expect("endpoint b1");
+            let b2 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub, b_sec)
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b2"),
+            )
+            .await
+            .expect("endpoint b2");
+
+            let a_id = a.peer_id();
+            let b_id = b1.peer_id();
+            let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
+            let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
+
+            let accept_b1 = tokio::spawn({
+                let b1 = b1.clone();
+                async move { while b1.accept().await.is_some() {} }
+            });
+            let accept_b2 = tokio::spawn({
+                let b2 = b2.clone();
+                async move { while b2.accept().await.is_some() {} }
+            });
+
+            // Establish C1 to b1.
+            tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b1_addr))
+                .await
+                .expect("c1 connect timeout")
+                .expect("c1 connect");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("b1 accept c1");
+            let c1 = a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("c1 live");
+            let c1_stable = c1.stable_id();
+
+            // Simulate silent death of b1's reader (C1 stays transport-open /
+            // un-timed-out at A, so `is_peer_connected(&b_id)` is still true,
+            // but `probe_connection` on C1 will time out).
+            {
+                let mut handles = b1.reader_handles.write().await;
+                stop_peer_readers(&mut handles, &a_id);
+            }
+            assert!(
+                a.inner.is_peer_connected(&b_id),
+                "precondition: old link C1 is still un-timed-out"
+            );
+
+            // B2 announces itself over mDNS on b2_addr with the same PeerId.
+            // Because `schedule_mdns_auto_connect` probes C1 and sees no answer,
+            // it MUST dial B2 promptly instead of locking B2 out.
+            a.apply_mdns_runtime_event(MdnsRuntimeEvent::PeerEligible(mdns_peer_record(
+                b2_addr, b_id,
+            )));
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(live) = a.get_quic_connection(&b_id).ok().flatten()
+                        && live.stable_id() != c1_stable
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("mDNS must recover restarted B2 when old link C1 is silent");
+
+            a.send(&b_id, b"recovered-on-b2").await.expect("send to b2");
+            let (from, payload) = tokio::time::timeout(Duration::from_secs(5), b2.recv())
+                .await
+                .expect("b2 recv timeout")
+                .expect("b2 recv");
+            assert_eq!(from, a_id);
+            assert_eq!(&payload, b"recovered-on-b2");
+
+            a.shutdown().await;
+            b1.shutdown().await;
+            b2.shutdown().await;
+            accept_b1.abort();
+            accept_b2.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_probe_connection_timeout_registers_newcomer_without_closing_existing_adr017() {
+            let (b_pub, b_sec) = crate::generate_ml_dsa_keypair().expect("keypair");
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b1 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub.clone(), b_sec.clone())
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b1"),
+            )
+            .await
+            .expect("endpoint b1");
+            let b2 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub, b_sec)
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b2"),
+            )
+            .await
+            .expect("endpoint b2");
+
+            let a_id = a.peer_id();
+            let b_id = b1.peer_id();
+            let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
+            let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
+
+            let accept_b1 = tokio::spawn({
+                let b1 = b1.clone();
+                async move { while b1.accept().await.is_some() {} }
+            });
+            let accept_b2 = tokio::spawn({
+                let b2 = b2.clone();
+                async move { while b2.accept().await.is_some() {} }
+            });
+
+            // Establish C1 to b1.
+            tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b1_addr))
+                .await
+                .expect("c1 connect timeout")
+                .expect("c1 connect");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("b1 accept c1");
+            let c1 = a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("c1 live");
+            let c1_stable = c1.stable_id();
+
+            // Stop b1's reader so `probe_connection` on C1 times out while C1
+            // remains open at the QUIC transport layer.
+            {
+                let mut handles = b1.reader_handles.write().await;
+                stop_peer_readers(&mut handles, &a_id);
+            }
+
+            // Address-only dial to b2_addr: `probe_connection` on C1 times out,
+            // so A MUST register C2 normally AND MUST NOT close C1 (ADR-017).
+            let c2_peer = tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b2_addr))
+                .await
+                .expect("c2 connect timeout")
+                .expect("c2 connect");
+            assert_eq!(c2_peer.peer_id, b_id);
+            assert_eq!(c2_peer.remote_addr, TransportAddr::Udp(b2_addr));
+
+            let live_conn = a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("c2 live");
+            assert_ne!(
+                live_conn.stable_id(),
+                c1_stable,
+                "newcomer C2 must register when C1 fails to answer probe"
+            );
+            assert!(
+                c1.close_reason().is_none(),
+                "ADR-017: existing connection C1 must NEVER be closed on a probe timeout; close_reason={:?}",
+                c1.close_reason()
+            );
+
+            a.send(&b_id, b"on-c2-after-probe-timeout")
+                .await
+                .expect("send on c2");
+            let (from, payload) = tokio::time::timeout(Duration::from_secs(5), b2.recv())
+                .await
+                .expect("b2 recv timeout")
+                .expect("b2 recv");
+            assert_eq!(from, a_id);
+            assert_eq!(&payload, b"on-c2-after-probe-timeout");
+
+            a.shutdown().await;
+            b1.shutdown().await;
+            b2.shutdown().await;
+            accept_b1.abort();
+            accept_b2.abort();
         }
     }
 }

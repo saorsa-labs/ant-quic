@@ -161,20 +161,40 @@ fn is_synthetic_peer_id(peer_id: &PeerId) -> bool {
     peer_id.0[10..].iter().all(|byte| *byte == 0)
 }
 
-/// Derive a deterministic, valid DNS `ServerName` for a target `PeerId` so
-/// rustls stores TLS 1.3 PSK session tickets in a per-peer slot rather than
-/// colliding all peers under `"peer"`.
+/// Per-process random 256-bit secret key used to derive pseudonymous per-peer
+/// TLS ClientHello SNI labels via `blake3::keyed_hash`.
+///
+/// Keeps rustls in-memory TLS 1.3 PSK session tickets isolated per `PeerId`
+/// within the process lifetime without broadcasting cleartext 256-bit `PeerId`s
+/// in TLS ClientHello SNI to passive network observers.
+fn sni_process_secret() -> &'static [u8; 32] {
+    static SECRET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+        key
+    })
+}
+
+/// Derive a process-deterministic, pseudonymous, valid DNS `ServerName` for a
+/// target `PeerId` so rustls stores TLS 1.3 PSK session tickets in a per-peer
+/// slot rather than colliding all peers under `"peer"`, without leaking raw
+/// `PeerId` bytes in cleartext ClientHello SNI.
 ///
 /// Uses two 32-hex-char labels (well within the 63-char RFC 1035 DNS label
-/// limit) covering all 256 bits of the `PeerId`. Falls back to `"peer"` when
-/// the target `PeerId` is unknown or synthetic.
+/// limit) derived from `blake3::keyed_hash(sni_process_secret(), &peer_id.0)`.
+/// Falls back to `"peer"` when the target `PeerId` is unknown or synthetic.
 pub(crate) fn tls_server_name_for_peer(expected_peer_id: Option<PeerId>) -> String {
     match expected_peer_id.filter(|id| !is_synthetic_peer_id(id)) {
-        Some(peer_id) => format!(
-            "{}.{}.peer.ant-quic.internal",
-            hex::encode(&peer_id.0[..16]),
-            hex::encode(&peer_id.0[16..]),
-        ),
+        Some(peer_id) => {
+            let tag = blake3::keyed_hash(sni_process_secret(), &peer_id.0);
+            let bytes = tag.as_bytes();
+            format!(
+                "{}.{}.peer.ant-quic.internal",
+                hex::encode(&bytes[..16]),
+                hex::encode(&bytes[16..]),
+            )
+        }
         None => "peer".to_string(),
     }
 }
