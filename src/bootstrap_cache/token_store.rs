@@ -11,21 +11,60 @@ use crate::bootstrap_cache::BootstrapCache;
 use crate::nat_traversal_api::PeerId;
 use crate::token::TokenStore;
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, warn};
 
+/// Maximum number of per-SNI tokens retained in `BootstrapTokenStore`'s
+/// in-memory cache so per-peer SNI slots cannot grow without bound.
+const MAX_LOCAL_TOKEN_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Debug, Default)]
+struct BoundedTokenCache {
+    entries: HashMap<String, Vec<u8>>,
+    insertion_order: VecDeque<String>,
+}
+
+impl BoundedTokenCache {
+    fn insert(&mut self, key: String, token: Vec<u8>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = token;
+            return;
+        }
+        while self.entries.len() >= MAX_LOCAL_TOKEN_CACHE_ENTRIES {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(key, token);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Vec<u8>> {
+        let removed = self.entries.remove(key)?;
+        if let Some(pos) = self.insertion_order.iter().position(|k| k == key) {
+            self.insertion_order.remove(pos);
+        }
+        Some(removed)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// A TokenStore implementation that persists tokens to the BootstrapCache.
 ///
-/// It maintains a local synchronous cache for `take` operations (required by `TokenStore` trait)
+/// It maintains a bounded local synchronous cache for `take` operations (required by `TokenStore` trait)
 /// and asynchronously updates the `BootstrapCache` on `insert`.
 #[derive(Debug)]
 pub struct BootstrapTokenStore {
     /// Reference to the persistent cache
     cache: Arc<BootstrapCache>,
-    /// Local synchronous cache: ServerName -> Token
-    /// ServerName is expected to be a PeerId hex string or a specific IP Key.
-    local_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    /// Bounded local synchronous cache: ServerName -> Token
+    /// ServerName is expected to be a PeerId hex string or a specific IP/SNI Key.
+    local_cache: Arc<RwLock<BoundedTokenCache>>,
 }
 
 impl BootstrapTokenStore {
@@ -34,7 +73,7 @@ impl BootstrapTokenStore {
     /// This will initialize the local memory cache with all tokens currently in the BootstrapCache.
     pub async fn new(cache: Arc<BootstrapCache>) -> Self {
         let tokens = cache.get_all_tokens().await;
-        let mut local = HashMap::new();
+        let mut local = BoundedTokenCache::default();
 
         for (peer_id, token) in tokens {
             // Key by PeerId hex string

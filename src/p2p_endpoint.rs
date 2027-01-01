@@ -5662,12 +5662,24 @@ impl P2pEndpoint {
         None
     }
 
-    /// Prove that our existing live connection to `peer_id` is actively
-    /// answering probes right now using `probe_connection` (never `probe_peer`).
+    /// Prove that our existing live **direct** connection to `peer_id` is
+    /// actively answering probes right now using `probe_connection` (never
+    /// `probe_peer`).
     ///
-    /// Never closes the existing connection on probe failure or timeout (ADR-017).
-    async fn has_proven_live_connection_for_peer(&self, peer_id: PeerId) -> bool {
+    /// Returns `false` when the existing connection is `Relay` so LAN mDNS and
+    /// known-peer dials can still establish a direct path. Never closes the
+    /// existing connection on probe failure or timeout (ADR-017).
+    async fn has_proven_live_direct_connection_for_peer(&self, peer_id: PeerId) -> bool {
         if is_synthetic_peer_id(&peer_id) {
+            return false;
+        }
+        let existing_is_direct = self
+            .connected_peers
+            .read()
+            .await
+            .get(&peer_id)
+            .is_some_and(|peer| matches!(peer.traversal_method, TraversalMethod::Direct));
+        if !existing_is_direct {
             return false;
         }
         let Some(existing_conn) = self.inner.peek_live_connection(&peer_id) else {
@@ -11398,7 +11410,11 @@ impl P2pEndpoint {
 
         let envelope = encode_probe_request(tag);
         let sent_at = Instant::now();
-        let send_result = async {
+        // Bound the ENTIRE probe exchange (open_uni + write_all + finish + reply
+        // wait) under one deadline so exhausted uni-stream credit or a stalled
+        // send buffer cannot block callers past `timeout_duration`.
+        let deadline = tokio::time::Instant::now() + timeout_duration;
+        let send_future = async {
             let mut send_stream = connection
                 .open_uni()
                 .await
@@ -11415,12 +11431,31 @@ impl P2pEndpoint {
                 .await
                 .map_err(endpoint_error_from_write_error)?;
             send_stream.finish().map_err(|e| {
-                close_reason_from_connection(&connection)
+                close_reason_from_connection(connection)
                     .map(|reason| EndpointError::ConnectionClosed { reason })
                     .unwrap_or_else(|| EndpointError::Connection(e.to_string()))
             })
-        }
-        .await;
+        };
+
+        let send_result = match tokio::time::timeout_at(deadline, send_future).await {
+            Ok(result) => result,
+            Err(_) => {
+                if !resolve_ack_waiter(
+                    self.ack_waiters.as_ref(),
+                    stable_id,
+                    tag,
+                    AckWaiterResult::Closed(ConnectionCloseReason::TimedOut),
+                ) {
+                    tracing::warn!(
+                        target: "ant_quic::silent_drop",
+                        kind = "resolve_ack_waiter_miss",
+                        stable_id = stable_id,
+                        "no waiter for tag"
+                    );
+                }
+                return Err(EndpointError::ProbeTimeout);
+            }
+        };
 
         if let Err(error) = send_result {
             if !resolve_ack_waiter(
@@ -11450,7 +11485,7 @@ impl P2pEndpoint {
         )
         .await;
 
-        match timeout(timeout_duration, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(AckWaiterResult::Accepted)) => {
                 note_peer_activity(
                     &self.connected_peers,
@@ -13149,15 +13184,17 @@ impl P2pEndpoint {
             .filter_map(|record| record.mdns_peer.clone())
             .collect::<Vec<_>>();
         let mut connected_udp_addrs = std::collections::HashSet::new();
-        let mut connected_peer_ids = std::collections::HashSet::new();
+        let mut connected_direct_peer_ids = std::collections::HashSet::new();
 
         for addr in &static_known_peers {
             // Use connect_transport for all statically configured transport-capable addresses
             match self.connect_transport(addr, None).await {
                 Ok(conn) => {
                     connected += 1;
-                    if !is_synthetic_peer_id(&conn.peer_id) {
-                        connected_peer_ids.insert(conn.peer_id);
+                    if !is_synthetic_peer_id(&conn.peer_id)
+                        && matches!(conn.traversal_method, TraversalMethod::Direct)
+                    {
+                        connected_direct_peer_ids.insert(conn.peer_id);
                     }
                     if let Some(socket_addr) = addr.as_socket_addr() {
                         connected_udp_addrs.insert(socket_addr);
@@ -13178,8 +13215,10 @@ impl P2pEndpoint {
             match self.connect_addr(*addr).await {
                 Ok(conn) => {
                     connected += 1;
-                    if !is_synthetic_peer_id(&conn.peer_id) {
-                        connected_peer_ids.insert(conn.peer_id);
+                    if !is_synthetic_peer_id(&conn.peer_id)
+                        && matches!(conn.traversal_method, TraversalMethod::Direct)
+                    {
+                        connected_direct_peer_ids.insert(conn.peer_id);
                     }
                     connected_udp_addrs.insert(*addr);
                     info!("Connected to manual known peer {}", addr);
@@ -13198,8 +13237,10 @@ impl P2pEndpoint {
             match self.connect_addr(*addr).await {
                 Ok(conn) => {
                     connected += 1;
-                    if !is_synthetic_peer_id(&conn.peer_id) {
-                        connected_peer_ids.insert(conn.peer_id);
+                    if !is_synthetic_peer_id(&conn.peer_id)
+                        && matches!(conn.traversal_method, TraversalMethod::Direct)
+                    {
+                        connected_direct_peer_ids.insert(conn.peer_id);
                     }
                     connected_udp_addrs.insert(*addr);
                     info!("Connected to runtime known peer {}", addr);
@@ -13211,17 +13252,20 @@ impl P2pEndpoint {
         }
 
         for peer in &mdns_discovered_peers {
-            let already_connected_by_peer_id =
+            let already_connected_direct_by_peer_id =
                 match peer.claimed_peer_id.filter(|id| !is_synthetic_peer_id(id)) {
-                    Some(claimed_id) if connected_peer_ids.contains(&claimed_id) => true,
-                    Some(claimed_id) => self.has_proven_live_connection_for_peer(claimed_id).await,
+                    Some(claimed_id) if connected_direct_peer_ids.contains(&claimed_id) => true,
+                    Some(claimed_id) => {
+                        self.has_proven_live_direct_connection_for_peer(claimed_id)
+                            .await
+                    }
                     None => false,
                 };
             if peer
                 .addresses
                 .iter()
                 .all(|addr| connected_udp_addrs.contains(addr))
-                || already_connected_by_peer_id
+                || already_connected_direct_by_peer_id
             {
                 continue;
             }
@@ -13899,11 +13943,13 @@ impl P2pEndpoint {
             } else if let Some(claimed_id) =
                 peer.claimed_peer_id.filter(|id| !is_synthetic_peer_id(id))
             {
-                // Probe the exact existing connection via `probe_connection`
-                // before skipping so a silently restarted peer on a new address
-                // is never locked out while its dead prior link awaits idle timeout.
+                // Probe the exact existing direct connection via
+                // `probe_connection` before skipping so (1) a silently
+                // restarted peer on a new address is never locked out while its
+                // dead prior link awaits idle timeout, and (2) a Relay-only
+                // connection still allows LAN mDNS direct upgrade.
                 endpoint
-                    .has_proven_live_connection_for_peer(claimed_id)
+                    .has_proven_live_direct_connection_for_peer(claimed_id)
                     .await
             } else {
                 false
@@ -30224,6 +30270,7 @@ mod tests {
 
             let mut events = endpoint_a.subscribe();
             let mut lifecycle = endpoint_a.subscribe_peer_events(&b_id);
+            let probes_before = endpoint_a.active_probe_request_count_for_test();
 
             // mDNS now advertises node_b's claimed_peer_id on a DIFFERENT address.
             let alternate_addr: SocketAddr = "192.0.2.99:9999".parse().unwrap();
@@ -30232,7 +30279,21 @@ mod tests {
                 b_id,
             )));
 
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Wait until the spawned mDNS task actually ran the live probe and
+            // exited (cleared its inflight entry), so a slow probe cannot pass
+            // this test falsely.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if endpoint_a.active_probe_request_count_for_test() > probes_before
+                        && endpoint_a.mdns_auto_connect_inflight.read().is_empty()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("mDNS peer-ID dedupe probe task should complete");
 
             let collected = collect_broadcast_events(&mut events);
             assert!(
@@ -30771,6 +30832,316 @@ mod tests {
                 .expect("b2 recv");
             assert_eq!(from, a_id);
             assert_eq!(&payload, b"on-c2-after-probe-timeout");
+
+            a.shutdown().await;
+            b1.shutdown().await;
+            b2.shutdown().await;
+            accept_b1.abort();
+            accept_b2.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_probe_connection_bounds_exhausted_uni_stream_credit_within_timeout() {
+            let (b_pub, b_sec) = crate::generate_ml_dsa_keypair().expect("keypair");
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b1 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub.clone(), b_sec.clone())
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b1"),
+            )
+            .await
+            .expect("endpoint b1");
+            let b2 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub, b_sec)
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b2"),
+            )
+            .await
+            .expect("endpoint b2");
+
+            let a_id = a.peer_id();
+            let b_id = b1.peer_id();
+            let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
+            let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
+
+            let accept_b1 = tokio::spawn({
+                let b1 = b1.clone();
+                async move { while b1.accept().await.is_some() {} }
+            });
+            let accept_b2 = tokio::spawn({
+                let b2 = b2.clone();
+                async move { while b2.accept().await.is_some() {} }
+            });
+
+            // Establish C1 to b1 and confirm b1 accepted it.
+            tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b1_addr))
+                .await
+                .expect("c1 connect timeout")
+                .expect("c1 connect");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("b1 accept c1");
+            let c1 = a
+                .get_quic_connection(&b_id)
+                .expect("lookup")
+                .expect("c1 live");
+            let c1_stable = c1.stable_id();
+
+            // Stop b1's reader so it stops accepting streams and returning
+            // MAX_STREAMS credit, then exhaust all 100 uni-stream credits on C1.
+            {
+                let mut handles = b1.reader_handles.write().await;
+                stop_peer_readers(&mut handles, &a_id);
+            }
+            for _ in 0..100 {
+                let mut s = tokio::time::timeout(Duration::from_secs(2), c1.open_uni())
+                    .await
+                    .expect("exhaust open_uni timeout")
+                    .expect("exhaust open_uni");
+                s.write_all(b"x").await.expect("exhaust write");
+                let _ = s.finish();
+            }
+
+            // Dial restarted b2_addr: `probe_connection` MUST bound `open_uni()`
+            // under `REDUNDANT_DIAL_PROBE_TIMEOUT` (2s) rather than stalling for
+            // the 14-30s QUIC idle timeout, and MUST leave zero leaked
+            // `ack_waiters` entries and keep C1 open (ADR-017).
+            let started = Instant::now();
+            let c2_peer = tokio::time::timeout(Duration::from_secs(6), a.connect_addr(b2_addr))
+                .await
+                .expect("connect_addr must not stall past probe bound when uni stream credit is exhausted")
+                .expect("connect_addr to b2 should succeed");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "connect_addr took {elapsed:?}, exceeding probe bound"
+            );
+            assert_eq!(c2_peer.peer_id, b_id);
+            assert_ne!(
+                a.get_quic_connection(&b_id)
+                    .expect("lookup")
+                    .expect("c2 live")
+                    .stable_id(),
+                c1_stable
+            );
+            assert!(
+                c1.close_reason().is_none(),
+                "ADR-017: C1 must not be closed on probe open_uni timeout"
+            );
+            assert!(
+                a.ack_waiters
+                    .read()
+                    .get(&c1_stable)
+                    .is_none_or(HashMap::is_empty),
+                "timed-out probe_connection must remove its ack_waiters entry"
+            );
+
+            a.send(&b_id, b"recovered-after-credit-exhaustion")
+                .await
+                .expect("send on c2");
+            let (from, payload) = tokio::time::timeout(Duration::from_secs(5), b2.recv())
+                .await
+                .expect("b2 recv timeout")
+                .expect("b2 recv");
+            assert_eq!(from, a_id);
+            assert_eq!(&payload, b"recovered-after-credit-exhaustion");
+
+            a.shutdown().await;
+            b1.shutdown().await;
+            b2.shutdown().await;
+            accept_b1.abort();
+            accept_b2.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn p1_mdns_still_dials_peer_connected_only_via_relay() {
+            let (b_pub, b_sec) = crate::generate_ml_dsa_keypair().expect("keypair");
+            let a = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .mdns(crate::unified_config::MdnsConfig {
+                        enabled: true,
+                        service: Some("ant-quic".to_string()),
+                        namespace: Some("workspace-a".to_string()),
+                        mode: crate::unified_config::MdnsMode::BrowseOnly,
+                        auto_connect: crate::unified_config::AutoConnectPolicy::Enabled,
+                        metadata: std::collections::BTreeMap::new(),
+                    })
+                    .build()
+                    .expect("config a"),
+            )
+            .await
+            .expect("endpoint a");
+            let b1 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub.clone(), b_sec.clone())
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b1"),
+            )
+            .await
+            .expect("endpoint b1");
+            let b2 = P2pEndpoint::new(
+                P2pConfig::builder()
+                    .bind_addr(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        0,
+                    ))
+                    .keypair(b_pub, b_sec)
+                    .nat(crate::NatConfig {
+                        enable_relay_fallback: false,
+                        ..Default::default()
+                    })
+                    .port_mapping_enabled(false)
+                    .build()
+                    .expect("config b2"),
+            )
+            .await
+            .expect("endpoint b2");
+
+            let a_id = a.peer_id();
+            let b_id = b1.peer_id();
+            let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
+            let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
+
+            let accept_b1 = tokio::spawn({
+                let b1 = b1.clone();
+                async move { while b1.accept().await.is_some() {} }
+            });
+            let accept_b2 = tokio::spawn({
+                let b2 = b2.clone();
+                async move { while b2.accept().await.is_some() {} }
+            });
+
+            // Establish a live, probe-answering connection to b1, then classify
+            // it as `TraversalMethod::Relay` to simulate a Relay-only link.
+            tokio::time::timeout(Duration::from_secs(10), a.connect_addr(b1_addr))
+                .await
+                .expect("c1 connect timeout")
+                .expect("c1 connect");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("b1 accept c1");
+            {
+                let mut peers = a.connected_peers.write().await;
+                peers
+                    .get_mut(&b_id)
+                    .expect("connected peer entry")
+                    .traversal_method = TraversalMethod::Relay;
+            }
+
+            let mut events = a.subscribe();
+
+            // mDNS discovers the peer's direct LAN address (b2_addr). Even
+            // though the Relay link answers probes, mDNS MUST still attempt and
+            // complete the direct dial.
+            a.apply_mdns_runtime_event(MdnsRuntimeEvent::PeerEligible(mdns_peer_record(
+                b2_addr, b_id,
+            )));
+
+            let mut saw_attempted = false;
+            let mut saw_succeeded = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await {
+                        Ok(P2pEvent::MdnsAutoConnectAttempted { .. }) => saw_attempted = true,
+                        Ok(P2pEvent::MdnsAutoConnectSucceeded {
+                            authenticated_peer_id,
+                            ..
+                        }) if authenticated_peer_id == b_id => {
+                            saw_succeeded = true;
+                            break;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .await
+            .expect("mDNS must dial and upgrade a Relay-only peer to Direct");
+
+            assert!(
+                saw_attempted,
+                "mDNS must emit MdnsAutoConnectAttempted for a Relay-only peer"
+            );
+            assert!(
+                saw_succeeded,
+                "mDNS must complete direct upgrade for a Relay-only peer"
+            );
+            let upgraded = a
+                .connected_peers
+                .read()
+                .await
+                .get(&b_id)
+                .cloned()
+                .expect("peer remains connected");
+            assert_eq!(upgraded.traversal_method, TraversalMethod::Direct);
+            assert_eq!(upgraded.remote_addr, TransportAddr::Udp(b2_addr));
 
             a.shutdown().await;
             b1.shutdown().await;
