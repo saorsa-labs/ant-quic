@@ -47,8 +47,7 @@ succeed.
   stay local to each endpoint.
 - Coordinator-mediated connection reconciliation.
 - Any change to `P2pEndpoint` public API surface — this is an internal
-  refactor. (Application-facing liveness primitives are the separate
-  B work at `docs/design/app-liveness-api.md`.)
+  refactor.
 - Changes to quinn's own connection lifecycle. Everything here sits on
   top of quinn.
 

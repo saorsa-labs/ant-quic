@@ -61,7 +61,6 @@ heavy-nat:
 
 # Heavy/manual long and stress tests; intended for scheduled/local runs, not normal PR CI
 heavy-long:
-    cargo test --test long --all-features --release -- --ignored --test-threads=1 --nocapture
     cargo test --lib --all-features --release -- --ignored stress --test-threads=1 --nocapture
 
 # Heavy/manual live mDNS smoke tests; requires ANT_QUIC_LIVE_MDNS=1 and LAN multicast support

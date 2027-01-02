@@ -14,7 +14,7 @@
 //! - ML-DSA-65 (IANA 0x0905) - Digital signatures for TLS authentication
 //!
 //! This is a greenfield network with no legacy compatibility requirements.
-//! Ed25519 is retained ONLY for 32-byte PeerId compact identifier.
+//! `PeerId = SHA-256(ML-DSA-65 public key)`.
 
 // v0.2: Removed dead/placeholder modules (benchmarks, parallel, memory_pool_optimized, ml_*_impl)
 pub mod cipher_suites;

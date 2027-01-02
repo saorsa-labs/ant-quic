@@ -4810,10 +4810,10 @@ impl NatTraversalEndpoint {
 
     /// Set up proactive relay for a node behind symmetric NAT.
     ///
-    /// Establishes a MASQUE relay session with the bootstrap node, creates a
-    /// secondary Quinn endpoint on the `MasqueRelaySocket` to accept incoming
-    /// connections via the relay, and only then advertises the relay address
-    /// to all connected peers.
+    /// Establishes a MASQUE relay session with the known peer, attaches its
+    /// virtual route plane to the sole `InnerEndpoint`'s `MultiplexedUdpSocket`
+    /// (ADR-021 — inbound relayed connections arrive on the single accept loop),
+    /// and only then advertises the relay address to all connected peers.
     pub(crate) async fn setup_proactive_relay(
         &self,
         bootstrap_addr: SocketAddr,

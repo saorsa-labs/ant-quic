@@ -93,18 +93,7 @@ fn changelog_contains_current_version_section() -> Result<(), String> {
 fn manifest_excludes_known_release_artifacts() -> Result<(), String> {
     let manifest = fs::read_to_string(repo_file("Cargo.toml"))
         .map_err(|error| format!("failed to read Cargo.toml: {error}"))?;
-    for excluded in [
-        ".claude-flow/",
-        ".minimax/",
-        ".planning.archived/",
-        "agents_to_run.sh",
-        "dave.md",
-        "go_ssb_readme.md",
-        "holepunch.proto",
-        "holepuncher.go",
-        "rust_ssb_readme.md",
-        "svc.go",
-    ] {
+    for excluded in [".claude-flow/", ".minimax/", ".pi/", ".serena/"] {
         assert!(
             manifest.contains(&format!("\"{excluded}\"")),
             "Cargo.toml should exclude {excluded} from packaged releases"

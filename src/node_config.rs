@@ -8,7 +8,7 @@
 //! Minimal configuration for zero-config P2P nodes
 //!
 //! This module provides [`NodeConfig`] - a simple configuration struct
-//! with only 3 optional fields. Most applications need zero configuration.
+//! with optional fields. Most applications need zero configuration.
 //!
 //! # Zero Configuration
 //!
@@ -103,7 +103,7 @@ pub struct NodeConfig {
     /// Default: [`crate::unified_config::P2pConfig::DEFAULT_MAX_MESSAGE_SIZE`].
     pub max_message_size: Option<usize>,
 
-    /// Reviewer P2 #2: surface ant-quic's best-effort UPnP IGD port-mapping
+    /// Surface ant-quic's best-effort UPnP IGD port-mapping
     /// toggle at the simpler `NodeConfig` builder layer (the existing knob
     /// is only on `P2pConfigBuilder`). When `Some(false)`, the UPnP
     /// discovery + port-mapping task is skipped. When `None`, the ant-quic

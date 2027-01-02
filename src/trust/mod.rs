@@ -464,7 +464,7 @@ pub async fn perform_channel_binding(
     // In a complete implementation, we would:
     // - extract peer SPKI from the session
     // - compute PeerId and check PinStore
-    // - exchange signatures over the exporter using ML-DSA/Ed25519
+    // - exchange signatures over the exporter using ML-DSA-65
     // - verify signature against pinned SPKI
     // For now, we simply signal success if exporter is derivable.
     if let Some(sink) = &policy.sink {

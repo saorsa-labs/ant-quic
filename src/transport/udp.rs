@@ -406,9 +406,8 @@ impl TransportProvider for UdpTransport {
     }
 
     fn inbound(&self) -> mpsc::Receiver<InboundDatagram> {
-        // Create a new receiver from the same channel
-        // Note: In a real implementation, you might want to use a broadcast channel
-        // or have the endpoint subscribe to the transport's inbound stream.
+        // Placeholder receiver whose sender is immediately dropped.
+        // Inbound UDP datagrams are read directly by the QUIC endpoint socket.
         let (_, rx) = mpsc::channel(1024);
         rx
     }

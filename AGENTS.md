@@ -12,12 +12,17 @@ doesn't default to the upstream parent (`prevent-upstream-pr.yml` also guards
 this). `src/high_level/` is ant-quic's own evolved copy of Quinn's async API,
 not an external dependency.
 
+## Engineering principles
+Do the hard, right thing. Reject workarounds, embrace the pain, and fix root causes. Caching, timeouts, limits, caps are a crutch until the code is fast.
+
+Push to the limits of physics. On hot paths and scale, never accept the first working result. Compute hardware limits in bandwidth, cycles, cores, or frame time, iterate hard until near them, and keep only measured gains. Leave cold bugfixes simple.
+
 ## Design invariants
 - **Symmetric P2P.** Every node connects, accepts and coordinates; there are no
   client/server/bootstrap roles. Say "known peers" (`known_peers`), not
   "bootstrap nodes". (ADR-004)
 - **Pure PQC, always on.** ML-KEM-768 (IANA 0x0201) key exchange and ML-DSA-65
-  (0x0901) signatures on every connection; no hybrid or classical fallback, no
+  (0x0905) signatures on every connection; no hybrid or classical fallback, no
   feature flag. Authentication uses raw public keys (RFC 7250-style) — no X.509,
   no CA. PeerId = SHA-256(ML-DSA-65 public key). Spec:
   `docs/rfcs/ant-quic-pqc-authentication.md`. (ADR-003)

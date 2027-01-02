@@ -330,17 +330,17 @@ This guide helps diagnose and resolve common issues with ant-quic's v0.13.0+ NAT
 
 1. **Verify key generation**
    ```rust
-   use ant_quic::key_utils::{generate_ed25519_keypair, derive_peer_id};
+   use ant_quic::{derive_peer_id_from_public_key, generate_ml_dsa_keypair};
 
-   let (private_key, public_key) = generate_ed25519_keypair();
-   let peer_id = derive_peer_id(&public_key);
+   let (public_key, _secret_key) = generate_ml_dsa_keypair()?;
+   let peer_id = derive_peer_id_from_public_key(&public_key);
    println!("Generated peer ID: {:?}", peer_id);
    ```
 
 2. **Check Raw Public Key format**
    ```rust
-   // ant-quic uses RFC 7250 Raw Public Keys
-   // Ensure you're using Ed25519 keys, not certificates
+   // ant-quic uses RFC 7250-style Raw Public Keys with ML-DSA-65 identities
+   // (PeerId = SHA-256(ML-DSA-65 public key)), not X.509 certificates.
    ```
 
 3. **Verify time synchronization**

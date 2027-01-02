@@ -67,12 +67,11 @@ This layer provides developer-friendly APIs wrapping the low-level protocol.
   - Session state management
   - Event-driven architecture
 
-- **`src/quic_node.rs`** - `QuicP2PNode` class
-  - Application-ready P2P node
+- **`src/node.rs`** - `Node` class
+  - Application-ready P2P node wrapping `P2pEndpoint`
   - Peer discovery and connection management
   - Authentication with ML-DSA-65 raw public keys
-  - Chat protocol support
-  - Connection state tracking and statistics
+  - Message (`send`/`recv`) and application bidi-stream (`open_bi`/`accept_bi`) APIs
 
 - **`src/high_level/`** - Async QUIC wrapper
   - `Endpoint` - Async endpoint management
@@ -99,9 +98,7 @@ User-facing applications demonstrating the library capabilities.
   - Exposes `--no-port-mapping` plus stats/status output for router-assist state
 
 #### Examples
-- **`examples/chat_demo.rs`** - Chat application demo
 - **`examples/simple_chat.rs`** - Minimal chat implementation
-- **`examples/dashboard_demo.rs`** - Real-time statistics monitoring
 
 ## Data Flow
 
@@ -171,10 +168,6 @@ migration. Any durable coordinator/bootstrap cache must therefore key by
 See [PEER_IDENTITY_AND_ADDRESSING.md](PEER_IDENTITY_AND_ADDRESSING.md) for the
 short rule set we use when reviewing identity vs reachability changes.
 
-See [UNIFIED_CONNECTIVITY_PLAN.md](UNIFIED_CONNECTIVITY_PLAN.md) for the
-consumer-facing plan to unify discovery policy, connectivity orchestration, and
-pure-binary VPS proof of 100% reachability.
-
 ### Why Not Use STUN/TURN?
 - draft-seemann-quic-nat-traversal-02 provides QUIC-native approach
 - No external coordination services are needed
@@ -192,7 +185,7 @@ pure-binary VPS proof of 100% reachability.
 
 ### 100% Post-Quantum Cryptography (v0.13.0+)
 - ML-KEM-768 key encapsulation on every connection
-- ML-DSA-65 digital signatures (optional)
+- ML-DSA-65 digital signatures on every authenticated connection
 - No classical-only fallback mode
 - Future-proof against quantum computers
 
