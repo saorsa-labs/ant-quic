@@ -106,7 +106,7 @@ pub enum NodeError {
 /// v0.2: Every connection uses pure post-quantum cryptography:
 /// - Key Exchange: ML-KEM-768 (FIPS 203)
 /// - Authentication: ML-DSA-65 (FIPS 204)
-/// - Ed25519 is used ONLY for the 32-byte PeerId compact identifier
+/// - `PeerId = SHA-256(ML-DSA-65 public key)`
 ///
 /// There is no classical crypto fallback - security is quantum-resistant by default.
 ///
@@ -237,8 +237,8 @@ impl Node {
     /// Create a node with automatic configuration
     ///
     /// This is the recommended way to create a node. It will:
-    /// - Bind to a random port on all interfaces (0.0.0.0:0)
-    /// - Generate a fresh Ed25519 keypair
+    /// - Bind to a random port (dual-stack `[::]:0` when available, otherwise `0.0.0.0:0`)
+    /// - Generate a fresh ML-DSA-65 keypair
     /// - Enable all NAT traversal capabilities
     /// - Use 100% post-quantum cryptography
     ///
@@ -527,7 +527,7 @@ impl Node {
 
     /// Get this node's peer ID
     ///
-    /// The peer ID is derived from the Ed25519 public key and is
+    /// The peer ID is derived from `SHA-256(ML-DSA-65 public key)` and is
     /// the unique identifier for this node on the network.
     pub fn peer_id(&self) -> PeerId {
         self.inner.peer_id()

@@ -13,6 +13,11 @@ Repository guidelines for Google Gemini when working with ant-quic.
 - Contribute only to `github.com/saorsa-labs/ant-quic`
 - Although GitHub shows it as a fork (legacy), we do NOT contribute back to Quinn
 
+## Engineering principles
+Do the hard, right thing. Reject workarounds, embrace the pain, and fix root causes. Caching, timeouts, limits, caps are a crutch until the code is fast.
+
+Push to the limits of physics. On hot paths and scale, never accept the first working result. Compute hardware limits in bandwidth, cycles, cores, or frame time, iterate hard until near them, and keep only measured gains. Leave cold bugfixes simple.
+
 ## Project Overview
 
 ant-quic is a QUIC transport protocol implementation with advanced NAT traversal capabilities, optimized for P2P networks and the Autonomi ecosystem.
@@ -31,7 +36,7 @@ We use **Pure Post-Quantum Cryptography** with raw public keys (inspired by RFC 
 - Reference: `docs/rfcs/ant-quic-pqc-authentication.md` (our specification)
 - Identity: ML-DSA-65 key pairs (PeerId = SHA-256 hash → 32 bytes compact identifier)
 - Key Exchange: ML-KEM-768 (IANA 0x0201) - FIPS 203
-- Signatures: ML-DSA-65 (IANA 0x0901) - FIPS 204
+- Signatures: ML-DSA-65 (IANA 0x0905) - FIPS 204
 - No PKI infrastructure required
 - No CA dependency - peers authenticate directly via public key fingerprints
 
@@ -42,7 +47,7 @@ Single ML-DSA-65 key pair for identity and auth. PeerId = SHA-256(public_key) fo
 
 **100% PQC on every connection** - there is no classical-only mode:
 - **ML-KEM-768**: Key encapsulation (FIPS 203, NIST Level 3)
-- **ML-DSA-65**: Digital signatures (FIPS 204, optional)
+- **ML-DSA-65**: Digital signatures (FIPS 204, used on every connection)
 - Reference: `docs/rfcs/fips-203-ml-kem.pdf`, `docs/rfcs/fips-204-ml-dsa.pdf`
 
 ### Network: Dual-Stack IPv4 and IPv6 Support
@@ -188,7 +193,6 @@ Conventional Commits required:
 ### Post-Quantum Cryptography
 - `fips-203-ml-kem.pdf` - ML-KEM (Kyber) key encapsulation
 - `fips-204-ml-dsa.pdf` - ML-DSA (Dilithium) digital signatures
-- `draft-ietf-tls-hybrid-design-14.txt` - Hybrid key exchange design
 
 ## Key File Locations
 
@@ -196,7 +200,7 @@ Conventional Commits required:
 - **P2P Endpoint**: `src/p2p_endpoint.rs` - Primary API
 - **Configuration**: `src/unified_config.rs` - P2pConfig, NatConfig
 - **NAT Traversal API**: `src/nat_traversal_api.rs`
-- **QUIC Node**: `src/quic_node.rs`
+- **Node API**: `src/node.rs`
 - **PQC Implementation**: `src/crypto/pqc/`
 - **Binary**: `src/bin/ant-quic.rs`
 
@@ -212,7 +216,7 @@ Conventional Commits required:
 **Keep core technical information consistent across both files:**
 - Repository independence (not a Quinn fork for contributions)
 - v0.13.0+ symmetric P2P architecture (no roles)
-- v0.2 Pure PQC: ML-KEM-768 (0x0201) + ML-DSA-65 (0x0901)
+- v0.2 Pure PQC: ML-KEM-768 (0x0201) + ML-DSA-65 (0x0905)
 - Native QUIC NAT traversal (NO STUN/ICE/TURN)
 - Correct frame IDs (0x3d7e90+, 0x9f81a6+)
 - Pure PQC Raw Public Keys (v0.2 - see `docs/rfcs/ant-quic-pqc-authentication.md`)

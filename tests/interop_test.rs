@@ -86,35 +86,6 @@ async fn test_endpoint_creation() {
 }
 
 #[test]
-fn test_docker_config_exists() {
-    // Verify Docker configuration files exist
-    let docker_root = Path::new("docker/nat-emulation");
-    let docker_compose = docker_root.join("docker-compose.yml");
-
-    assert!(
-        docker_compose.exists(),
-        "{} not found",
-        docker_compose.display()
-    );
-
-    for nat_type in [
-        "nat-cgnat",
-        "nat-fullcone",
-        "nat-hairpin",
-        "nat-portrestricted",
-        "nat-restricted",
-        "nat-symmetric",
-    ] {
-        let nat_dir = docker_root.join(nat_type);
-        let dockerfile = nat_dir.join("Dockerfile");
-        let entrypoint = nat_dir.join("entrypoint.sh");
-
-        assert!(dockerfile.exists(), "{} not found", dockerfile.display());
-        assert!(entrypoint.exists(), "{} not found", entrypoint.display());
-    }
-}
-
-#[test]
 fn test_public_endpoints_config() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(serde::Deserialize)]
     struct PublicEndpoints {

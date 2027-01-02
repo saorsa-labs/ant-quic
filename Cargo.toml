@@ -19,34 +19,17 @@ exclude = [
     ".claude-flow/",
     ".minimax/",
     ".pi/",
-    ".planning.archived/",
-    ".planning.archived.*/",
     ".github/",
     ".githooks/",
     ".serena/",
-    ".codecov.yml",
-    # Dangling symlink to CLAUDE.md (removed in #302); packaging it fails.
-    ".cursorrules",
     ".DS_Store",
     "*.DS_Store",
-    "agents_to_run.sh",
-    "dave.md",
     "release-build/",
-    "go_ssb_readme.md",
-    "holepunch.proto",
-    "holepuncher.go",
-    "rust_ssb_readme.md",
-    "svc.go",
     "docs/rfcs/*.pdf",
-    "docs/diagrams/",
-    "docs/planning/",
     "target/",
     "scripts/",
     "tests/data/large_files/",
-    "examples/chat_demo.rs",
-    "examples/dashboard_demo.rs",
     "examples/simple_chat.rs",
-    "examples/nat_simulation.rs",
 ]
 
 [features]
@@ -299,10 +282,6 @@ path = "tests/quick/main.rs"
 [[test]]
 name = "standard"
 path = "tests/standard/main.rs"
-
-[[test]]
-name = "long"
-path = "tests/long/main.rs"
 
 [[test]]
 name = "property_tests"

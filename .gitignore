@@ -52,6 +52,15 @@ prs.txt
 
 # Planning files
 .planning/
+.planning.archived*/
+
+# Agent/harness scratch artifacts
+.claude-flow/
+.minimax/
+.pi/
+.serena/
+.cursorrules
+autoresearch*
 
 # Proptest regressions
 *.proptest-regressions
