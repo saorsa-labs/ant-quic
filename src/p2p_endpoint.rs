@@ -29969,26 +29969,92 @@ mod tests {
     mod p1_conn_dedupe_and_sni {
         use super::*;
 
+        /// Spawn an accept loop on `endpoint` that signals `oneshot` as soon
+        /// as the first inbound connection has completed `accept()` (reader
+        /// spawned and peer registered).
+        fn spawn_accept_notify(
+            endpoint: &P2pEndpoint,
+        ) -> (
+            tokio::task::JoinHandle<()>,
+            tokio::sync::oneshot::Receiver<PeerConnection>,
+        ) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ep = endpoint.clone();
+            let handle = tokio::spawn(async move {
+                let mut tx = Some(tx);
+                while let Some(conn) = ep.accept().await {
+                    if let Some(sender) = tx.take() {
+                        let _ = sender.send(conn);
+                    }
+                }
+            });
+            (handle, rx)
+        }
+
+        /// Spawn an accept loop on `node` signaling `oneshot` on the first
+        /// accepted connection.
+        fn spawn_node_accept_notify(
+            node: &crate::Node,
+        ) -> (
+            tokio::task::JoinHandle<()>,
+            tokio::sync::oneshot::Receiver<PeerConnection>,
+        ) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let node = node.clone();
+            let handle = tokio::spawn(async move {
+                let mut tx = Some(tx);
+                while let Some(conn) = node.accept().await {
+                    if let Some(sender) = tx.take() {
+                        let _ = sender.send(conn);
+                    }
+                }
+            });
+            (handle, rx)
+        }
+
         /// Wait until `endpoint` has at least one running reader task for
-        /// `peer_id` and stop it under the same write lock so the stop can
-        /// never race ahead of inbound reader registration.
-        async fn wait_for_running_reader_and_stop(endpoint: &P2pEndpoint, peer_id: &PeerId) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+        /// `peer_id` and abort it WITHOUT cooperative cancellation so the
+        /// remote endpoint neither sends `CONNECTION_CLOSE(ReaderExit)` nor
+        /// answers probes — cleanly simulating a silently wedged/dead peer
+        /// whose QUIC connection has not yet timed out.
+        async fn wait_for_running_reader_and_silence(endpoint: &P2pEndpoint, peer_id: &PeerId) {
+            let abort_handles = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let mut handles = endpoint.reader_handles.write().await;
-                    let has_running = handles
-                        .get(peer_id)
-                        .is_some_and(|entries| entries.iter().any(ReaderTaskHandle::is_running));
-                    if has_running {
-                        stop_peer_readers(&mut handles, peer_id);
-                        break;
+                    let running: Vec<tokio::task::AbortHandle> = handles
+                        .get_mut(peer_id)
+                        .map(|entries| {
+                            entries
+                                .iter_mut()
+                                .filter(|h| h.is_running())
+                                .map(|h| {
+                                    h.state = ReaderOwnerState::Stopping;
+                                    h.abort_handle.abort();
+                                    h.abort_handle.clone()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !running.is_empty() {
+                        break running;
                     }
                     drop(handles);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await
-            .expect("peer should register a running reader before stopping it");
+            .expect("peer should register a running reader before silencing it");
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !abort_handles
+                    .iter()
+                    .all(tokio::task::AbortHandle::is_finished)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("silenced reader task should terminate promptly");
         }
 
         #[test]
@@ -30236,10 +30302,7 @@ mod tests {
             .expect("node_b bind");
             let addr_b = localhost_addr(node_b.local_addr().expect("node_b addr"));
             let b_id = node_b.peer_id();
-            let b_accept = tokio::spawn({
-                let node = node_b.clone();
-                async move { while node.accept().await.is_some() {} }
-            });
+            let (b_accept, b_accepted) = spawn_node_accept_notify(&node_b);
 
             let endpoint_a = P2pEndpoint::new(
                 P2pConfig::builder()
@@ -30268,22 +30331,11 @@ mod tests {
                 .await
                 .expect("connect timeout")
                 .expect("connect");
-            let a_id = endpoint_a.peer_id();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if node_b
-                        .connected_peers()
-                        .await
-                        .iter()
-                        .any(|peer| peer.peer_id == a_id)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("node_b should accept connection");
+            let accepted = tokio::time::timeout(Duration::from_secs(5), b_accepted)
+                .await
+                .expect("node_b accept timeout")
+                .expect("node_b should accept connection");
+            assert_eq!(accepted.peer_id, endpoint_a.peer_id());
             let before_stable_id = endpoint_a
                 .get_quic_connection(&b_id)
                 .expect("lookup")
@@ -30311,7 +30363,7 @@ mod tests {
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await
@@ -30401,10 +30453,7 @@ mod tests {
             let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
             let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
 
-            let accept_b1 = tokio::spawn({
-                let b1 = b1.clone();
-                async move { while b1.accept().await.is_some() {} }
-            });
+            let (accept_b1, b1_accepted) = spawn_accept_notify(&b1);
             let accept_b2 = tokio::spawn({
                 let b2 = b2.clone();
                 async move { while b2.accept().await.is_some() {} }
@@ -30422,16 +30471,11 @@ mod tests {
                 .stable_id();
             let a_id = a.peer_id();
             // Confirm b1 accepted C1 and has a live reader.
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("b1 accept c1");
+            let accepted = tokio::time::timeout(Duration::from_secs(5), b1_accepted)
+                .await
+                .expect("b1 accept c1 timeout")
+                .expect("b1 accept c1");
+            assert_eq!(accepted.peer_id, a_id);
 
             let mut a_lifecycle = a.subscribe_peer_events(&b_id);
 
@@ -30648,10 +30692,7 @@ mod tests {
             let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
             let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
 
-            let accept_b1 = tokio::spawn({
-                let b1 = b1.clone();
-                async move { while b1.accept().await.is_some() {} }
-            });
+            let (accept_b1, b1_accepted) = spawn_accept_notify(&b1);
             let accept_b2 = tokio::spawn({
                 let b2 = b2.clone();
                 async move { while b2.accept().await.is_some() {} }
@@ -30662,16 +30703,11 @@ mod tests {
                 .await
                 .expect("c1 connect timeout")
                 .expect("c1 connect");
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("b1 accept c1");
+            let accepted = tokio::time::timeout(Duration::from_secs(5), b1_accepted)
+                .await
+                .expect("b1 accept c1 timeout")
+                .expect("b1 accept c1");
+            assert_eq!(accepted.peer_id, a_id);
             let c1 = a
                 .get_quic_connection(&b_id)
                 .expect("lookup")
@@ -30681,11 +30717,13 @@ mod tests {
             // Simulate silent death of b1's reader (C1 stays transport-open /
             // un-timed-out at A, so `is_peer_connected(&b_id)` is still true,
             // but `probe_connection` on C1 will time out).
-            wait_for_running_reader_and_stop(&b1, &a_id).await;
+            wait_for_running_reader_and_silence(&b1, &a_id).await;
             assert!(
                 a.inner.is_peer_connected(&b_id),
                 "precondition: old link C1 is still un-timed-out"
             );
+
+            let mut a_events = a.subscribe();
 
             // B2 announces itself over mDNS on b2_addr with the same PeerId.
             // Because `schedule_mdns_auto_connect` probes C1 and sees no answer,
@@ -30696,16 +30734,25 @@ mod tests {
 
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if let Some(live) = a.get_quic_connection(&b_id).ok().flatten()
-                        && live.stable_id() != c1_stable
-                    {
-                        break;
+                    match a_events.recv().await {
+                        Ok(P2pEvent::MdnsAutoConnectSucceeded {
+                            authenticated_peer_id,
+                            ..
+                        }) if authenticated_peer_id == b_id => break,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             })
             .await
             .expect("mDNS must recover restarted B2 when old link C1 is silent");
+            assert_ne!(
+                a.get_quic_connection(&b_id)
+                    .expect("lookup")
+                    .expect("c2 live")
+                    .stable_id(),
+                c1_stable
+            );
 
             a.send(&b_id, b"recovered-on-b2").await.expect("send to b2");
             let (from, payload) = tokio::time::timeout(Duration::from_secs(5), b2.recv())
@@ -30781,10 +30828,7 @@ mod tests {
             let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
             let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
 
-            let accept_b1 = tokio::spawn({
-                let b1 = b1.clone();
-                async move { while b1.accept().await.is_some() {} }
-            });
+            let (accept_b1, b1_accepted) = spawn_accept_notify(&b1);
             let accept_b2 = tokio::spawn({
                 let b2 = b2.clone();
                 async move { while b2.accept().await.is_some() {} }
@@ -30795,25 +30839,20 @@ mod tests {
                 .await
                 .expect("c1 connect timeout")
                 .expect("c1 connect");
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("b1 accept c1");
+            let accepted = tokio::time::timeout(Duration::from_secs(5), b1_accepted)
+                .await
+                .expect("b1 accept c1 timeout")
+                .expect("b1 accept c1");
+            assert_eq!(accepted.peer_id, a_id);
             let c1 = a
                 .get_quic_connection(&b_id)
                 .expect("lookup")
                 .expect("c1 live");
             let c1_stable = c1.stable_id();
 
-            // Stop b1's reader so `probe_connection` on C1 times out while C1
-            // remains open at the QUIC transport layer.
-            wait_for_running_reader_and_stop(&b1, &a_id).await;
+            // Silence b1's reader so `probe_connection` on C1 times out while
+            // C1 remains open at the QUIC transport layer.
+            wait_for_running_reader_and_silence(&b1, &a_id).await;
 
             // Address-only dial to b2_addr: `probe_connection` on C1 times out,
             // so A MUST register C2 normally AND MUST NOT close C1 (ADR-017).
@@ -30915,10 +30954,7 @@ mod tests {
             let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
             let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
 
-            let accept_b1 = tokio::spawn({
-                let b1 = b1.clone();
-                async move { while b1.accept().await.is_some() {} }
-            });
+            let (accept_b1, b1_accepted) = spawn_accept_notify(&b1);
             let accept_b2 = tokio::spawn({
                 let b2 = b2.clone();
                 async move { while b2.accept().await.is_some() {} }
@@ -30929,25 +30965,20 @@ mod tests {
                 .await
                 .expect("c1 connect timeout")
                 .expect("c1 connect");
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("b1 accept c1");
+            let accepted = tokio::time::timeout(Duration::from_secs(5), b1_accepted)
+                .await
+                .expect("b1 accept c1 timeout")
+                .expect("b1 accept c1");
+            assert_eq!(accepted.peer_id, a_id);
             let c1 = a
                 .get_quic_connection(&b_id)
                 .expect("lookup")
                 .expect("c1 live");
             let c1_stable = c1.stable_id();
 
-            // Stop b1's reader so it stops accepting streams and returning
+            // Silence b1's reader so it stops accepting streams and returning
             // MAX_STREAMS credit, then exhaust all 100 uni-stream credits on C1.
-            wait_for_running_reader_and_stop(&b1, &a_id).await;
+            wait_for_running_reader_and_silence(&b1, &a_id).await;
             for _ in 0..100 {
                 let mut s = tokio::time::timeout(Duration::from_secs(2), c1.open_uni())
                     .await
@@ -30961,16 +30992,10 @@ mod tests {
             // under `REDUNDANT_DIAL_PROBE_TIMEOUT` (2s) rather than stalling for
             // the 14-30s QUIC idle timeout, and MUST leave zero leaked
             // `ack_waiters` entries and keep C1 open (ADR-017).
-            let started = Instant::now();
-            let c2_peer = tokio::time::timeout(Duration::from_secs(6), a.connect_addr(b2_addr))
+            let c2_peer = tokio::time::timeout(Duration::from_secs(5), a.connect_addr(b2_addr))
                 .await
                 .expect("connect_addr must not stall past probe bound when uni stream credit is exhausted")
                 .expect("connect_addr to b2 should succeed");
-            let elapsed = started.elapsed();
-            assert!(
-                elapsed < Duration::from_secs(5),
-                "connect_addr took {elapsed:?}, exceeding probe bound"
-            );
             assert_eq!(c2_peer.peer_id, b_id);
             assert_ne!(
                 a.get_quic_connection(&b_id)
@@ -31075,10 +31100,7 @@ mod tests {
             let b1_addr = localhost_addr(b1.local_addr().expect("b1 addr"));
             let b2_addr = localhost_addr(b2.local_addr().expect("b2 addr"));
 
-            let accept_b1 = tokio::spawn({
-                let b1 = b1.clone();
-                async move { while b1.accept().await.is_some() {} }
-            });
+            let (accept_b1, b1_accepted) = spawn_accept_notify(&b1);
             let accept_b2 = tokio::spawn({
                 let b2 = b2.clone();
                 async move { while b2.accept().await.is_some() {} }
@@ -31090,16 +31112,11 @@ mod tests {
                 .await
                 .expect("c1 connect timeout")
                 .expect("c1 connect");
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if b1.get_quic_connection(&a_id).ok().flatten().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("b1 accept c1");
+            let accepted = tokio::time::timeout(Duration::from_secs(5), b1_accepted)
+                .await
+                .expect("b1 accept c1 timeout")
+                .expect("b1 accept c1");
+            assert_eq!(accepted.peer_id, a_id);
             {
                 let mut peers = a.connected_peers.write().await;
                 peers
