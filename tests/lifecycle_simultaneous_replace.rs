@@ -27,11 +27,11 @@ async fn simultaneous_connect_settles_on_complementary_live_views() {
     for _ in 0..10 {
         let a_task = {
             let a = a.clone();
-            tokio::spawn(async move { a.connect_addr(b_addr).await })
+            tokio::spawn(async move { a.connect_addr_replacing_for_testing(b_addr).await })
         };
         let b_task = {
             let b = b.clone();
-            tokio::spawn(async move { b.connect_addr(a_addr).await })
+            tokio::spawn(async move { b.connect_addr_replacing_for_testing(a_addr).await })
         };
 
         a_task.await.expect("a join").expect("a connect");

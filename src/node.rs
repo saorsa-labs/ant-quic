@@ -602,6 +602,20 @@ impl Node {
             .map_err(NodeError::Endpoint)
     }
 
+    /// Test-only: connect to `addr` bypassing address-only redundant-dial abort
+    /// so lifecycle/ADR-017 supersede tests can deliberately open a second
+    /// same-initiator connection while the first is live.
+    #[doc(hidden)]
+    pub async fn connect_addr_replacing_for_testing(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<PeerConnection, NodeError> {
+        self.inner
+            .connect_addr_replacing_for_testing(addr)
+            .await
+            .map_err(NodeError::Endpoint)
+    }
+
     /// Connect to a peer by durable peer ID.
     ///
     /// Thin facade over the unified peer-oriented [`P2pEndpoint`] connect path.

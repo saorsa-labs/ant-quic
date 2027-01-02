@@ -11,21 +11,60 @@ use crate::bootstrap_cache::BootstrapCache;
 use crate::nat_traversal_api::PeerId;
 use crate::token::TokenStore;
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, warn};
 
+/// Maximum number of per-SNI tokens retained in `BootstrapTokenStore`'s
+/// in-memory cache so per-peer SNI slots cannot grow without bound.
+const MAX_LOCAL_TOKEN_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Debug, Default)]
+struct BoundedTokenCache {
+    entries: HashMap<String, Vec<u8>>,
+    insertion_order: VecDeque<String>,
+}
+
+impl BoundedTokenCache {
+    fn insert(&mut self, key: String, token: Vec<u8>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = token;
+            return;
+        }
+        while self.entries.len() >= MAX_LOCAL_TOKEN_CACHE_ENTRIES {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(key, token);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Vec<u8>> {
+        let removed = self.entries.remove(key)?;
+        if let Some(pos) = self.insertion_order.iter().position(|k| k == key) {
+            self.insertion_order.remove(pos);
+        }
+        Some(removed)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// A TokenStore implementation that persists tokens to the BootstrapCache.
 ///
-/// It maintains a local synchronous cache for `take` operations (required by `TokenStore` trait)
+/// It maintains a bounded local synchronous cache for `take` operations (required by `TokenStore` trait)
 /// and asynchronously updates the `BootstrapCache` on `insert`.
 #[derive(Debug)]
 pub struct BootstrapTokenStore {
     /// Reference to the persistent cache
     cache: Arc<BootstrapCache>,
-    /// Local synchronous cache: ServerName -> Token
-    /// ServerName is expected to be a PeerId hex string or a specific IP Key.
-    local_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    /// Bounded local synchronous cache: ServerName -> Token
+    /// ServerName is expected to be a PeerId hex string or a specific IP/SNI Key.
+    local_cache: Arc<RwLock<BoundedTokenCache>>,
 }
 
 impl BootstrapTokenStore {
@@ -34,7 +73,7 @@ impl BootstrapTokenStore {
     /// This will initialize the local memory cache with all tokens currently in the BootstrapCache.
     pub async fn new(cache: Arc<BootstrapCache>) -> Self {
         let tokens = cache.get_all_tokens().await;
-        let mut local = HashMap::new();
+        let mut local = BoundedTokenCache::default();
 
         for (peer_id, token) in tokens {
             // Key by PeerId hex string
@@ -260,6 +299,53 @@ mod tests {
             taken,
             Some(Bytes::from_static(b"second_token")),
             "Should return the most recently inserted token"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_local_cache_evicts_oldest_fifo_at_cap() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let cache = create_test_cache(&temp_dir).await;
+        let store = BootstrapTokenStore::new(cache).await;
+
+        let overflow = 5usize;
+        let total = MAX_LOCAL_TOKEN_CACHE_ENTRIES + overflow;
+        for i in 0..total {
+            let key = format!("peer-{i}.peer.ant-quic.internal");
+            let val = Bytes::from(format!("tok-{i}"));
+            store.insert(&key, val);
+        }
+
+        // Overwriting an existing key must not grow the cache or evict another entry.
+        let overwrite_key = format!("peer-{overflow}.peer.ant-quic.internal");
+        store.insert(&overwrite_key, Bytes::from_static(b"updated"));
+
+        let cached_len = store
+            .local_cache
+            .read()
+            .expect("local_cache read lock")
+            .len();
+        assert_eq!(cached_len, MAX_LOCAL_TOKEN_CACHE_ENTRIES);
+
+        // The oldest `overflow` entries must have been evicted FIFO.
+        for i in 0..overflow {
+            let key = format!("peer-{i}.peer.ant-quic.internal");
+            assert_eq!(
+                store.take(&key),
+                None,
+                "oldest entry {key} should have been evicted"
+            );
+        }
+
+        // The overwritten oldest-surviving entry and the newest entry remain intact.
+        assert_eq!(
+            store.take(&overwrite_key),
+            Some(Bytes::from_static(b"updated"))
+        );
+        let newest_key = format!("peer-{}.peer.ant-quic.internal", total - 1);
+        assert_eq!(
+            store.take(&newest_key),
+            Some(Bytes::from(format!("tok-{}", total - 1)))
         );
     }
 }

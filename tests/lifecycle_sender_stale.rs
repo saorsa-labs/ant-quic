@@ -108,10 +108,13 @@ async fn stale_sender_connection_fails_after_supersede() {
     assert_eq!(b2.peer_id(), b_id, "B' must have B's identity");
     let b2_addr = normalize_local_addr(b2.local_addr().expect("b2 addr"));
     let accept_b2 = spawn_accept_loop(b2.clone());
-    timeout(CONNECT_TIMEOUT, a.connect_addr(b2_addr))
-        .await
-        .expect("replacement a->b' connect timeout")
-        .expect("replacement a->b' connect");
+    timeout(
+        CONNECT_TIMEOUT,
+        a.connect_addr_replacing_for_testing(b2_addr),
+    )
+    .await
+    .expect("replacement a->b' connect timeout")
+    .expect("replacement a->b' connect");
 
     let replacement_generation =
         match try_wait_for_peer_event(&mut a_peer_events, STALE_CLOSE_WAIT, |event| {

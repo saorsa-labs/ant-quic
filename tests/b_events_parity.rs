@@ -215,10 +215,13 @@ async fn peer_lifecycle_subscriptions_track_establish_replace_and_close() {
     );
     let receiver2_addr = normalize_local_addr(receiver2.local_addr().expect("receiver2 addr"));
     let accept_receiver2 = spawn_accept_loop(receiver2.clone());
-    timeout(CONNECT_TIMEOUT, sender.connect_addr(receiver2_addr))
-        .await
-        .expect("replacement sender connect timeout")
-        .expect("replacement sender connect");
+    timeout(
+        CONNECT_TIMEOUT,
+        sender.connect_addr_replacing_for_testing(receiver2_addr),
+    )
+    .await
+    .expect("replacement sender connect timeout")
+    .expect("replacement sender connect");
 
     let replacement_generation =
         match wait_for_peer_event("replaced(peer)", &peer_events, |event| {

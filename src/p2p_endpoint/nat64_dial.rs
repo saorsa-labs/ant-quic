@@ -114,8 +114,14 @@ impl P2pEndpoint {
         let (candidates, reverse_map) = self
             .resolve_single_addr_with_nat64(addr, self.nat64_discovery_budget())
             .await;
+        let sni_peer_id = match hint_peer_id {
+            Some(peer_id) => Some(peer_id),
+            None => self.known_peer_id_for_addr(addr).await,
+        };
         if reverse_map.is_empty() {
-            let connection = self.attempt_direct_handshake(addr).await?;
+            let connection = self
+                .attempt_direct_handshake_for_peer(addr, sni_peer_id)
+                .await?;
             return self
                 .finalize_direct_connection(connection, addr, hint_peer_id)
                 .await;
@@ -140,7 +146,7 @@ impl P2pEndpoint {
                 let endpoint = endpoint.clone();
                 async move {
                     endpoint
-                        .attempt_direct_handshake(dial_addr)
+                        .attempt_direct_handshake_for_peer(dial_addr, sni_peer_id)
                         .await
                         .map(PendingDirectConnection::new)
                         .map_err(|e| e.to_string())
