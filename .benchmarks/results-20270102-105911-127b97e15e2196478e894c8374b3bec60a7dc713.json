@@ -1,0 +1,92 @@
+{
+  "pqc_memory_pool_bench::concurrent_pool_access": {
+    "mean": 63944.04747288843,
+    "lower": 63501.70538337525,
+    "upper": 64372.90488043775
+  },
+  "pqc_memory_pool_bench::direct_ml_kem_public_key": {
+    "mean": 0.12975957745764982,
+    "lower": 0.12964498165512706,
+    "upper": 0.12990408005615925
+  },
+  "pqc_memory_pool_bench::pool_ml_kem_public_key": {
+    "mean": 57.412040118462436,
+    "lower": 57.335702627969034,
+    "upper": 57.521192041782726
+  },
+  "pqc_memory_pool_bench::pool_ml_kem_secret_key": {
+    "mean": 69.6519956980838,
+    "lower": 69.60552135042443,
+    "upper": 69.70926843496565
+  },
+  "quic_benchmarks::bytes/clone_1kb": {
+    "mean": 12.974556665388246,
+    "lower": 12.967666383441777,
+    "upper": 12.98385974100912
+  },
+  "quic_benchmarks::bytes/create_large": {
+    "mean": 1360.6428064022614,
+    "lower": 1360.019580191571,
+    "upper": 1361.310215675086
+  },
+  "quic_benchmarks::bytes/create_medium": {
+    "mean": 10.22207573762887,
+    "lower": 10.212891649562158,
+    "upper": 10.234530119337977
+  },
+  "quic_benchmarks::bytes/create_small": {
+    "mean": 1.130100805587141,
+    "lower": 1.1074770887555734,
+    "upper": 1.152767649921833
+  },
+  "quic_benchmarks::duration/as_nanos": {
+    "mean": 0.5672706627059375,
+    "lower": 0.5665204278057255,
+    "upper": 0.5681916715211364
+  },
+  "quic_benchmarks::duration/from_millis": {
+    "mean": 0.7787671599634227,
+    "lower": 0.7783125281482071,
+    "upper": 0.7792974069872165
+  },
+  "quic_benchmarks::patterns/option_unwrap_or": {
+    "mean": 0.46506701928745253,
+    "lower": 0.4597641407924907,
+    "upper": 0.46988709226352227
+  },
+  "quic_benchmarks::patterns/result_ok": {
+    "mean": 0.31153616145045415,
+    "lower": 0.3110150315301396,
+    "upper": 0.31205124951386437
+  },
+  "quic_benchmarks::transport_error/create_protocol_violation": {
+    "mean": 6.768028727880872,
+    "lower": 6.761252304866206,
+    "upper": 6.77640534804977
+  },
+  "quic_benchmarks::transport_error/create_with_reason": {
+    "mean": 6.510577729004884,
+    "lower": 6.502213832056438,
+    "upper": 6.520233748153262
+  },
+  "quic_benchmarks::varint/compare": {
+    "mean": 0.5202502676794659,
+    "lower": 0.5195702824428884,
+    "upper": 0.521061542296354
+  },
+  "quic_benchmarks::varint/create_large": {
+    "mean": 0.2655666711663525,
+    "lower": 0.2651888542905207,
+    "upper": 0.2660407189163889
+  },
+  "quic_benchmarks::varint/create_medium": {
+    "mean": 0.26551002052276224,
+    "lower": 0.26512861203285054,
+    "upper": 0.26607763912305854
+  },
+  "quic_benchmarks::varint/create_small": {
+    "mean": 0.26529657044081273,
+    "lower": 0.264961342951148,
+    "upper": 0.2658244377592244
+  }
+}
